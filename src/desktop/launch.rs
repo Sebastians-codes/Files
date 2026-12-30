@@ -89,7 +89,15 @@ pub fn entry(exe: &Path) -> String {
 
 /// The file that lets D-Bus start `files` when "show in folder" is asked for.
 fn service_file(exe: &Path) -> String {
-    format!("[D-BUS Service]\nName={}\nExec={} --file-manager1\n", filemanager1::NAME, quoted(exe))
+    let exe = service_word(exe);
+    format!("[D-BUS Service]\nName={}\nExec={exe} --file-manager1\n", filemanager1::NAME)
+}
+
+/// A path as a word of a D-Bus service's `Exec`: read as a shell would read it,
+/// after the value's backslashes.
+fn service_word(path: &Path) -> String {
+    let quoted = format!("'{}'", path.to_string_lossy().replace('\'', r"'\''"));
+    quoted.replace('\\', r"\\")
 }
 
 /// A path as a word of an `Exec` line.
@@ -155,6 +163,45 @@ mod tests {
     fn items_of_one_folder_share_a_window() {
         let paths = ["/a/1", "/b/2", "/a/3"].map(PathBuf::from).to_vec();
         assert_eq!(by_folder(paths).iter().map(Vec::len).collect::<Vec<_>>(), [2, 1]);
+    }
+
+    #[test]
+    fn the_bus_finds_the_program_the_service_file_names() {
+        use crate::desktop::dbus::{Connection, Message, Value};
+        use std::io::{BufRead, BufReader};
+        use std::process::{Command, Stdio};
+        let f = Folder::new();
+        let exe = f.0.join("o'd \\d%$\" name");
+        std::os::unix::fs::symlink("/bin/false", &exe).unwrap();
+        f.write(
+            &format!("data/dbus-1/services/{}.service", filemanager1::NAME),
+            service_file(&exe),
+        );
+        let mut daemon = Command::new("dbus-daemon")
+            .args(["--session", "--nofork", "--print-address"])
+            .arg(format!("--address=unix:tmpdir={}", f.0.display()))
+            .env("XDG_DATA_HOME", f.0.join("data"))
+            .env("XDG_DATA_DIRS", f.0.join("none"))
+            .env("XDG_RUNTIME_DIR", &f.0)
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .unwrap();
+        let mut address = String::new();
+        BufReader::new(daemon.stdout.take().unwrap()).read_line(&mut address).unwrap();
+        let mut start = Message::call(
+            "org.freedesktop.DBus",
+            "/org/freedesktop/DBus",
+            "org.freedesktop.DBus",
+            "StartServiceByName",
+        );
+        start.body = vec![Value::Str(filemanager1::NAME.into()), Value::U32(0)];
+        let told = Connection::open(address.trim().as_ref()).and_then(|mut c| c.request(start));
+        let _ = daemon.kill();
+        let _ = daemon.wait();
+        // it was run, and ended without taking the name
+        let why = told.unwrap_err().to_string();
+        assert!(why.contains("Spawn.ChildExited"), "{why}");
     }
 
     #[test]

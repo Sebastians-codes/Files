@@ -259,7 +259,8 @@ fn parse(dirs: &Dirs, id: String, file: PathBuf, text: &str) -> Option<App> {
         dirs.which(unescape(t))?;
     }
     let exec = words(&unescape(keys.get("Exec")?));
-    if exec.is_empty() {
+    // the program itself can't be a field code
+    if exec.first().is_none_or(|w| w.starts_with('%')) {
         return None;
     }
     let shown_elsewhere =
@@ -325,12 +326,16 @@ fn words(exec: &str) -> Vec<String> {
 /// takes many, else one each. A program for the terminal gets one; `None` when none
 /// is installed.
 pub fn commands(dirs: &Dirs, app: &App, targets: &[Target]) -> Option<Vec<Cmd>> {
-    let one_each = app.exec.iter().any(|w| w == "%f" || w == "%u") && targets.len() > 1;
+    let takes = |codes: [char; 2]| app.exec.iter().any(|w| has_code(w, codes));
+    let one_each = takes(['f', 'u']) && !takes(['F', 'U']) && targets.len() > 1;
     let groups: Vec<&[Target]> = if one_each { targets.chunks(1).collect() } else { vec![targets] };
     groups
         .into_iter()
         .map(|targets| {
             let mut argv = arguments(app, targets);
+            if argv.is_empty() {
+                return None;
+            }
             let program = PathBuf::from(argv.remove(0));
             let cwd = app.cwd.clone().or_else(|| match targets.first() {
                 Some(Target::Path(p)) => p.parent().map(Path::to_path_buf),
@@ -340,6 +345,17 @@ pub fn commands(dirs: &Dirs, app: &App, targets: &[Target]) -> Option<Vec<Cmd>> 
             if app.terminal { terminal::run_in(dirs, cmd) } else { Some(cmd) }
         })
         .collect()
+}
+
+/// Whether a word holds one of the field codes, `%%` being none.
+fn has_code(word: &str, codes: [char; 2]) -> bool {
+    let mut chars = word.chars();
+    while let Some(c) = chars.next() {
+        if c == '%' && chars.next().is_some_and(|c| codes.contains(&c)) {
+            return true;
+        }
+    }
+    false
 }
 
 fn arguments(app: &App, targets: &[Target]) -> Vec<OsString> {
@@ -460,6 +476,24 @@ mod tests {
         let mut dirs = f.dirs();
         dirs.locale = "sv_SE".into();
         assert_eq!(Apps::load(&dirs).get("a.desktop").unwrap().name, "Filer");
+    }
+
+    #[test]
+    fn a_code_inside_a_word_still_takes_one_file_each() {
+        let app = App { exec: words("p --file=%f %%F"), ..App::default() };
+        let two = [Target::Path("/a".into()), Target::Path("/b".into())];
+        let cmds = commands(&Dirs::default(), &app, &two).unwrap();
+        let args: Vec<_> = cmds.iter().map(|c| c.args[0].to_str().unwrap()).collect();
+        assert_eq!(args, ["--file=/a", "--file=/b"]);
+    }
+
+    #[test]
+    fn an_entry_without_a_program_is_left_out() {
+        let f = Folder::new();
+        entry(&f, "share/applications/bad.desktop", "bad", "%F", "");
+        assert_eq!(Apps::load(&f.dirs()).get("bad.desktop"), None);
+        let app = App { exec: words("%F"), ..App::default() };
+        assert_eq!(commands(&Dirs::default(), &app, &[]), None);
     }
 
     #[test]

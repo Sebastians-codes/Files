@@ -19,6 +19,7 @@ pub mod uri;
 use std::ffi::OsString;
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 /// The folders and settings the desktop functions work with.
@@ -121,6 +122,11 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 /// Replaces a file's contents in one step: a reader sees the old or the new, never
 /// half. A link is written through, so a settings file kept elsewhere stays there.
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
+    replace_with(path, bytes, 0o666)
+}
+
+/// [`replace`], a file that was not there made with `mode`.
+fn replace_with(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let folder = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;
@@ -129,7 +135,12 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
     name.push(format!(".{}.new", std::process::id()));
     let new = folder.join(name);
     let written = (|| {
-        let mut file = std::fs::File::create(&new)?;
+        let mut file = std::fs::File::options()
+            .write(true)
+            .create(true)
+            .truncate(true)
+            .mode(mode)
+            .open(&new)?;
         if let Ok(old) = std::fs::metadata(&target) {
             file.set_permissions(old.permissions())?;
         }

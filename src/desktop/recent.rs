@@ -1,7 +1,7 @@
 //! Recently used files, in the desktop's own list (`recently-used.xbel`), shared
 //! with file choosers and other programs. What we don't change stays byte for byte.
 
-use super::{Dirs, read_or_empty, replace, uri};
+use super::{Dirs, read_or_empty, replace, replace_with, uri};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -77,7 +77,8 @@ pub fn add(
             format!("{}{entry}{}", &text[..close], &text[close..])
         }
     };
-    replace(&file(dirs), new.as_bytes())
+    // it tells what the user has been at: made for their eyes only
+    replace_with(&file(dirs), new.as_bytes(), 0o600)
 }
 
 /// Takes `address` off the list; the file itself is left alone.
@@ -317,6 +318,8 @@ mod tests {
         let list = load(&dirs).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].path.as_deref(), Some(odd));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(file(&dirs)).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

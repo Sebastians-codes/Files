@@ -1,7 +1,7 @@
 //! Starting programs. Arguments go as they are, never through a shell.
 
 use super::Dirs;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
@@ -30,8 +30,9 @@ pub fn detached(dirs: &Dirs, cmd: &Cmd) -> io::Result<()> {
             c.arg("-f");
             // a terminal ends all that was started in it when its tab closes: a
             // scope of its own keeps the program
-            if let Some(scope) = dirs.which("systemd-run") {
-                c.arg(scope).args(["--user", "--scope", "--quiet", "--collect", "--"]);
+            let scope = dirs.which("systemd-run").and_then(|p| scope(&[p.into()]));
+            if let Some(scope) = scope {
+                c.args(scope);
             }
             c.arg(&program);
             c
@@ -46,4 +47,48 @@ pub fn detached(dirs: &Dirs, cmd: &Cmd) -> io::Result<()> {
     // waited for on a thread of its own, so none is left a zombie
     std::thread::spawn(move || child.wait());
     Ok(())
+}
+
+/// The words that start a program in a scope of its own with its arguments left as
+/// they are; `None` where that can't be done, as without a user's service manager.
+/// Tried first: a program that was never started must not pass for started.
+fn scope(systemd_run: &[OsString]) -> Option<Vec<OsString>> {
+    // the option came with the expanding of `$` in a scope's arguments: one that
+    // does not know it does not expand either
+    [Some("--expand-environment=no"), None].into_iter().find_map(|literal| {
+        let mut words = systemd_run.to_vec();
+        words.extend(["--user", "--scope", "--quiet", "--collect"].map(OsString::from));
+        words.extend(literal.map(OsString::from));
+        words.push(OsStr::new("--").into());
+        let tried = Command::new(&words[0])
+            .args(&words[1..])
+            .arg("true")
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        tried.is_ok_and(|s| s.success()).then_some(words)
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::desktop::test::Folder;
+
+    fn options(script: &str) -> Option<Vec<String>> {
+        let f = Folder::new();
+        let script = f.write("systemd-run.sh", script);
+        let words = scope(&["/bin/sh".into(), script.into()])?;
+        Some(words[2..].iter().map(|w| w.to_string_lossy().into_owned()).collect())
+    }
+
+    #[test]
+    fn a_scope_leaves_arguments_alone_or_is_not_used() {
+        let new = options("").unwrap();
+        assert!(new.contains(&"--expand-environment=no".into()));
+        let old = options("case \"$*\" in *expand*) exit 1;; esac").unwrap();
+        assert_eq!(old, ["--user", "--scope", "--quiet", "--collect", "--"]);
+        assert_eq!(options("exit 1"), None);
+    }
 }
