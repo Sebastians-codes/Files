@@ -366,13 +366,9 @@ impl Files {
     /// the list are not among them: they would act on rows nobody sees.
     pub(super) fn disk_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
         let ch = if key.key == Key::Char { key.ch } else { '\0' };
-        if key.ctrl && matches!(ch, '1' | '2' | '3') {
+        if key.ctrl && matches!(ch, '1' | '2') {
             self.leave_usage(ui);
-            self.set_view(match ch {
-                '1' => ViewKind::Details,
-                '2' => ViewKind::Grid,
-                _ => ViewKind::Columns,
-            });
+            self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Escape {
             self.leave_usage(ui);
         } else if key.is_ctrl('t') {

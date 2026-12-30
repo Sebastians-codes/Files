@@ -880,16 +880,16 @@ impl Files {
         ui.open(ContextMenu::new(items, at));
     }
 
-    /// The views of the folder in use, for where the keys that pick one don't arrive.
+    /// The views of the folder in use.
     fn view_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
         let views = [
             (ViewKind::Details, "Details", "Ctrl+1"),
             (ViewKind::Grid, "Grid", "Ctrl+2"),
-            (ViewKind::Columns, "Columns", "Ctrl+3"),
+            (ViewKind::Columns, "Columns", ""),
         ];
         let items = views.map(|(view, said, key)| {
             let mut item = MenuItem::new(said, Msg::ShowAs(view));
-            item.hint = Some(key.to_owned());
+            item.hint = (!key.is_empty()).then(|| key.to_owned());
             if self.tab().view.view == view {
                 item.label = format!("✓ {said}");
             }
@@ -973,7 +973,7 @@ impl Files {
                 paste,
                 MenuItem::separator(),
                 item("Search below…", "s", Msg::Search),
-                item("View…", "", Msg::ViewMenu(at)),
+                item("View…", "w", Msg::ViewMenu(at)),
                 item("Group by…", "", Msg::GroupMenu(at)),
                 {
                     let mut two = item("Two folders side by side", "F3", Msg::Two);
@@ -1253,12 +1253,8 @@ impl Files {
             self.mark(ui, &folder);
             return true;
         }
-        if key.ctrl && matches!(ch, '1' | '2' | '3') {
-            self.set_view(match ch {
-                '1' => ViewKind::Details,
-                '2' => ViewKind::Grid,
-                _ => ViewKind::Columns,
-            });
+        if key.ctrl && matches!(ch, '1' | '2') {
+            self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
             self.moving().mark();
         } else if key.key == Key::Space {
@@ -1349,6 +1345,11 @@ impl Files {
                     'p' if pending == Some('y') => self.copy_path(ui),
                     'p' if pending == Some('p') => self.paste(ui),
                     'w' if pending == Some('c') => self.rename(ui),
+                    // Ctrl with the higher digits is Escape and the like to a terminal
+                    'w' => {
+                        let pane = ui.rect(self.panes.folder[usize::from(self.sides().right)]);
+                        self.view_menu(ui, Point::new(pane.x + 2, pane.y + 1));
+                    }
                     'g' | 'y' | 'd' | 'p' | 'c' => self.pending = Some(ch),
                     'G' => self.moving().step(isize::MAX, false),
                     'h' | '-' => self.up(ui),
@@ -2166,7 +2167,8 @@ pub(super) mod tests {
         std::fs::write(home.join("box/deep/pin"), "x").unwrap();
         std::fs::write(home.join("box/hat"), "x").unwrap();
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        press(&mut ui, &mut app, '3', true);
+        app.set_view(ViewKind::Columns);
+        app.changed(&mut ui);
         // home has folders above it, and the cursor is on the box
         until(&mut ui, &mut app, |app| {
             app.tab().walk.last().is_some_and(|held| *held.pillar.path == home.join("box"))
@@ -2192,6 +2194,12 @@ pub(super) mod tests {
             app.tab().folder.path() == home && app.listing().targets() == [home.join("box")]
         });
 
+        // the menu offers the others, on a key every terminal sends
+        press(&mut ui, &mut app, 'w', false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!((0..30).any(|y| ui.screen().row_text(y).contains("✓ Columns")));
+        key(&mut ui, &mut app, Key::Escape);
+
         // back as the grid, which was never asked for this folder
         press(&mut ui, &mut app, '2', true);
         ui.frame(&mut app, &mut Vec::new());
@@ -2204,7 +2212,8 @@ pub(super) mod tests {
         std::fs::create_dir_all(home.join("box/deep")).unwrap();
         std::fs::write(home.join("box/hat"), "x").unwrap();
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        press(&mut ui, &mut app, '3', true);
+        app.set_view(ViewKind::Columns);
+        app.changed(&mut ui);
         key(&mut ui, &mut app, Key::Right);
         until(&mut ui, &mut app, |app| {
             app.tab().folder.path() == home.join("box") && app.listing().len() == 2
@@ -2214,7 +2223,8 @@ pub(super) mod tests {
             app.tab().walk.last().is_some_and(|held| *held.pillar.path == home.join("box/deep"))
         });
         let parents = app.tab().walk.len() - 1;
-        until(&mut ui, &mut app, |app| column(app, parents - 1) == ["box", "note"]);
+        // and shown: until then the folder left is still on the screen
+        until(&mut ui, &mut app, |app| !app.stays() && column(app, parents - 1) == ["box", "note"]);
         let width = ui.rect(app.panes.folder[0]).w;
         let wide = width / (width / 20).clamp(2, 6);
         // "note" in the folder above
@@ -3699,14 +3709,17 @@ pub(super) mod tests {
         app.settings.ask_trash = false;
         ui.set_clock(qxtui::anim::Clock::Virtual(Duration::ZERO));
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        press(&mut ui, &mut app, '3', true);
+        app.set_view(ViewKind::Columns);
+        app.changed(&mut ui);
         key(&mut ui, &mut app, Key::Right);
         until(&mut ui, &mut app, |app| {
             app.tab().walk.last().is_some_and(|held| *held.pillar.path == home.join("box/deep"))
         });
         let parents = app.tab().walk.len() - 1;
         until(&mut ui, &mut app, |app| {
-            column(app, parents - 1) == ["box", "note"] && column(app, parents) == ["pin"]
+            !app.stays()
+                && column(app, parents - 1) == ["box", "note"]
+                && column(app, parents) == ["pin"]
         });
         let pane = ui.rect(app.panes.folder[0]);
         let wide = pane.w / (pane.w / 20).clamp(2, 6);
