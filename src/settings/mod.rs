@@ -164,6 +164,9 @@ pub struct Settings {
     pub grid_size: GridSize,
     pub rows: Rows,
     pub preview: Preview,
+    /// The cells the preview's line was dragged to, beside the folder and under it. 0: none.
+    pub preview_width: u32,
+    pub preview_height: u32,
     pub cursor_details: bool,
     pub thumbnails: bool,
     /// In MB; larger files get no picture. 0: no limit.
@@ -206,6 +209,8 @@ impl Default for Settings {
             grid_size: GridSize::default(),
             rows: Rows::default(),
             preview: Preview::default(),
+            preview_width: 0,
+            preview_height: 0,
             cursor_details: true,
             thumbnails: true,
             thumbnail_limit: 100,
@@ -313,6 +318,23 @@ pub const OPTIONS: &[Setting] = &[
     setting!(choice "Views", "grid-size", "Size in the grid", grid_size: GridSize),
     setting!(choice "Views", "rows", "Row height", rows: Rows),
     setting!(choice "Views", "preview", "Preview", preview: Preview),
+    // set by the preview's line, so the page has no row for them
+    Setting {
+        name: "preview-width",
+        group: "",
+        title: "",
+        values: || Values::Number,
+        get: |s| s.preview_width.to_string(),
+        set: |s, word| put(&mut s.preview_width, word.parse().ok()),
+    },
+    Setting {
+        name: "preview-height",
+        group: "",
+        title: "",
+        values: || Values::Number,
+        get: |s| s.preview_height.to_string(),
+        set: |s, word| put(&mut s.preview_height, word.parse().ok()),
+    },
     setting!(switch "Views", "cursor-details", "Details of the file under the cursor", cursor_details),
     setting!(switch "Views", "thumbnails", "Thumbnails", thumbnails),
     Setting {

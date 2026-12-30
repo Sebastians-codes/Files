@@ -12,7 +12,7 @@ use qxtui::terminal::{Key, KeyEvent};
 
 use super::{Files, Msg, Spot};
 use crate::ops::{Op, Step};
-use crate::read::Count;
+use crate::read::{Count, Within};
 use crate::settings::View as ViewKind;
 use crate::usage::{Saved, Scan, Source, UsageEvent, UsageView};
 
@@ -124,7 +124,7 @@ impl Files {
         // both changed in one look: news of a half changed one ends the search for the name
         let unfiltered = !std::mem::take(&mut self.listing_mut().look.filter).is_empty();
         if name.as_bytes().starts_with(b".") && !self.hidden {
-            self.toggle_hidden();
+            self.toggle_hidden(ui);
         } else if unfiltered {
             self.filter(String::new());
         }
@@ -327,7 +327,7 @@ impl Files {
         trash.hint = Some("Del".to_owned());
         let items = vec![
             MenuItem::new("Open", Msg::DiskOpen(path.clone())),
-            MenuItem::new("Show in the list", Msg::Reveal(path)),
+            MenuItem::new("Show in the list", Msg::ShowInList(path)),
             MenuItem::separator(),
             trash,
         ];
@@ -351,7 +351,7 @@ impl Files {
         if key.ctrl && matches!(ch, '1' | '2') {
             self.leave_usage(ui);
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
-        } else if key.is_ctrl('3') || key.key == Key::Escape {
+        } else if key.ctrl && ch == '3' || key.key == Key::Escape {
             self.leave_usage(ui);
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
@@ -378,7 +378,9 @@ impl Files {
                 Key::Delete if !key.shift => self.disk_trash_chosen(ui),
                 Key::F5 => self.count_again(),
                 Key::Char => match ch {
-                    's' => self.leave_usage(ui),
+                    // searching is of the list
+                    's' => self.open_find(ui, Within::Names),
+                    'S' => self.open_find(ui, Within::Contents),
                     'h' | '-' => self.up(ui),
                     'D' => self.disk_trash_chosen(ui),
                     'u' => self.undo(ui, false),

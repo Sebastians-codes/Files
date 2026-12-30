@@ -30,6 +30,7 @@ pub(super) fn open_folder(path: &Path) -> io::Result<OwnedFd> {
 pub(super) struct Names {
     bytes: Vec<u8>,
     ends: Vec<(u32, Kind, bool)>,
+    inodes: Vec<u64>,
 }
 
 impl Names {
@@ -40,6 +41,11 @@ impl Names {
             from = end as usize;
             (name, kind, link)
         })
+    }
+
+    /// Which file each name is, in the order of [`iter`](Self::iter): what stays with a rename.
+    pub fn inodes(&self) -> &[u64] {
+        &self.inodes
     }
 }
 
@@ -56,6 +62,7 @@ pub(super) fn read_names(dir: &OwnedFd, mut each: impl FnMut(Names) -> bool) -> 
             names.bytes.extend_from_slice(name);
             let end = names.bytes.len() as u32;
             names.ends.push((end, kind_of(kind), kind == FileType::Symlink));
+            names.inodes.push(entry.ino());
         }
         if raw.is_buffer_empty() && !each(std::mem::take(&mut names)) {
             return Ok(());

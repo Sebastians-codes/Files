@@ -7,11 +7,16 @@
 
 mod alone;
 pub mod code;
+mod contents;
 mod find;
+mod foot;
 mod header;
 pub mod kind;
 mod load;
+mod markup;
 pub mod media;
+mod pages;
+mod pdf;
 pub mod play;
 mod prose;
 pub mod scroll;

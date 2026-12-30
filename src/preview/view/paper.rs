@@ -1,0 +1,509 @@
+//! A PDF in the preview: its pages, or its text where the terminal can't show them, with the
+//! list of its chapters and the row under both.
+
+use super::super::contents::{Chapter, Contents, Hit};
+use super::super::foot::{Button, Foot, Says};
+use super::super::pages::{Pages, Zoom};
+use super::super::pdf::{self, Paper, Words};
+use super::super::thumbs::Thumb;
+use super::*;
+
+/// Its words are read this long after its pages are shown, so that finding has them at once.
+const READ: Duration = Duration::from_millis(500);
+
+/// What is known of the paper on the screen, whichever way it is shown.
+pub(super) struct Reading {
+    paper: Arc<Paper>,
+    contents: Option<Contents>,
+    /// Whether its chapters are still to be read, and what reads them.
+    unread: bool,
+    chapters: Option<Cancel>,
+    /// The size of the widget when it was painted last.
+    size: Option<Size>,
+    /// The first line of each page, where the text is shown.
+    lines: Vec<usize>,
+    /// The page to begin with once there is something of it to be shown.
+    begins: usize,
+    /// The number of a page as far as it was typed.
+    typed: Option<usize>,
+    /// Reads its text for a terminal without pictures.
+    text: Option<Cancel>,
+    /// Reads its words for finding and selecting.
+    words: Option<Cancel>,
+    waiting: Option<AnimId>,
+    /// Whether the pointer went down on what is read, which has it until it is let go.
+    held: bool,
+}
+
+impl Drop for Reading {
+    fn drop(&mut self) {
+        self.leave_off();
+    }
+}
+
+impl Reading {
+    /// Ends its jobs: what they answer belongs to what was on the screen.
+    fn leave_off(&mut self) {
+        let jobs = [self.chapters.take(), self.text.take(), self.words.take()];
+        jobs.into_iter().flatten().for_each(|job| job.cancel());
+    }
+
+    /// Takes in the list of the chapters, which shows if the one before was made to.
+    fn list(&mut self, contents: Option<Contents>) {
+        let wanted = self.contents.take().and_then(|contents| contents.wanted);
+        self.contents = contents;
+        if let Some(contents) = &mut self.contents {
+            contents.wanted = wanted;
+        }
+    }
+
+    /// The columns the list of chapters takes of `whole`.
+    pub fn columns(&self, whole: i32) -> i32 {
+        self.contents.as_ref().map_or(0, |contents| contents.columns(whole))
+    }
+}
+
+/// An answer of the jobs of the paper that is on the screen.
+pub(super) enum Read {
+    Chapters(Vec<Chapter>),
+    Page(usize, Print, Option<Vec<u8>>),
+    Text(Result<(Text, Vec<usize>), Failed>),
+    Words(Words),
+}
+
+impl Preview {
+    pub(super) fn place_paper<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        paper: Paper,
+        contents: Option<Contents>,
+        unread: bool,
+        small: Option<Thumb>,
+    ) {
+        let paper = Arc::new(paper);
+        let small = small.map(|thumb| cx.ui.picture(thumb.still()));
+        let pages = Pages::new(Arc::clone(&paper), self.next_zoom(), small);
+        self.set_content(cx, Content::Pages(pages));
+        self.reading = Some(Reading {
+            paper,
+            contents,
+            unread,
+            chapters: None,
+            size: None,
+            lines: Vec::new(),
+            begins: 0,
+            typed: None,
+            text: None,
+            words: None,
+            waiting: Some(cx.ui.after(READING, READ)),
+            held: false,
+        });
+    }
+
+    /// Takes in the paper on the screen as it was written anew: one stays on the page, with the
+    /// size, the list and the search as they were.
+    pub(super) fn renew_paper<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        paper: Paper,
+        contents: Option<Contents>,
+        unread: bool,
+    ) where
+        A::Msg: Send,
+    {
+        let Some(reading) = &mut self.reading else { return };
+        reading.leave_off();
+        self.part += 1;
+        reading.paper = Arc::new(paper);
+        (reading.typed, reading.unread) = (None, unread);
+        if !unread {
+            reading.list(contents);
+        }
+        if reading.waiting.is_none() {
+            reading.waiting = Some(cx.ui.after(READING, READ));
+        }
+        if let Content::Pages(pages) = &mut self.content {
+            pages.renew(Arc::clone(&reading.paper));
+            if self.find.is_some() {
+                self.look_for(cx);
+            }
+        }
+    }
+
+    /// Runs `work` for the paper on the screen.
+    fn read<A: App>(
+        &self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        work: impl FnOnce(&Path, &Cancel) -> Read + Send + 'static,
+    ) -> Cancel
+    where
+        A::Msg: Send,
+    {
+        let path = self.facts.as_ref().map_or_else(PathBuf::new, |facts| facts.path.clone());
+        let part = self.part;
+        cx.ui.spawn(move |cancel| Box::new(Said::Read(part, work(&path, cancel))))
+    }
+
+    /// Lays the pages out for the room there is, and has those drawn that are missing.
+    pub(super) fn turn_pages<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        let Some(reading) = &self.reading else { return };
+        let is_full = cx.ui.pictures_can().colors == Colors::Full;
+        if is_full && !matches!(self.content, Content::Pages(_)) {
+            let paper = Arc::clone(&reading.paper);
+            self.turn_over(cx, Content::Pages(Pages::new(paper, self.zoom, None)));
+        } else if !is_full && reading.text.is_none() {
+            // that of a paper written anew stays until its new words are there
+            if !matches!(self.content, Content::Code(_)) {
+                self.turn_over(cx, Content::None);
+            }
+            let text = self.read(cx, |path, cancel| {
+                let text = pdf::text(path, cancel);
+                Read::Text(text.map(|(text, lines)| (Text::new(text), lines)))
+            });
+            if let Some(reading) = &mut self.reading {
+                reading.text = Some(text);
+            }
+        }
+        if self.reading.as_ref().is_some_and(|it| it.unread && it.chapters.is_none()) {
+            let chapters = self.read(cx, move |path, cancel| {
+                Read::Chapters(pdf::contents(path, pdf::TIME, cancel).unwrap_or_default())
+            });
+            if let Some(reading) = &mut self.reading {
+                reading.chapters = Some(chapters);
+            }
+        }
+        let rect = cx.ui.rect();
+        let size = Size::new(rect.w, rect.h);
+        let area = self.areas(size).content;
+        if area.w < 4 || area.h < 1 {
+            return;
+        }
+        let was = self.reading.as_mut().and_then(|reading| reading.size.replace(size));
+        if self.refit.is_none() && was.is_some_and(|was| was != size) {
+            // it hears of its new size only after this frame
+            self.refit = Some(cx.ui.after(RESIZED, REFIT));
+        }
+        if let Content::Pages(pages) = &mut self.content {
+            pages.fit(area, cx.ui.cell_pixels());
+        }
+        // a room that still changes is not drawn for
+        while self.refit.is_none()
+            && let Content::Pages(pages) = &mut self.content
+            && let Some((page, print)) = pages.wants()
+        {
+            let Some(paper) = self.reading.as_ref().map(|it| Arc::clone(&it.paper)) else { return };
+            let job = self.read(cx, move |path, cancel| {
+                Read::Page(page, print, pdf::page(path, &paper, page, print, cancel).ok())
+            });
+            if let Content::Pages(pages) = &mut self.content {
+                pages.begun(page, print, job);
+            }
+        }
+        if let Content::Pages(pages) = &mut self.content {
+            pages.mark(|still| cx.ui.picture(still));
+        }
+    }
+
+    /// Shows the same paper another way, at the same page.
+    fn turn_over<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
+        let (reading, page) = (self.reading.take(), self.page());
+        self.set_content(cx, content);
+        self.reading = reading;
+        if let Some(reading) = &mut self.reading {
+            reading.leave_off();
+        }
+        self.go_to_page(page);
+    }
+
+    pub(super) fn was_read<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, read: Read)
+    where
+        A::Msg: Send,
+    {
+        match (read, &mut self.content) {
+            (Read::Chapters(chapters), _) => {
+                if let Some(reading) = &mut self.reading {
+                    reading.unread = false;
+                    reading.list(Contents::new(chapters));
+                }
+            }
+            (Read::Page(page, print, pixels), Content::Pages(pages)) => {
+                pages.drawn(page, print, pixels, |still| cx.ui.picture(still));
+            }
+            (Read::Words(words), Content::Pages(pages)) => {
+                pages.set_words(words);
+                if self.find.is_some() {
+                    self.look_for(cx);
+                }
+            }
+            (Read::Text(Ok((text, lines))), Content::None | Content::Code(_)) => {
+                self.take_text(Arc::new(text), lines);
+                if self.find.is_some() {
+                    self.look_for(cx);
+                }
+            }
+            (Read::Text(Err(Failed::Because(why))), Content::None | Content::Code(_)) => {
+                self.set_content(cx, Content::Words(why));
+            }
+            (Read::Text(Err(failed)), Content::None) if failed != Failed::Cancelled => {
+                self.set_content(cx, Content::Words(failed.to_string()));
+            }
+            _ => {}
+        }
+    }
+
+    /// Shows the text of the paper, each page of which begins with one of `lines`, from the page
+    /// and the line of it that were there before.
+    fn take_text(&mut self, text: Arc<Text>, lines: Vec<usize>) {
+        let Some(reading) = &mut self.reading else { return };
+        let old = std::mem::replace(&mut reading.lines, lines.clone());
+        // the page of the line at the top: at its end a text says the last one
+        let (page, down, mut code) = match std::mem::replace(&mut self.content, Content::None) {
+            Content::Code(mut code) => {
+                let top = code.top();
+                let page = page_of(&old, top);
+                code.grow(text);
+                (page, top - old.get(page).map_or(0, |&first| first.min(top)), code)
+            }
+            _ => (reading.begins, 0, Code::new(text, None)),
+        };
+        code.numbers = false;
+        code.set_wrap(true);
+        let page = page.min(lines.len().max(1) - 1);
+        let next = lines.get(page + 1).map_or(usize::MAX, |&next| next - 1);
+        code.go_to_line((lines.get(page).copied().unwrap_or(0) + down).min(next));
+        code.partings = lines;
+        self.content = Content::Code(code);
+    }
+
+    /// Has the words of the pages read, unless that was done.
+    pub(super) fn need_words<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        let is_needed = matches!(self.content, Content::Pages(_))
+            && self.reading.as_ref().is_some_and(|reading| reading.words.is_none());
+        if !is_needed {
+            return;
+        }
+        // one that can't be read is one without words
+        let words =
+            self.read(cx, |path, cancel| Read::Words(pdf::words(path, cancel).unwrap_or_default()));
+        if let Some(reading) = &mut self.reading {
+            reading.words = Some(words);
+            if let Some(timer) = reading.waiting.take() {
+                cx.ui.cancel(timer);
+            }
+        }
+    }
+
+    // ---- where one is ----------------------------------------------------------------------
+
+    /// The page one reads, from 0.
+    pub(super) fn page(&self) -> usize {
+        match (&self.content, &self.reading) {
+            (Content::Pages(pages), _) => pages.page(),
+            (Content::Code(code), Some(reading)) => {
+                let last = reading.lines.len().max(1) - 1;
+                match code.rows().percent() {
+                    Some(100) => last,
+                    _ => page_of(&reading.lines, code.top()),
+                }
+            }
+            (_, Some(reading)) => reading.begins,
+            _ => 0,
+        }
+    }
+
+    pub(super) fn go_to_page(&mut self, page: usize) {
+        match (&mut self.content, &mut self.reading) {
+            (Content::Pages(pages), _) => pages.go_to_page(page),
+            (Content::Code(code), Some(reading)) => {
+                if let Some(&line) = reading.lines.get(page) {
+                    code.go_to_line(line);
+                }
+            }
+            (_, Some(reading)) => reading.begins = page.min(reading.paper.pages.len() - 1),
+            _ => {}
+        }
+    }
+
+    /// To the page after or before this one.
+    fn step_page(&mut self, forward: bool) {
+        if let Content::Pages(pages) = &mut self.content {
+            pages.step(forward);
+        } else {
+            let page = self.page();
+            self.go_to_page(if forward { page + 1 } else { page.saturating_sub(1) });
+        }
+    }
+
+    fn step_chapter(&mut self, forward: bool) -> bool {
+        let contents = self.reading.as_ref().and_then(|reading| reading.contents.as_ref());
+        let Some(contents) = contents else { return false };
+        if let Some(page) = contents.step(self.page(), forward) {
+            self.go_to_page(page);
+        }
+        true
+    }
+
+    fn toggle_contents(&mut self, whole: i32) -> bool {
+        let contents = self.reading.as_mut().and_then(|reading| reading.contents.as_mut());
+        let Some(contents) = contents else { return false };
+        contents.wanted = Some(contents.columns(whole) == 0);
+        true
+    }
+
+    /// Where one is, as `3 / 12`; nothing where there is one page.
+    pub(super) fn place_in_paper(&self) -> Option<String> {
+        let reading = self.reading.as_ref().filter(|reading| reading.paper.pages.len() > 1)?;
+        let page = match reading.typed {
+            Some(typed) => format!("{typed}_"),
+            None => (self.page() + 1).to_string(),
+        };
+        Some(format!("{page} / {}", reading.paper.pages.len()))
+    }
+
+    // ---- painting, keys and pointer --------------------------------------------------------
+
+    /// Paints the list of chapters into `list`, and the row under the pages.
+    pub(super) fn paint_reading(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        list: Option<Rect>,
+        foot: Option<i32>,
+    ) {
+        let page = self.page();
+        let place = self.place_in_paper();
+        let Some(reading) = &mut self.reading else { return };
+        if let (Some(contents), Some(list)) = (&mut reading.contents, list) {
+            contents.paint(canvas, list, page);
+        }
+        if let Some(y) = foot {
+            let zoom = match &self.content {
+                Content::Pages(pages) => Some(pages.zoom().to_string()),
+                _ => None,
+            };
+            let contents = reading.contents.is_some().then_some(list.is_some());
+            let says = Says { contents, place: place.as_deref(), zoom: zoom.as_deref() };
+            self.foot.paint(canvas, y, &says);
+        }
+    }
+
+    /// The keys of a paper that are the same whichever way it is shown.
+    pub(super) fn reading_key<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        key: &KeyEvent,
+    ) -> bool {
+        let Some(reading) = &mut self.reading else { return false };
+        if key.ctrl || key.alt {
+            return false;
+        }
+        let typed = reading.typed.take();
+        let last = reading.paper.pages.len();
+        if key.key != Key::Char {
+            return typed.is_some() && matches!(key.key, Key::Enter | Key::Escape);
+        }
+        match key.ch {
+            // one digit after the other: 1, 12, 123
+            '0'..='9' if typed.is_some() || key.ch != '0' => {
+                let digit = key.ch as usize - '0' as usize;
+                let number = typed.unwrap_or(0) * 10 + digit;
+                let number = if number <= last { number } else { digit.clamp(1, last) };
+                reading.typed = Some(number);
+                self.go_to_page(number - 1);
+                true
+            }
+            't' => self.toggle_contents(cx.ui.rect().w),
+            'n' | ']' => self.step_chapter(true),
+            'p' | '[' => self.step_chapter(false),
+            // the text of a paper has whole paragraphs for lines: it is never shown unwrapped
+            'w' => matches!(self.content, Content::Code(_)),
+            _ => false,
+        }
+    }
+
+    /// A mouse event that isn't for the pages themselves; `at` is its point in the widget.
+    pub(super) fn reading_mouse<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        event: &MouseEvent,
+        at: Point,
+    ) -> bool {
+        let rect = cx.ui.rect();
+        let Areas { list, foot, .. } = self.areas(Size::new(rect.w, rect.h));
+        let Some(reading) = &mut self.reading else { return false };
+        if event.kind != MouseKind::Motion {
+            reading.typed = None;
+        }
+        if reading.held {
+            reading.held = event.kind != MouseKind::Release;
+            return false;
+        }
+        if let (Some(contents), Some(_)) = (&mut reading.contents, list) {
+            let origin = Point::new(rect.x, rect.y);
+            match contents.mouse(event, origin, cx.ui.cell_pixels().h) {
+                Hit::Go(page) => {
+                    self.go_to_page(page);
+                    return true;
+                }
+                Hit::Used => return true,
+                Hit::Nothing => {}
+            }
+        }
+        let is_press = event.kind == MouseKind::Press && event.button == 0;
+        if Some(at.y) != foot {
+            reading.held = is_press;
+            return false;
+        }
+        match self.foot.at(at).filter(|_| is_press) {
+            Some(Button::Contents) => _ = self.toggle_contents(rect.w),
+            Some(Button::Back) => self.step_page(false),
+            Some(Button::Next) => self.step_page(true),
+            Some(button) => {
+                if let Content::Pages(pages) = &mut self.content {
+                    match button {
+                        Button::Smaller => pages.zoom_by(false),
+                        Button::Larger => pages.zoom_by(true),
+                        _ => pages.toggle_whole(),
+                    }
+                }
+            }
+            None => return false,
+        }
+        true
+    }
+
+    /// How large the next paper is shown: as this one was made, unless by a step of its own.
+    pub(super) fn next_zoom(&self) -> Zoom {
+        match &self.content {
+            Content::Pages(pages) if !matches!(pages.zoom(), Zoom::By(_)) => pages.zoom(),
+            _ => self.zoom,
+        }
+    }
+
+    pub(super) fn pointer_left_list(&mut self) -> bool {
+        let contents = self.reading.as_mut().and_then(|reading| reading.contents.as_mut());
+        contents.is_some_and(Contents::pointer_left)
+    }
+
+    pub(super) fn waited(&mut self) {
+        if let Some(reading) = &mut self.reading {
+            reading.waiting = None;
+        }
+    }
+
+    /// Its timer, to be ended with it.
+    pub(super) fn close_reading(&mut self) -> Option<AnimId> {
+        self.foot = Foot::default();
+        self.reading.take().and_then(|mut reading| reading.waiting.take())
+    }
+}
+
+/// The page a line is on, when each begins with one of `lines`.
+fn page_of(lines: &[usize], line: usize) -> usize {
+    lines.partition_point(|&first| first <= line).max(1) - 1
+}

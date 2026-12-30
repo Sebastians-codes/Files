@@ -125,7 +125,9 @@ impl Widget<Files> for Pane {
         }
         Pane::scroll_to(cx.app, &flow, rect.h, offset);
         let shown = flow.shown(cx.app.listing().offset, rect.h);
-        cx.app.tab().folder.in_view(shown.clone());
+        if cx.app.tab().find.is_none() {
+            cx.app.tab().folder.in_view(shown.clone());
+        }
         let cell = cx.ui.cell_pixels();
         if let Mode::Grid(size) = mode {
             grid::want(cx.app, size, cell, shown.clone());
@@ -145,7 +147,18 @@ impl Widget<Files> for Pane {
         let flow = flow(cx.app, canvas.width());
         let listing = cx.app.listing();
         let view = flow.scroll(listing.offset, canvas.height());
-        let said = listing.shown.as_ref().and_then(|shown| match &shown.state {
+        let find = cx.app.tab().find.as_ref();
+        if let Some(find) = find.filter(|_| listing.len() == 0) {
+            let said = match () {
+                () if find.text.is_empty() => "Type to search below this folder",
+                () if !find.done(listing) => "Searching…",
+                () => "Nothing found",
+            };
+            canvas.text_centered(canvas.height() / 2, said, ink(theme.dim, theme.panel_bg));
+        }
+        let said = listing.shown.as_ref().filter(|_| find.is_none()).and_then(|shown| match &shown
+            .state
+        {
             State::Failed(error) => Some(format!("This folder cannot be read: {error}")),
             State::Gone => Some("This folder is gone".to_owned()),
             State::Ready if shown.is_empty() && shown.filtered > 0 => {
