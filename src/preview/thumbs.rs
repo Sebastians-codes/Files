@@ -87,6 +87,11 @@ impl Thumbs {
         Self { folder: cache.join("thumbnails").into(), turns: Arc::new(turns) }
     }
 
+    /// Where the places are kept that books and web pages were left at.
+    pub fn shelf(&self) -> PathBuf {
+        self.folder.with_file_name("files").join("reading")
+    }
+
     /// How many pictures are made at a time at most, whoever asks.
     pub fn at_once(&self) -> usize {
         self.turns.all

@@ -164,7 +164,6 @@ struct Frame {
     rows: Vec<Vec<CellAt>>,
     /// For how many more rows each column is taken by a cell above.
     taken: Vec<u32>,
-    head: bool,
 }
 
 struct CellAt {
@@ -722,7 +721,7 @@ impl Reader<'_> {
         });
         self.line.links.retain_mut(|(range, _)| {
             range.end = range.end.min(kept);
-            !range.is_empty()
+            range.start < range.end
         });
         let kind = match &self.within.under {
             Under::Text => Kind::Words,
@@ -765,7 +764,6 @@ impl Reader<'_> {
                 ids: self.page.ids.len(),
                 rows: Vec::new(),
                 taken: Vec::new(),
-                head: false,
             });
         }
     }

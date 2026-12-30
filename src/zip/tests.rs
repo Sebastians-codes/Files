@@ -11,7 +11,9 @@ pub fn zipped(files: &[(&str, &[u8])]) -> Vec<u8> {
     let mut zip = Vec::new();
     let mut list = Vec::new();
     for (name, bytes) in files {
-        add(&mut zip, &mut list, name, bytes, DEFLATED);
+        // a book is known by what stands unpacked at its start
+        let way = if *name == "mimetype" { STORED } else { DEFLATED };
+        add(&mut zip, &mut list, name, bytes, way);
     }
     end(&mut zip, &list, files.len() as u16);
     zip
