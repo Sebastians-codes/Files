@@ -8,6 +8,7 @@ mod open;
 mod paint;
 mod pathbar;
 mod rows;
+mod settings_page;
 mod sidebar;
 mod thumbs;
 mod views;
@@ -30,7 +31,7 @@ use crate::desktop::{self, drives, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types};
 use crate::read::{Folder, Look, Shown, Sort, State};
-use crate::settings::{FolderView, Folders, Preview as PreviewAt, Settings, View as ViewKind};
+use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
@@ -114,6 +115,11 @@ pub enum Msg {
     Preview(PreviewEvent),
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
+    OpenSettings,
+    /// An option, by its place in the table, and its new word.
+    Set(usize, String),
+    EditSetting(usize),
+    TrashNow(Id<Modal<Files>>, Vec<PathBuf>),
 }
 
 /// The folders the window works with: the user's own, or a test's.
@@ -122,10 +128,13 @@ pub struct Env {
     pub ops: ops::Dirs,
     /// Where small pictures are kept.
     pub cache: PathBuf,
+    /// Where the settings file is.
+    pub settings: PathBuf,
 }
 
 pub struct Files {
     env: Env,
+    settings: Settings,
     places: Vec<Item>,
     drives: Vec<(drives::Volume, Option<drives::Usage>)>,
     /// Copies and moves cut off, waiting to be asked about.
@@ -149,7 +158,6 @@ pub struct Files {
     pictures: Pictures,
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
-    settings: Settings,
     folders: Folders,
     saver: Saver,
     /// The folder's width as last drawn.
@@ -269,6 +277,9 @@ impl Files {
     /// Goes into the folder under the cursor, or opens the file there.
     fn enter(&mut self, ui: &mut Ui<Self>) {
         match self.here() {
+            Some((path, true)) if self.settings.opens == settings::Opens::Tab => {
+                self.new_tab(ui, path);
+            }
             Some((path, true)) => self.open(ui, path),
             Some((path, false)) => self.open_file(ui, path),
             None => {}
@@ -308,21 +319,18 @@ impl Files {
         self.saver.save(self.settings.clone(), self.folders.clone());
     }
 
-    /// Takes settings changed on their page: every tab shows by them at once.
-    #[cfg_attr(not(test), expect(dead_code, reason = "the settings page calls it"))]
-    fn set_settings(&mut self, settings: Settings) {
-        self.settings = settings;
-        self.hidden = self.settings.hidden;
-        self.pictures.forget();
+    /// Has every tab show by the settings as they are now.
+    fn look_again(&mut self) {
         for at in 0..self.tabs.len() {
             let tab = &self.tabs[at];
             let (view, look) = self.look_at(tab.folder.path(), tab.listing.look.clone());
             let tab = &mut self.tabs[at];
+            if tab.view.view != view.view {
+                (tab.listing.offset, tab.listing.reveal) = (0, true);
+            }
             (tab.view, tab.listing.look) = (view, look.clone());
-            (tab.listing.offset, tab.listing.reveal) = (0, true);
             tab.folder.set_look(look);
         }
-        self.save();
     }
 
     fn is_grid(&self) -> bool {
@@ -495,6 +503,7 @@ impl Files {
                 paste,
                 MenuItem::separator(),
                 item("Back", "b", Msg::Back),
+                item("Settings…", ",", Msg::OpenSettings),
             ],
         };
         ui.open(ContextMenu::new(items, at));
@@ -595,6 +604,8 @@ impl Files {
         let shows = self.shows;
         if key.ctrl && matches!(ch, '1' | '2') {
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
+        } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
+            self.listing_mut().mark();
         } else if key.key == Key::Space {
             self.set_shows(ui, Shows { big: !shows.big, ..shows });
         } else if shows.big && key.key == Key::Escape {
@@ -642,7 +653,11 @@ impl Files {
                 Key::Right if grid => self.listing_mut().step(1, key.shift),
                 Key::Home => self.listing_mut().step(isize::MIN, key.shift),
                 Key::End => self.listing_mut().step(isize::MAX, key.shift),
+                Key::Backspace if self.settings.backspace == settings::Backspace::Back => {
+                    self.back(ui);
+                }
                 Key::Left | Key::Backspace => self.up(ui),
+                Key::Enter if self.settings.enter == settings::Enter::Rename => self.rename(ui),
                 Key::Right | Key::Enter => self.enter(ui),
                 Key::Delete if key.shift => self.delete(ui),
                 Key::Delete => self.trash(ui),
@@ -665,8 +680,11 @@ impl Files {
                     '-' if grid => self.resize_grid(-1),
                     'i' => {
                         self.set_shows(ui, Shows { side: !shows.side, ..shows });
-                        self.settings.preview =
-                            if shows.side { PreviewAt::Off } else { PreviewAt::Right };
+                        self.settings.preview = if shows.side {
+                            settings::Preview::Off
+                        } else {
+                            settings::Preview::Right
+                        };
                         self.save();
                     }
                     'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
@@ -692,6 +710,7 @@ impl Files {
                     '.' => self.toggle_hidden(),
                     '/' | 'f' => self.ask_filter(ui),
                     't' => self.terminal_here(ui),
+                    ',' => self.open_settings(ui),
                     'b' => self.back(ui),
                     // Alt and the arrows are hyq's own
                     'B' => self.forward(ui),
@@ -798,6 +817,14 @@ impl App for Files {
             Msg::Go(typed) => self.go(ui, &typed),
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
+            Msg::OpenSettings => self.open_settings(ui),
+            Msg::Set(at, word) => self.set(ui, at, &word),
+            Msg::EditSetting(at) => self.edit_setting(ui, at),
+            Msg::TrashNow(modal, paths) => {
+                ui.close(modal);
+                self.listing_mut().clear();
+                self.start(ui, ops::Op::Trash(paths));
+            }
             Msg::Preview(event) => self.previewed(ui, event),
             Msg::Thumb(of, thumb) => {
                 let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
@@ -865,6 +892,17 @@ fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
     items
 }
 
+/// Under a previewed file's name: "3.0 kB · Today 12:44 · Picture".
+fn detail(facts: &crate::preview::Facts) -> String {
+    let mut said = vec![format::size(facts.size)];
+    if let Some(time) = facts.modified {
+        said.push(format::date(time, std::time::SystemTime::now()));
+    }
+    let kind = facts.path.file_name().map(|name| kind::Kind::of(crate::read::Kind::File, name));
+    said.extend(kind.map(|kind| kind.word().to_owned()));
+    said.join(" · ")
+}
+
 /// Tells a file's type; the database is read by whoever asks first, off the window's thread.
 fn types(dirs: &desktop::Dirs) -> Types {
     let (dirs, db) = (dirs.clone(), OnceLock::new());
@@ -873,15 +911,26 @@ fn types(dirs: &desktop::Dirs) -> Types {
 
 /// The window on `home`, without a terminal yet.
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
+    let loaded = Settings::load(&env.settings);
+    let said = loaded.settings;
+    format::set_style(said.sizes, said.dates);
+    if let Some(problem) = loaded.problems.first() {
+        ui.toast(format!("Settings: {problem}"));
+    }
     let page = ui.root(Container::column());
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
     let strip = ui.add(page, tabs.height(1));
-    ui.add(page, PathBar::default().height(1));
+    // its second row keeps the folder's own head off the path
+    ui.add(page, PathBar::default().height(2));
     let split = ui.add(page, Split::new(0.2).grow(1.0));
     let (_, content) = Split::panes(ui, split, Sidebar::default(), Container::row());
     let types = types(&env.desktop);
-    let preview = || Preview::new(Arc::clone(&types), Thumbs::new(&env.cache));
+    let preview = || {
+        let mut preview = Preview::new(Arc::clone(&types), Thumbs::new(&env.cache));
+        preview.detail = Some(detail);
+        preview
+    };
     let folder = ui.add(content, Pane::default());
     let side = ui.add(content, preview());
     let big = ui.add(page, preview());
@@ -900,6 +949,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     for id in [side.raw(), big.raw()] {
         ui.set_collapsed(id, true);
     }
+    let shows = Shows { side: said.preview != settings::Preview::Off, ..Shows::default() };
+    ui.set_collapsed(side, !shows.side);
     let pictures = Pictures::default();
     let sender = ui.sender();
     pictures.start(&env.cache, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
@@ -912,12 +963,12 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     });
     let width = ui.size().w.max(1);
     Split::set_ratio(ui, split, (SIDEBAR as f32 / width as f32).min(0.4));
-    let config = env.desktop.config_home.join("files");
-    let loaded = Settings::load(&config);
     let mut files = Files {
         places: first_places(&env),
         drives: Vec::new(),
         cut_off: Vec::new(),
+        saver: Saver::start(env.settings.clone(), ui.sender()),
+        folders: Folders::load(&env.settings),
         env,
         tabs: Vec::new(),
         current: 0,
@@ -929,23 +980,14 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         history: ops::History::default(),
         held: HashSet::new(),
         cut: false,
-        hidden: false,
-        saver: Saver::start(config.clone(), ui.sender()),
-        folders: Folders::load(&config),
-        settings: loaded.settings,
+        hidden: said.hidden,
+        settings: said,
         width: std::cell::Cell::new(0),
         panes,
-        shows: Shows::default(),
+        shows,
         pictures,
         across: 1,
     };
-    files.hidden = files.settings.hidden;
-    if files.settings.preview == PreviewAt::Right {
-        files.set_shows(ui, Shows { side: true, ..files.shows });
-    }
-    if let Some(problem) = loaded.problems.first() {
-        ui.toast(format!("Settings: {problem}"));
-    }
     let tab = files.tab_on(ui, start);
     files.tabs.push(tab);
     files.titles(ui);
@@ -1013,9 +1055,14 @@ pub fn run(start: Start) -> io::Result<()> {
     let cache = std::env::var_os("XDG_CACHE_HOME")
         .filter(|at| !at.is_empty())
         .map_or_else(|| desktop.home.join(".cache"), PathBuf::from);
-    let env = Env { desktop, ops: ops::Dirs::from_env(), cache };
+    let settings = desktop.config_home.join("files");
+    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings };
+    let said = Settings::load(&env.settings).settings;
+    let chosen = (said.start == settings::Start::Folder && !said.start_folder.is_empty())
+        .then(|| PathBuf::from(said.start_folder));
     let folder = start
         .folder
+        .or(chosen)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| env.desktop.home.clone());
     let tools = drives::Tools::find(&env.desktop);
@@ -1063,6 +1110,7 @@ mod tests {
             },
             ops: ops::Dirs { data: at.join("data"), mounts: Vec::new() },
             cache: at.join("cache"),
+            settings: at.join("config/files"),
         };
         let mut ui = Ui::new(100, 30);
         let app = build(&mut ui, env, at.join("home"));
@@ -1150,21 +1198,29 @@ mod tests {
     }
 
     #[test]
-    fn settings_changed_show_at_once() {
-        let (mut ui, mut app, home) = window("app-settings");
-        std::fs::write(home.join(".secret"), "x").unwrap();
-        until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        let settings = Settings { hidden: true, view: ViewKind::Grid, ..Settings::default() };
-        app.set_settings(settings);
-        until(&mut ui, &mut app, |app| app.listing().len() == 3 && app.across > 1);
-    }
-
-    #[test]
     fn a_typed_path_goes_to_a_file_in_its_folder() {
         let (mut ui, mut app, home) = window("app-path");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         std::fs::write(home.join("box/deep"), "x").unwrap();
         app.go(&mut ui, "box/deep");
         until(&mut ui, &mut app, |app| app.listing().targets() == [home.join("box/deep")]);
+    }
+
+    #[test]
+    fn a_setting_is_done_and_written_down() {
+        let (mut ui, mut app, home) = window("app-settings");
+        std::fs::write(home.join(".dot"), "x").unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let at = settings::OPTIONS.iter().position(|option| option.name == "hidden").unwrap();
+        app.set(&mut ui, at, "on");
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        let folder = app.env.settings.clone();
+        until(&mut ui, &mut app, |_| Settings::load(&folder).settings.hidden);
+        let at = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+        app.set(&mut ui, at, "grid");
+        app.changed(&mut ui);
+        until(&mut ui, &mut app, |app| app.across > 1);
+        press(&mut ui, &mut app, ',', false);
+        ui.frame(&mut app, &mut Vec::new());
     }
 }

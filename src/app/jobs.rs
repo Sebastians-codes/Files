@@ -323,10 +323,26 @@ impl Files {
 
     pub fn trash(&mut self, ui: &mut Ui<Self>) {
         let paths = self.listing().targets();
-        if !paths.is_empty() {
+        if paths.is_empty() {
+            return;
+        }
+        if !self.settings.ask_trash {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
+            return;
         }
+        let what = match paths.as_slice() {
+            [one] => format!("“{}”", shown(one)),
+            many => format!("{} items", many.len()),
+        };
+        let modal =
+            ui.open(Modal::new(format!("Move {what} to the trash?")).chip("Move").chip("Keep"));
+        let mut paths = Some(paths);
+        ui.on(modal, move |event| match event {
+            ModalEvent::Chip(0) => paths.take().map(|paths| Msg::TrashNow(modal, paths)),
+            ModalEvent::Chip(_) => Some(Msg::Close(modal)),
+            _ => None,
+        });
     }
 
     /// Asks before what cannot be undone.
