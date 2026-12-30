@@ -6,8 +6,8 @@ use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
-use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
-use qxtui::render::width;
+use qxtui::core::{Cx, Drag, DragData, DropEffect, Flags, Offer, View, Widget};
+use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::carry;
@@ -55,13 +55,85 @@ pub struct Sidebar {
     top: i32,
     /// The place that what is dragged over the window would go into.
     over: Option<usize>,
+    /// A bookmark pressed, which may be dragged up or down.
+    armed: Option<(String, String, (i32, i32))>,
+    /// The row under which what is dragged would be put among the bookmarks.
+    line: Option<i32>,
+}
+
+/// A bookmark of the sidebar being dragged, by its address.
+struct Marked(String);
+
+/// Where among the bookmarks something would be put.
+#[derive(Debug, PartialEq)]
+struct Slot {
+    /// The row the line is drawn under, counted from the list's first.
+    under: i32,
+    /// The bookmark it would come ahead of; `None`: it would be the last.
+    before: Option<String>,
+}
+
+/// The slot a drag over row `y` means. `part` says how far down its cell the pointer is,
+/// where that is known; `moving` is the bookmark dragged, if it is one.
+fn slot_at(items: &[Item], y: i32, part: Option<f32>, moving: Option<&str>) -> Option<Slot> {
+    let mut head = 0;
+    let mut rest = items.iter();
+    loop {
+        match rest.next()? {
+            Item::Head(title) if *title == "BOOKMARKS" => break,
+            item => head += height(item),
+        }
+    }
+    let marks: Vec<&str> = rest
+        .map_while(|item| match item {
+            Item::Place { role: Role::Mark(address), .. } => Some(address.as_str()),
+            _ => None,
+        })
+        .collect();
+    let count = marks.len() as i32;
+    let row = y - head - 1;
+    let slot = match () {
+        () if row == -1 => 0,
+        // the blank row that ends the section
+        () if row == count => count,
+        () if row < 0 || row > count => return None,
+        () => match (part, moving.and_then(|a| marks.iter().position(|m| *m == a))) {
+            (Some(part), Some(_)) => row + i32::from(part >= 0.5),
+            // the middle of a row is the folder itself
+            (Some(part), None) if part < 0.25 => row,
+            (Some(part), None) if part >= 0.75 => row + 1,
+            (None, Some(from)) => row + i32::from(row > from as i32),
+            _ => return None,
+        },
+    };
+    let before = marks.get(slot as usize).map(|&address| address.to_owned());
+    Some(Slot { under: head + slot, before })
+}
+
+impl Sidebar {
+    fn slot(&self, cx: &Cx<'_, Files, ()>, drag: &Drag, at: qxtui::Point) -> Option<Slot> {
+        let high = cx.ui.cell_pixels().h;
+        let part = drag
+            .pixel()
+            .filter(|_| high > 0)
+            .map(|pixel| (pixel.y - drag.at().y * high) as f32 / high as f32);
+        let moving = drag.payload().downcast_ref::<Marked>().map(|marked| marked.0.as_str());
+        slot_at(&cx.app.places, at.y + self.top, part, moving)
+    }
+
+    /// Draws the line where a drop would put something, or takes it away.
+    fn point(&mut self, cx: &mut Cx<'_, Files, ()>, under: Option<i32>) {
+        if std::mem::replace(&mut self.line, under) != under {
+            cx.ui.repaint();
+        }
+    }
 }
 
 impl Widget<Files> for Sidebar {
     type Event = ();
 
     fn flags(&self) -> Flags {
-        Flags { clickable: true, as_painted: true, ..Flags::default() }
+        Flags { clickable: true, as_painted: true, captures_mouse: true, ..Flags::default() }
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
@@ -140,6 +212,32 @@ impl Widget<Files> for Sidebar {
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+        let y = event.y - cx.ui.rect().y + self.top;
+        match event.kind {
+            MouseKind::Press if event.button == 0 => {
+                let pressed = item_at(&cx.app.places, y).map(|at| &cx.app.places[at]);
+                self.armed = match pressed {
+                    Some(Item::Place { name, role: Role::Mark(address), .. }) => {
+                        Some((address.clone(), name.clone(), (event.x, event.y)))
+                    }
+                    _ => None,
+                };
+                return false;
+            }
+            MouseKind::Release => self.armed = None,
+            MouseKind::Motion if event.button == 0 => {
+                if let Some((address, label, _)) =
+                    self.armed.take_if(|(.., from)| *from != (event.x, event.y))
+                {
+                    let payload = Box::new(Marked(address));
+                    let data = DragData { payload, label, count: 1, lift: None };
+                    let me = cx.ui.me();
+                    cx.ui.begin_drag(me, data, qxtui::Point::new(event.x, event.y));
+                    return true;
+                }
+            }
+            _ => {}
+        }
         let step = match event.kind {
             MouseKind::WheelUp => -3,
             MouseKind::WheelDown => 3,
