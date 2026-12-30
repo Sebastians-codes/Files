@@ -7,7 +7,6 @@ use qxtui::render::CellBuffer;
 use qxtui::terminal::pictures::{Format as Pixels, Pictures};
 use qxtui::{Color, Rect, Size};
 
-use super::super::glass::tests::{small_glass, striped};
 use super::*;
 
 fn folder(name: &str) -> PathBuf {
@@ -191,7 +190,7 @@ fn watch(run: &Run, source: &Source, folder: &Path, meanwhile: impl FnOnce(&dyn 
     let pictures = Pictures::default();
     pictures.give_up_waiting();
     let (id, frames) = pictures.video(Size::new(32, 24), Pixels::Rgba);
-    let screen = Screen { glass: Glass::new(frames), rate: 25.0 };
+    let screen = Screen { frames, rate: 25.0 };
     let tape = tape(folder);
     let shown = || {
         let (mut buffer, all) = (CellBuffer::new(4, 2), Rect::new(0, 0, 4, 2));
@@ -289,8 +288,7 @@ fn what_is_no_video_is_said_to_be_none() {
     let (_, frames) = pictures.video(Size::new(32, 24), Pixels::Rgba);
     let run = Run::new(Some(FIT), false, 0.0, false);
     let source = Source { path, format: Format::Matroska };
-    let said =
-        run.play(&source, Some(Screen { glass: Glass::new(frames), rate: 25.0 }), &[], &|_| ());
+    let said = run.play(&source, Some(Screen { frames, rate: 25.0 }), &[], &|_| ());
     assert_eq!(said, Err(Failed::Because(UNREADABLE.into())));
 }
 
@@ -315,18 +313,24 @@ fn what_is_laid_over_a_video_shows_while_it_stands_still_too() {
 }
 
 #[test]
-fn a_frame_at_rest_is_put_again_once_there_is_memory_of_its_size() {
-    let (mut glass, stripes) = small_glass();
+fn a_frame_of_the_size_before_is_not_put_while_those_of_a_new_one_are_to_come() {
+    let pictures = Pictures::default();
+    pictures.give_up_waiting();
+    let old = Size::new(2, 2);
+    let (_, mut frames) = pictures.video(old, Pixels::Rgba);
     let run = Run::new(None, false, 0.0, true);
-    let mut plate = Plate::default();
-    assert_eq!(plate.rest(&run, &mut glass), REST, "with nothing there yet");
-    let size = Size::new(8, 8);
-    glass.resize(size);
-    plate.take(&mut striped(), size);
-    assert!(plate.put(&run, &mut glass) && stripes() < 7);
-    let since = Instant::now();
-    while stripes() < 7 {
-        assert!(since.elapsed() < Duration::from_secs(5));
-        thread::sleep(plate.rest(&run, &mut glass));
-    }
+    let mut plate = Plate { asked: old, ..Plate::default() };
+    plate.take(&mut vec![255; 16], old);
+    assert!(plate.put(&run, &mut frames));
+
+    let laid = |bar| Laid { of: old, bar: Some(([0.0, 0.0, 2.0, 2.0], bar)), ..Laid::default() };
+    run.lay(laid(0.5));
+    plate.rest(&run, &mut frames);
+    assert!(plate.laid == laid(0.5));
+
+    plate.asked = Size::new(64, 48);
+    frames.resize(plate.asked);
+    run.lay(laid(1.0));
+    plate.rest(&run, &mut frames);
+    assert!(plate.laid == laid(0.5), "it has too few pixels for that");
 }
