@@ -3472,6 +3472,14 @@ pub(super) mod tests {
         mouse(&mut ui, &mut app, MouseKind::Release, first, false);
         assert_eq!(kept(&app), ["more", "box", "tools"]);
         assert_eq!(app.tab().folder.path(), home, "a drag is no click");
+        // and downwards, ahead of the one it is let go above
+        mouse(&mut ui, &mut app, MouseKind::Press, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Motion, third, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, third, false);
+        assert_eq!(kept(&app), ["box", "tools", "more"]);
+        mouse(&mut ui, &mut app, MouseKind::Press, third, false);
+        mouse(&mut ui, &mut app, MouseKind::Motion, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, first, false);
         mouse(&mut ui, &mut app, MouseKind::Press, first, false);
         mouse(&mut ui, &mut app, MouseKind::Release, first, false);
         assert_eq!(app.tab().folder.path(), home.join("more"));

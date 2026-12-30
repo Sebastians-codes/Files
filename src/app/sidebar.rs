@@ -503,9 +503,8 @@ mod tests {
             Item::Gap,
         ];
         let slot = |y, part, moving| slot_at(&items, y, part, moving);
-        let before = |under, before: Option<&str>| {
-            Some(Slot { under, before: before.map(str::to_owned) })
-        };
+        let before =
+            |under, before: Option<&str>| Some(Slot { under, before: before.map(str::to_owned) });
         // the heading, and the blank row under the last
         assert_eq!(slot(2, None, None), before(2, Some("a")));
         assert_eq!(slot(5, None, None), before(4, None));
