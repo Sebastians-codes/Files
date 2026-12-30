@@ -78,8 +78,10 @@ pub enum PreviewEvent {
     Shown(Facts),
     /// An arrow key its content had no use for: show the file before (-1) or after (1).
     Step(i32),
-    /// Space, Escape or q.
+    /// Space or Escape: done with the preview.
     Close,
+    /// q: done with what the preview is part of.
+    Quit,
 }
 
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
@@ -1238,7 +1240,7 @@ where
             Key::Up | Key::Left if self.steps => PreviewEvent::Step(-1),
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
             Key::Space | Key::Escape => PreviewEvent::Close,
-            Key::Char if key.ch == 'q' => PreviewEvent::Close,
+            Key::Char if key.ch == 'q' => PreviewEvent::Quit,
             Key::Char if key.ch == '/' => return self.open_find(cx),
             _ => return false,
         };

@@ -43,7 +43,7 @@ impl App for Viewer {
     fn update(&mut self, ui: &mut Ui<Self>, said: PreviewEvent) {
         match said {
             PreviewEvent::Step(by) => self.step(ui, by),
-            PreviewEvent::Close => ui.quit(),
+            PreviewEvent::Close | PreviewEvent::Quit => ui.quit(),
             PreviewEvent::Shown(_) => self.prepare(ui),
         }
     }
