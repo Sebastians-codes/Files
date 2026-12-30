@@ -5,3 +5,4 @@ pub mod desktop;
 pub mod ops;
 pub mod preview;
 pub mod read;
+pub mod usage;

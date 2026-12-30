@@ -1,0 +1,139 @@
+//! Where the pieces of a tree lie around the middle.
+
+/// The rings drawn around the middle.
+pub const LEVELS: u32 = 4;
+
+/// A narrower piece is counted among the smaller ones: 2 degrees.
+const NARROW: f64 = 1.0 / 180.0;
+
+/// A part of the whole, and what it is made of.
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct Piece {
+    pub name: String,
+    pub size: u64,
+    pub files: u64,
+    /// The largest first.
+    pub below: Vec<Piece>,
+}
+
+impl Piece {
+    pub fn file(name: impl Into<String>, size: u64) -> Self {
+        Self { name: name.into(), size, files: 1, below: Vec::new() }
+    }
+
+    /// Holds `below`, and is as large as all of it.
+    pub fn folder(name: impl Into<String>, mut below: Vec<Piece>) -> Self {
+        below.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        let size = below.iter().map(|p| p.size).sum();
+        let files = below.iter().map(|p| p.files).sum();
+        Self { name: name.into(), size, files, below }
+    }
+
+    /// The piece that `path` leads to, one index into [`below`](Self::below) a step.
+    pub fn get(&self, path: &[u32]) -> Option<&Piece> {
+        path.iter().try_fold(self, |piece, &at| piece.below.get(at as usize))
+    }
+}
+
+/// A piece's stretch of its ring.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Arc {
+    /// Where it begins and ends, in turns clockwise from the top.
+    pub from: f64,
+    pub to: f64,
+    /// Its ring, the innermost is 0.
+    pub ring: u32,
+    /// The way to it from the middle; the smaller ones together lead to the first of them.
+    pub path: Vec<u32>,
+    /// How many pieces it stands for when it is "n smaller", else 0.
+    pub smaller: u32,
+    pub size: u64,
+    pub files: u64,
+}
+
+/// The arcs around `middle`, ring by ring and clockwise within each.
+pub fn lay(middle: &Piece) -> Vec<Arc> {
+    let mut arcs = Vec::new();
+    spread(middle, (0.0, 1.0), &mut Vec::new(), &mut arcs);
+    arcs.sort_by(|a, b| a.ring.cmp(&b.ring).then(a.from.total_cmp(&b.from)));
+    arcs
+}
+
+fn spread(piece: &Piece, (from, to): (f64, f64), path: &mut Vec<u32>, arcs: &mut Vec<Arc>) {
+    let ring = path.len() as u32;
+    if ring >= LEVELS || piece.size == 0 {
+        return;
+    }
+    let turns = (to - from) / piece.size as f64;
+    let mut at = from;
+    for (n, below) in piece.below.iter().enumerate() {
+        let wide = below.size as f64 * turns;
+        if wide < NARROW {
+            let rest = &piece.below[n..];
+            let size: u64 = rest.iter().map(|p| p.size).sum();
+            if size as f64 * turns >= NARROW / 4.0 {
+                let mut path = path.clone();
+                path.push(n as u32);
+                let files = rest.iter().map(|p| p.files).sum();
+                let smaller = rest.len() as u32;
+                let to = at + size as f64 * turns;
+                arcs.push(Arc { from: at, to, ring, path, smaller, size, files });
+            }
+            return;
+        }
+        path.push(n as u32);
+        let (size, files) = (below.size, below.files);
+        arcs.push(Arc {
+            from: at,
+            to: at + wide,
+            ring,
+            path: path.clone(),
+            smaller: 0,
+            size,
+            files,
+        });
+        spread(below, (at, at + wide), path, arcs);
+        path.pop();
+        at += wide;
+    }
+}
+
+/// The arc at `turn` in `ring`, as [`lay`] ordered them.
+pub fn under(arcs: &[Arc], ring: u32, turn: f64) -> Option<usize> {
+    let after = arcs.partition_point(|a| (a.ring, a.from) <= (ring, turn));
+    let at = after.checked_sub(1)?;
+    (arcs[at].ring == ring && turn < arcs[at].to).then_some(at)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tree() -> Piece {
+        let mut many: Vec<Piece> = (0..100).map(|n| Piece::file(format!("{n}"), 1)).collect();
+        many.push(Piece::folder("big", vec![Piece::file("a", 600), Piece::file("b", 300)]));
+        Piece::folder("root", many)
+    }
+
+    #[test]
+    fn arcs_fill_their_parent_and_the_narrow_ones_are_one() {
+        let arcs = lay(&tree());
+        let first: Vec<_> = arcs.iter().filter(|a| a.ring == 0).collect();
+        assert_eq!(first.len(), 2);
+        assert_eq!((first[0].size, first[0].path.as_slice()), (900, &[0][..]));
+        assert_eq!((first[1].smaller, first[1].files, first[1].size), (100, 100, 100));
+        assert!((first[1].to - 1.0).abs() < 1e-9);
+        let second: Vec<_> = arcs.iter().filter(|a| a.ring == 1).collect();
+        assert_eq!(second.iter().map(|a| a.size).collect::<Vec<_>>(), [600, 300]);
+        assert!((second[1].to - 0.9).abs() < 1e-9);
+    }
+
+    #[test]
+    fn a_turn_finds_the_arc_it_is_in() {
+        let arcs = lay(&tree());
+        assert_eq!(under(&arcs, 0, 0.5), Some(0));
+        assert_eq!(under(&arcs, 0, 0.95), Some(1));
+        assert_eq!(under(&arcs, 1, 0.95), None, "nothing lies beyond the smaller ones");
+        assert_eq!(under(&arcs, 2, 0.1), None);
+    }
+}
