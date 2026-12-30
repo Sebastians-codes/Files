@@ -37,9 +37,10 @@ pub struct Flow {
 }
 
 impl Flow {
-    pub fn new(mode: Mode, width: i32) -> Flow {
+    /// `step`: the rows from one line of the list to the next.
+    pub fn new(mode: Mode, width: i32, step: i32) -> Flow {
         match mode {
-            Mode::Details => details::flow(width),
+            Mode::Details => details::flow(width, step),
             Mode::Grid(size) => grid::flow(size, width),
         }
     }
@@ -111,7 +112,7 @@ impl Pane {
 
     pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
         let listing = app.listing();
-        Flow::new(app.mode(width), width).at(x, y, listing.offset, listing.len())
+        Flow::new(app.mode(width), width, app.step()).at(x, y, listing.offset, listing.len())
     }
 }
 
@@ -131,7 +132,7 @@ impl Widget<Files> for Pane {
     fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
         let rect = cx.ui.rect();
         let mode = cx.app.mode(rect.w);
-        let flow = Flow::new(mode, rect.w);
+        let flow = Flow::new(mode, rect.w, cx.app.step());
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
         if rect.w < 1 || rect.h <= flow.head {
             return;
@@ -159,7 +160,7 @@ impl Widget<Files> for Pane {
         self.width = canvas.width();
         canvas.fill(theme.panel_bg);
         let mode = cx.app.mode(canvas.width());
-        let flow = Flow::new(mode, canvas.width());
+        let flow = Flow::new(mode, canvas.width(), cx.app.step());
         let listing = cx.app.listing();
         let view = flow.scroll(listing.offset, listing.len(), canvas.height());
         let said = listing.shown.as_ref().and_then(|shown| match &shown.state {
@@ -198,7 +199,7 @@ impl Widget<Files> for Pane {
         let rect = cx.ui.rect();
         let (x, y) = (event.x - rect.x, event.y - rect.y);
         let mode = cx.app.mode(rect.w);
-        let flow = Flow::new(mode, rect.w);
+        let flow = Flow::new(mode, rect.w, cx.app.step());
         let listing = cx.app.listing();
         let view = flow.scroll(listing.offset, listing.len(), rect.h);
         let track = Track { top: rect.y + flow.head, height: rect.h - flow.head };

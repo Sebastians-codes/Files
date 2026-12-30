@@ -393,6 +393,11 @@ impl Files {
     }
 
     /// How the folder is drawn in a pane this wide.
+    /// The rows from one line of the list to the next.
+    fn step(&self) -> i32 {
+        if self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
+    }
+
     fn mode(&self, width: i32) -> Mode {
         self.width.set(width);
         match self.tab().view.view {
@@ -1487,6 +1492,22 @@ mod tests {
         ui.frame(&mut app, &mut Vec::new());
         click(&mut ui, &mut app, 0);
         until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box"));
+    }
+
+    #[test]
+    fn roomy_rows_leave_air_and_are_still_clicked() {
+        let (mut ui, mut app, _) = window("app-roomy");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        let pane = ui.rect(app.panes.folder);
+        let rows = |app: &Files, at| {
+            (0..pane.h).filter(|&y| Pane::index(app, pane.w, 4, y) == Some(at)).count()
+        };
+        assert_eq!((rows(&app, 0), rows(&app, 1)), (1, 1));
+        let at = settings::OPTIONS.iter().position(|option| option.name == "rows").unwrap();
+        app.set(&mut ui, at, "roomy");
+        ui.frame(&mut app, &mut Vec::new());
+        assert_eq!((rows(&app, 0), rows(&app, 1)), (2, 2));
     }
 
     #[test]
