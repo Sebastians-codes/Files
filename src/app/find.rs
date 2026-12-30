@@ -7,9 +7,9 @@ use std::path::{Path, PathBuf};
 use qxtui::Size;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{Cx, Flags, Id, Styled, Ui, View, Widget, WidgetId};
+use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::{Container, Label, TextEvent, TextField};
-use qxtui::render::width;
 
 use super::model::Listing;
 use super::paint::ink;

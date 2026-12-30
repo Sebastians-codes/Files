@@ -109,26 +109,53 @@ impl Widget<Files> for PathBar {
         let parts = parts(tab.folder.path(), cx.app.home());
         let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let grid = tab.usage.is_none() && cx.app.is_grid();
-        // where the buttons at the right begin
-        let buttons = canvas.width() - if grid { 19 } else { 12 };
+        let usage = tab.usage.is_some();
+        // the folder's own name matters most: the buttons, which all have keys, make room
+        // for it, the sizes first and the view's last
+        let dots = if parts.len() > 1 { 4 } else { 0 };
+        let need = 8 + dots + parts.last().map_or(0, |part| width::of_text(&part.0));
+        let (mut size, mut search, mut two, mut view) = (grid, true, true, true);
+        let start = |size: bool, search: bool, two: bool, view: bool| {
+            let four = i32::from(search) + i32::from(two) + i32::from(view);
+            canvas.width() - 4 * four - 7 * i32::from(size)
+        };
+        if start(size, search, two, view) < need {
+            size = false;
+        }
+        if start(size, search, two, view) < need {
+            search = false;
+        }
+        if start(size, search, two, view) < need {
+            two = false;
+        }
+        if start(size, search, two, view) < need {
+            view = false;
+        }
+        let buttons = start(size, search, two, view);
         let mut x = 1;
-        // a narrow bar gives up the two that have keys before the folder's own name
-        if 19 + parts.last().map_or(0, cells) <= buttons {
+        // the two that go through the past give way before any of those
+        if need + 6 <= buttons {
             x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
             x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
         }
         x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
         x += 2;
         // how the folder shows, at the right
-        let usage = tab.usage.is_some();
-        let mut right = canvas.width() - 4;
-        // from disk use the one way that is not there already is back to the folder
-        self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
-        right -= 4;
-        self.chip(canvas, right, "⌕", Act::Search, true);
-        right -= 4;
-        self.chip(canvas, right, "◫", Act::Two, true);
-        if grid {
+        let mut right = canvas.width();
+        if view {
+            right -= 4;
+            // from disk use the one way that is not there already is back to the folder
+            self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
+        }
+        if search {
+            right -= 4;
+            self.chip(canvas, right, "⌕", Act::Search, true);
+        }
+        if two {
+            right -= 4;
+            self.chip(canvas, right, "◫", Act::Two, true);
+        }
+        if size {
             right -= 7;
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
             self.chip(canvas, next, "+", Act::Size(1), true);
