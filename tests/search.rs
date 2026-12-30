@@ -110,6 +110,10 @@ fn words_may_stand_in_the_folders_above() {
     // before a slash it must be a folder, and one word must be in the name itself
     assert_eq!(open.paths(Within::Names, "read/rs"), ["src/read/folder.rs"]);
     assert_eq!(open.paths(Within::Names, "docs"), ["docs"]);
+    // a pattern is for the name, whatever stands above it
+    assert_eq!(open.paths(Within::Names, "docs/*.md"), ["docs/read/x.md"]);
+    assert_eq!(open.paths(Within::Names, "src/*.rs"), ["src/folder.rs", "src/read/folder.rs"]);
+    assert_eq!(open.paths(Within::Names, "docs/*.rs"), [""; 0]);
     // a name with both words goes before one that has them only with its folder
     empty(&place, &["xread-xfolder"]);
     let open = Open::new(&place, false);
@@ -254,6 +258,49 @@ fn lines_are_counted_over_the_blocks_a_big_file_is_read_in() {
     assert_eq!((hit.line_count, hit.lines.len()), (60, 50));
     let numbers: Vec<u32> = hit.lines.iter().map(|line| line.number).collect();
     assert_eq!(numbers, (0..50).map(|n| n * 1000 + 7).collect::<Vec<u32>>());
+}
+
+#[test]
+fn a_line_longer_than_a_block_is_one_line() {
+    const BLOCK: usize = 256 << 10;
+    let place = place("long");
+    // across the end of every piece it could be read in, also with letters of several bytes
+    for (at, word) in (BLOCK - 8..=BLOCK + 1).flat_map(|at| [(at, "needle"), (at, "ne\u{301}édle")])
+    {
+        let text = format!("{}{word}{}\nlast", "x".repeat(at), "y".repeat(BLOCK));
+        write(&place, &[(&format!("{at} {}", word.len()), &text)]);
+    }
+    // and what follows it is counted line by line again
+    let long = "needle, ".repeat(BLOCK / 2);
+    let often = format!("first\n{long}\n{}", "needle\n".repeat(100_000));
+    write(&place, &[("often", &often)]);
+    let open = Open::new(&place, false);
+    let found = open.ask(Within::Contents, "needle");
+    let (often, once): (Vec<_>, Vec<_>) = found.hits.iter().partition(|hit| hit.name() == "often");
+    let numbers: Vec<u32> = often[0].lines.iter().map(|line| line.number).collect();
+    assert_eq!((often[0].line_count, &numbers[..2]), (100_001, &[2, 3][..]));
+    assert_eq!(once.iter().map(|hit| hit.line_count).collect::<Vec<_>>(), [1; 20]);
+    let found = open.ask(Within::Contents, "last");
+    assert_eq!(found.hits.iter().map(|hit| hit.lines[0].number).collect::<Vec<_>>(), [2; 20]);
+}
+
+#[test]
+fn text_as_windows_writes_it_is_found_too() {
+    let place = place("wide");
+    let text = "\u{feff}first\r\nGrüße 👍 an alle\r\n";
+    let bytes = |unit: fn(u16) -> [u8; 2]| text.encode_utf16().flat_map(unit).collect::<Vec<u8>>();
+    fs::write(place.join("little"), bytes(u16::to_le_bytes)).unwrap();
+    fs::write(place.join("big"), bytes(u16::to_be_bytes)).unwrap();
+    // begins alike, but is no text
+    let none = text.replace("first", "\0").encode_utf16().flat_map(u16::to_le_bytes).collect();
+    fs::write::<_, Vec<u8>>(place.join("none"), none).unwrap();
+    let open = Open::new(&place, false);
+    let found = open.ask(Within::Contents, "grüsse 👍");
+    let lines: Vec<_> = found.hits.iter().map(|hit| (hit.line_count, &hit.lines[0])).collect();
+    assert_eq!(lines.len(), 2);
+    for (count, line) in lines {
+        assert_eq!((count, line.number, line.text.as_str()), (1, 2, "Grüße 👍 an alle"));
+    }
 }
 
 #[test]

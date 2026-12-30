@@ -395,6 +395,11 @@ struct Model {
     in_view: Range<usize>,
     /// Looked at after the round began, so what it says of them may be older.
     newer: HashSet<Id>,
+    /// Files seen under one name after the round began, by inode: what the round then says of
+    /// their other names may be older too.
+    told: HashSet<u64>,
+    /// A name went to another file before the round saw which file it had been.
+    unsure: bool,
     changes: Changes,
     /// A thread is looking at names that changed; the next ones wait for it.
     looking: bool,
@@ -428,6 +433,8 @@ impl Model {
             round: None,
             in_view: 0..0,
             newer: HashSet::new(),
+            told: HashSet::new(),
+            unsure: false,
             changes: Changes::default(),
             looking: false,
             news: false,
@@ -493,6 +500,12 @@ impl Model {
             Letter::SeenAll => {
                 self.round = None;
                 self.newer.clear();
+                self.told.clear();
+                if std::mem::take(&mut self.unsure) {
+                    let shared = self.entries.live().filter(|&s| self.shared_file(s).is_some());
+                    let names: Vec<_> = shared.map(|s| self.entries.name(s).to_vec()).collect();
+                    self.changes.names.extend(names);
+                }
                 if !matches!(self.state, State::Gone) {
                     self.state = State::Ready;
                 }
@@ -600,7 +613,12 @@ impl Model {
                 continue;
             }
             match seen {
-                Some(seen) => self.entries.learn(slot, seen.kind, seen.link, seen.facts),
+                Some(seen) => {
+                    self.entries.learn(slot, seen.kind, seen.link, seen.facts);
+                    if self.inode(slot).is_some_and(|inode| self.told.contains(&inode)) {
+                        self.changes.names.insert(self.entries.name(slot).to_vec());
+                    }
+                }
                 None => self.entries.remove(slot),
             }
         }
@@ -673,6 +691,10 @@ impl Model {
                 (None, None) => {}
             }
         }
+        let unseen = |slot: u32| self.entries.get(slot).facts.is_none();
+        self.unsure |= self.round.is_some()
+            && (there.iter().filter_map(|&(.., slot)| slot).any(unseen)
+                || dead.values().copied().any(unseen));
         let mut others = HashMap::new();
         for (name, seen, slot) in there {
             // a new file under the name of one that is no more is that one, saved anew
@@ -707,18 +729,32 @@ impl Model {
 
     /// The facts of a file that has other names, which may be in this folder.
     fn shared_file(&self, slot: u32) -> Option<Facts> {
+        let facts = self.entries.get(slot).facts.filter(|facts| facts.links > 1);
+        facts.filter(|_| self.inode(slot).is_some()).copied()
+    }
+
+    fn inode(&self, slot: u32) -> Option<u64> {
         let entry = self.entries.get(slot);
-        entry.facts.filter(|facts| facts.links > 1 && !entry.link && !entry.is_folder()).copied()
+        entry.facts.filter(|_| !entry.link && !entry.is_folder()).map(|facts| facts.inode)
     }
 
     /// A change is told of one name only, but every name of a file shows it. `files`, by inode,
     /// are seen anew or, where a name of one is gone, still to be looked at.
+    ///
+    /// A name that comes, is written to and goes, all between two looks, tells nobody which file
+    /// that was: the others keep what they show until the file changes again.
     fn tell_others(&mut self, files: &HashMap<u64, Option<Seen>>) {
+        if self.round.is_some() {
+            self.told.extend(files.keys());
+        }
         for slot in self.entries.live().collect::<Vec<_>>() {
-            match self.shared_file(slot).and_then(|facts| files.get(&facts.inode)) {
+            // one that had no other name when it was last looked at may have one by now
+            match self.inode(slot).and_then(|inode| files.get(&inode)) {
                 Some(Some(seen)) => self.learn_now(slot, *seen),
-                Some(None) => _ = self.changes.names.insert(self.entries.name(slot).to_vec()),
-                None => {}
+                Some(None) if self.shared_file(slot).is_some() => {
+                    self.changes.names.insert(self.entries.name(slot).to_vec());
+                }
+                _ => {}
             }
         }
     }
@@ -876,6 +912,77 @@ mod tests {
         model.take(Letter::Changed(Changed::look(changes, &place)), &shared);
         model.take(Letter::Seen(vec![(id, old)]), &shared);
         assert_eq!(model.entries.get(slot).facts.unwrap().size, 6);
+    }
+
+    /// Looks at `names`, and at what else the model wants looked at.
+    fn touched(model: &mut Model, shared: &Arc<Shared>, place: &Path, names: &[&str]) {
+        let mut changes = std::mem::take(&mut model.changes);
+        changes.names.extend(names.iter().map(|name| name.as_bytes().to_vec()));
+        model.take(Letter::Changed(Changed::look(changes, place)), shared);
+    }
+
+    /// Two names of one file, not looked at yet, and what a look at each says at first.
+    fn twins(name: &str) -> (PathBuf, Arc<Shared>, Model, [(Id, Option<Seen>); 2]) {
+        let place = place(name);
+        fs::write(place.join("a"), "").unwrap();
+        fs::hard_link(place.join("a"), place.join("b")).unwrap();
+        let (shared, mut model) = unread(&place);
+        let dir = open_folder(&place).unwrap();
+        let old = ["a", "b"].map(|name| {
+            let slot = model.add(name.as_bytes(), Kind::File, false);
+            (model.entries.id(slot), look_at(dir.as_fd(), name.as_bytes()))
+        });
+        model.names_done(dir, &shared);
+        (place, shared, model, old)
+    }
+
+    fn facts(model: &Model, id: Id) -> Facts {
+        *model.entries.get(model.entries.slot(id).unwrap()).facts.unwrap()
+    }
+
+    #[test]
+    fn a_file_that_gets_another_name_changes_under_both() {
+        let place = place("second");
+        fs::write(place.join("a"), "").unwrap();
+        let (shared, mut model) = unread(&place);
+        (model.reading, model.state) = (false, State::Ready);
+        touched(&mut model, &shared, &place, &["a"]);
+        let a = model.entries.id(0);
+        fs::hard_link(place.join("a"), place.join("b")).unwrap();
+        fs::write(place.join("b"), "more").unwrap();
+        touched(&mut model, &shared, &place, &["b"]);
+        assert_eq!((facts(&model, a).links, facts(&model, a).size), (2, 4));
+    }
+
+    #[test]
+    fn an_older_look_at_another_name_of_a_file_is_taken_again() {
+        let (place, shared, mut model, [a, b]) = twins("twins");
+        model.take(Letter::Seen(vec![a]), &shared);
+        fs::write(place.join("a"), "longer").unwrap();
+        touched(&mut model, &shared, &place, &["a"]);
+        model.take(Letter::Seen(vec![b]), &shared);
+        model.take(Letter::SeenAll, &shared);
+        touched(&mut model, &shared, &place, &[]);
+        assert_eq!(facts(&model, b.0).size, 6);
+        // what was told while one round ran is nothing to the next
+        assert!(model.told.is_empty());
+    }
+
+    #[test]
+    fn a_name_gone_before_it_was_looked_at_may_have_changed_another() {
+        for replaced in [false, true] {
+            let (place, shared, mut model, [_, b]) = twins("unseen");
+            fs::write(place.join("a"), "longer").unwrap();
+            fs::remove_file(place.join("a")).unwrap();
+            if replaced {
+                fs::write(place.join("a"), "").unwrap();
+            }
+            touched(&mut model, &shared, &place, &["a"]);
+            model.take(Letter::Seen(vec![b]), &shared);
+            model.take(Letter::SeenAll, &shared);
+            touched(&mut model, &shared, &place, &[]);
+            assert_eq!((facts(&model, b.0).size, facts(&model, b.0).links), (6, 1));
+        }
     }
 
     #[test]
