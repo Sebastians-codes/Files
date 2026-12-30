@@ -147,8 +147,16 @@ impl Stage {
             .then_some(Size::new(title.w, title.h))
     }
 
+    /// The picture its bar has to stand on and that picture's pixels, unless it stands on it
+    /// already.
+    pub fn new_pill(&self, area: Rect, set: &Setting) -> Option<(Pill, Vec<u8>)> {
+        let pill = self.pill_for(area, set)?;
+        let is_new = self.pill.as_ref().is_none_or(|(_, of)| *of != pill);
+        is_new.then(|| (pill, pill.paint(self.small.as_ref())))
+    }
+
     /// What the picture its bar stands on has to be; `None` where the bar is in the frames.
-    pub fn pill_for(&self, area: Rect, set: &Setting) -> Option<Pill> {
+    fn pill_for(&self, area: Rect, set: &Setting) -> Option<Pill> {
         let (bar, under) = if self.is_song() {
             (self.places(area, set).bar, None)
         } else if self.fit.is_some() {
@@ -269,7 +277,7 @@ pub struct Pill {
 }
 
 impl Pill {
-    pub fn paint(&self, small: Option<&Level>) -> Vec<u8> {
+    fn paint(&self, small: Option<&Level>) -> Vec<u8> {
         let Size { w, h } = self.size;
         let mut bytes = vec![0; w as usize * h as usize * 4];
         if let (Some(on), Some(small)) = (self.on, small) {

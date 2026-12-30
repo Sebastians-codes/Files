@@ -775,8 +775,7 @@ mod tests {
             stage.small = Some(level());
             let Placed { picture, bar, .. } = stage.place(AREA, &set);
             assert_eq!(picture.x < bar.x && bar.right() < picture.right(), is_on);
-            let pill = stage.pill_for(AREA, &set).unwrap();
-            let bytes = pill.paint(stage.small.as_ref());
+            let (pill, bytes) = stage.new_pill(AREA, &set).unwrap();
             let at = |x: i32, y: i32| {
                 let at = (y * pill.size.w + x) as usize * 4;
                 <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()

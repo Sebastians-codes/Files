@@ -678,10 +678,7 @@ impl Preview {
                 loupe.lay(laid);
             }
         }
-        if let Some(pill) = stage.pill_for(area, &set)
-            && stage.pill.as_ref().is_none_or(|(_, of)| *of != pill)
-        {
-            let pixels = pill.paint(stage.small.as_ref());
+        if let Some((pill, pixels)) = stage.new_pill(area, &set) {
             let still = Still::pixels(pill.size, Pixels::Rgba, pixels);
             stage.pill = Some((cx.ui.picture(still), pill));
         }
