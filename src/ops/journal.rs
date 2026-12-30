@@ -36,10 +36,28 @@ pub(super) struct Choice {
     pub made: bool,
 }
 
+/// A file with its lock. Unlocked by name when dropped: closing alone leaves the lock with a helper
+/// that another thread is just starting, which holds the file until it runs its own program.
+struct Locked(File);
+
+impl Locked {
+    /// None when somebody else has it.
+    fn new(file: File) -> Option<Locked> {
+        flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+        Some(Locked(file))
+    }
+}
+
+impl Drop for Locked {
+    fn drop(&mut self) {
+        let _ = flock(&self.0, FlockOperation::Unlock);
+    }
+}
+
 /// The note of a running job: locked while it runs, gone when it ends.
 pub(super) struct Journal {
     path: PathBuf,
-    file: File,
+    file: Locked,
     /// By source: what a job taking this one up does again without asking.
     choices: HashMap<PathBuf, Choice>,
     /// The sources of a move that had arrived whole, so that they are gone for that reason.
@@ -55,8 +73,8 @@ impl Journal {
         fs::create_dir_all(&folder).ok()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos();
         let path = folder.join(format!("{now}-{}", std::process::id()));
-        let mut file = OpenOptions::new().append(true).create_new(true).open(&path).ok()?;
-        flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+        let file = OpenOptions::new().append(true).create_new(true).open(&path).ok()?;
+        let mut file = Locked::new(file)?;
         let count = sources.len().to_string();
         let mut text = Vec::new();
         for field in
@@ -67,15 +85,15 @@ impl Journal {
             text.extend_from_slice(field);
             text.push(0);
         }
-        file.write_all(&text).ok()?;
-        file.sync_data().ok()?;
+        file.0.write_all(&text).ok()?;
+        file.0.sync_data().ok()?;
         Some(Journal { path, file, choices: HashMap::new(), left: HashSet::new(), keep: false })
     }
 
     /// Takes over the note of a job that was cut off. None when another job has it already.
     pub fn take(job: &Unfinished) -> Option<Journal> {
         let file = OpenOptions::new().read(true).append(true).open(&job.journal).ok()?;
-        flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+        let file = Locked::new(file)?;
         let Note { choices, left, .. } = parse(&job.journal)?;
         Some(Journal { path: job.journal.clone(), file, choices, left, keep: false })
     }
@@ -108,7 +126,7 @@ impl Journal {
             text.extend_from_slice(field);
             text.push(0);
         }
-        let _ = self.file.write_all(&text);
+        let _ = self.file.0.write_all(&text);
     }
 }
 
@@ -142,8 +160,7 @@ pub fn unfinished(dirs: &Dirs) -> Vec<Unfinished> {
 }
 
 fn read(journal: &Path) -> Option<Unfinished> {
-    let file = File::open(journal).ok()?;
-    flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+    let _lock = Locked::new(File::open(journal).ok()?)?;
     Some(parse(journal)?.job)
 }
 
@@ -192,6 +209,28 @@ mod tests {
 
     use super::super::{Control, Event, Op, run};
     use super::*;
+
+    #[test]
+    fn a_note_let_go_is_free_though_a_starting_helper_still_holds_the_file() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-journal-lock");
+        let _ = fs::remove_dir_all(&root);
+        let dirs = Dirs { data: root.join("data"), mounts: Vec::new() };
+        let sources = [root.join("d")];
+        let mut journal = Journal::open(&dirs, true, &sources, &root.join("into")).unwrap();
+        journal.keep = true;
+        // the same open file, as a child has it between its fork and its exec
+        let held = journal.file.0.try_clone().unwrap();
+        drop(journal);
+        let found = unfinished(&dirs).remove(0);
+        drop(held);
+
+        let mut journal = Journal::take(&found).unwrap();
+        journal.keep = true;
+        let held = journal.file.0.try_clone().unwrap();
+        drop(journal);
+        assert!(Journal::take(&found).is_some());
+        drop(held);
+    }
 
     #[test]
     fn a_job_cut_off_is_found_and_taken_up_without_asking_about_what_arrived() {
