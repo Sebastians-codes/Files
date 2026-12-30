@@ -12,7 +12,7 @@ use qxtui::widgets::{Container, Label, TextEvent, TextField};
 
 use super::model::Listing;
 use super::paint::ink;
-use super::{Files, Msg};
+use super::{Files, Msg, Spot};
 use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
 
 pub struct Find {
@@ -168,6 +168,10 @@ impl Widget<Files> for Modes {
 impl Files {
     /// Searches below the open folder, or goes back to what is typed, looking in `within`.
     pub fn open_find(&mut self, ui: &mut Ui<Self>, within: Within) {
+        // results are shown as rows, in the folder's place
+        if self.tab().usage.is_some() {
+            self.leave_usage(ui);
+        }
         if self.tab().find.is_none() {
             let root = self.tab().folder.path().to_owned();
             let (search, number) = self.start_search(ui, &root);
@@ -319,8 +323,9 @@ impl Files {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
         let (folder, name) = (folder.to_owned(), name.to_owned());
         self.close_find(ui);
-        self.open(ui, folder);
-        self.listing_mut().seek(vec![name]);
+        // the list, though the folder may have been counted for disk use
+        self.go_to(ui, Spot { path: folder, usage: false });
+        self.listing_mut().await_name(name);
     }
 
     /// What the status line says of the search, ahead of the count of rows.
