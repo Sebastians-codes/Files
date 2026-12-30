@@ -167,6 +167,8 @@ pub struct Settings {
     /// The cells the preview's line was dragged to, beside the folder and under it. 0: none.
     pub preview_width: u32,
     pub preview_height: u32,
+    /// The cells the line between two folders was dragged to, for the right one. 0: even.
+    pub split_width: u32,
     pub cursor_details: bool,
     pub thumbnails: bool,
     /// In MB; larger files get no picture. 0: no limit.
@@ -211,6 +213,7 @@ impl Default for Settings {
             preview: Preview::default(),
             preview_width: 0,
             preview_height: 0,
+            split_width: 0,
             cursor_details: true,
             thumbnails: true,
             thumbnail_limit: 100,
@@ -334,6 +337,14 @@ pub const OPTIONS: &[Setting] = &[
         values: || Values::Number,
         get: |s| s.preview_height.to_string(),
         set: |s, word| put(&mut s.preview_height, word.parse().ok()),
+    },
+    Setting {
+        name: "split-width",
+        group: "",
+        title: "",
+        values: || Values::Number,
+        get: |s| s.split_width.to_string(),
+        set: |s, word| put(&mut s.split_width, word.parse().ok()),
     },
     setting!(switch "Views", "cursor-details", "Details of the file under the cursor", cursor_details),
     setting!(switch "Views", "thumbnails", "Thumbnails", thumbnails),

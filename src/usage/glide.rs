@@ -1,15 +1,16 @@
 //! The rings as they change: one video that a thread of its own paints, from what it shows
 //! to what it is to show. The picture is never taken away, so nothing flashes.
 
+use std::collections::VecDeque;
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender, TryRecvError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use qxtui::Size;
 use qxtui::terminal::pictures::{Frames, Wait};
+use qxtui::{Rect, Size};
 
 use super::arcs::Arc;
-use super::paint::{Dial, Slice, Window, paint};
+use super::paint::{self, Dial, Scene, Slice, Window, paint_into, reach, whole};
 
 /// Into a folder, or out of it.
 const ZOOM: Duration = Duration::from_millis(220);
@@ -52,6 +53,89 @@ struct Order {
     change: Change,
 }
 
+/// One picture on the way: a scene, and what it fades into.
+struct Picture {
+    slices: Vec<Slice>,
+    window: Window,
+    into: Option<(Vec<Slice>, f64)>,
+}
+
+impl Picture {
+    fn of(slices: Vec<Slice>) -> Self {
+        Self { slices, window: Window::WHOLE, into: None }
+    }
+
+    fn paint(&self, pixels: &mut [u8], stride: usize, dial: Dial, area: Rect) {
+        let scene = |slices| Scene { slices, window: self.window };
+        let into = self.into.as_ref().map(|(slices, part)| (scene(slices), *part));
+        paint_into(pixels, stride, dial, paint::Order::Bgra, scene(&self.slices), into, area);
+    }
+}
+
+/// The frames remembered: more than a video has buffers to go round.
+const BEHIND: usize = 8;
+
+/// What the frames before have shown, so that only what changed is painted again.
+#[derive(Default)]
+struct History {
+    last: Option<(Dial, Picture)>,
+    /// What each frame changed, the latest first.
+    behind: VecDeque<Rect>,
+}
+
+impl History {
+    /// What of `next` differs from the frame shown before.
+    fn changed(&self, dial: Dial, next: &Picture) -> Rect {
+        let Some((of, last)) = &self.last else { return whole(dial) };
+        let same_place = (last.window, next.window) == (Window::WHOLE, Window::WHOLE);
+        if *of != dial || !same_place || last.into.is_some() || next.into.is_some() {
+            return whole(dial);
+        }
+        let has = |slices: &[Slice], slice: &Slice| {
+            let at = slices.partition_point(|s| (s.ring, s.from) < (slice.ring, slice.from));
+            let level = slices[at..].iter();
+            let mut level = level.take_while(|s| (s.ring, s.from) == (slice.ring, slice.from));
+            level.any(|s| s == slice)
+        };
+        let gone = last.slices.iter().filter(|s| !has(&next.slices, s));
+        let new = next.slices.iter().filter(|s| !has(&last.slices, s));
+        gone.chain(new).fold(Rect::default(), |area, s| join(area, reach(s, dial)))
+    }
+
+    /// What has to be painted into memory that holds the picture of `age` frames ago.
+    fn stale(&self, dial: Dial, changed: Rect, age: u32) -> Rect {
+        let between = (age as usize).wrapping_sub(1);
+        if between > self.behind.len() {
+            return whole(dial);
+        }
+        self.behind.iter().take(between).fold(changed, |area, &r| join(area, r))
+    }
+
+    fn shown(&mut self, dial: Dial, picture: Picture, changed: Rect) {
+        self.last = Some((dial, picture));
+        self.behind.push_front(changed);
+        self.behind.truncate(BEHIND);
+    }
+}
+
+fn join(a: Rect, b: Rect) -> Rect {
+    if a.is_empty() {
+        return b;
+    }
+    if b.is_empty() {
+        return a;
+    }
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    let (right, bottom) = ((a.x + a.w).max(b.x + b.w), (a.y + a.h).max(b.y + b.h));
+    Rect::new(x, y, right - x, bottom - y)
+}
+
+/// Frames that are painted into, with what they have been shown.
+struct Video {
+    frames: Frames,
+    history: History,
+}
+
 /// The video the rings are drawn into.
 trait Screen: Send + 'static {
     /// Asks for another size, which may take a rest to be there.
@@ -59,24 +143,44 @@ trait Screen: Send + 'static {
     /// The size a picture put now is shown at.
     fn size(&self) -> Size;
     fn wait(&mut self, limit: Duration) -> Wait;
-    fn put(&mut self, pixels: &[u8], stride: usize) -> bool;
+    fn draw(&mut self, dial: Dial, picture: Picture) -> bool;
 }
 
-impl Screen for Frames {
+impl Screen for Video {
     fn resize(&mut self, size: Size) {
-        Frames::resize(self, size);
+        self.frames.resize(size);
     }
 
     fn size(&self) -> Size {
-        Frames::size(self)
+        self.frames.size()
     }
 
     fn wait(&mut self, limit: Duration) -> Wait {
-        Frames::wait(self, limit)
+        self.frames.wait(limit)
     }
 
-    fn put(&mut self, pixels: &[u8], stride: usize) -> bool {
-        Frames::put(self, pixels, stride)
+    fn draw(&mut self, dial: Dial, picture: Picture) -> bool {
+        let Some(mut frame) = self.frames.begin() else { return false };
+        if frame.size() == Size::new(dial.width, dial.height) {
+            let changed = self.history.changed(dial, &picture);
+            let stale = self.history.stale(dial, changed, frame.age());
+            let (pixels, stride) = frame.rows().whole();
+            picture.paint(pixels, stride, dial, stale);
+            // nothing named would be taken for everything, which is as right
+            frame.show(&[changed]);
+            self.history.shown(dial, picture, changed);
+            return true;
+        }
+        // the video has another size for now: the picture is scaled into it
+        drop(frame);
+        let stride = dial.width as usize * 4;
+        let mut pixels = vec![0; stride * dial.height as usize];
+        picture.paint(&mut pixels, stride, dial, whole(dial));
+        let taken = self.frames.put(&pixels, stride);
+        if taken {
+            self.history = History::default();
+        }
+        taken
     }
 }
 
@@ -89,11 +193,11 @@ pub(super) struct Painter(Sender<Order>);
 impl Painter {
     /// Puts the first picture into `frames` at once.
     pub fn start(frames: Frames, slices: Vec<Slice>, dial: Dial) -> Self {
-        Self::on(frames, slices, dial)
+        Self::on(Video { frames, history: History::default() }, slices, dial)
     }
 
     fn on(mut frames: impl Screen, slices: Vec<Slice>, dial: Dial) -> Self {
-        let drawn = put(&mut frames, &paint(&slices, dial, Window::WHOLE), dial);
+        let drawn = put(&mut frames, Picture::of(slices.clone()), dial);
         let (send, orders) = mpsc::channel();
         thread::spawn(move || run(frames, &orders, slices, dial, drawn));
         Self(send)
@@ -106,9 +210,9 @@ impl Painter {
 }
 
 /// The size the picture is shown at, or None where it was not taken.
-fn put(frames: &mut impl Screen, pixels: &[u8], dial: Dial) -> Option<Size> {
+fn put(frames: &mut impl Screen, picture: Picture, dial: Dial) -> Option<Size> {
     let shown = frames.size();
-    let taken = dial.width > 0 && dial.height > 0 && frames.put(pixels, dial.width as usize * 4);
+    let taken = dial.width > 0 && dial.height > 0 && frames.draw(dial, picture);
     taken.then_some(shown)
 }
 
@@ -126,22 +230,22 @@ impl Motion {
     }
 
     /// The picture at this moment, on the way to `to`.
-    fn pixels(&self, to: &[Slice], dial: Dial, time: f64) -> Vec<u8> {
+    fn picture(&self, to: &[Slice], time: f64) -> Picture {
         if let Some(way) = &self.zoom
             && time < 1.0
         {
-            return paint(&way.slices, dial, way.window(time));
+            let window = way.window(time);
+            return Picture { window, ..Picture::of(way.slices.clone()) };
         }
         if time >= 1.0 {
-            return paint(to, dial, Window::WHOLE);
+            return Picture::of(to.to_vec());
         }
         match between(&self.from, to, eased(time) as f32) {
-            Some(slices) => paint(&slices, dial, Window::WHOLE),
+            Some(slices) => Picture::of(slices),
             // pieces that change places would cross each other: the one picture fades into the other
             None => {
-                let mut pixels = paint(&self.from, dial, Window::WHOLE);
-                fade(&mut pixels, &paint(to, dial, Window::WHOLE), eased(time));
-                pixels
+                let into = Some((to.to_vec(), eased(time)));
+                Picture { into, ..Picture::of(self.from.clone()) }
             }
         }
     }
@@ -170,8 +274,7 @@ fn run(
                             Wait::Over => return,
                             // what was drawn went into a video of the old size, scaled
                             Wait::Draw if drawn != Some(frames.size()) => {
-                                let pixels = paint(&to, dial, Window::WHOLE);
-                                drawn = put(&mut frames, &pixels, dial);
+                                drawn = put(&mut frames, Picture::of(to.clone()), dial);
                             }
                             _ => {}
                         }
@@ -229,7 +332,7 @@ fn run(
             Wait::Hidden | Wait::Late => continue,
         }
         let time = m.time();
-        drawn = put(&mut frames, &m.pixels(&to, dial, time), dial);
+        drawn = put(&mut frames, m.picture(&to, time), dial);
         if time >= 1.0 {
             motion = None;
         }
@@ -289,22 +392,6 @@ fn between(from: &[Slice], to: &[Slice], part: f32) -> Option<Vec<Slice>> {
     Some(out)
 }
 
-/// `pixels` turned `part` of the way into `into`, weighed by how solid each is.
-fn fade(pixels: &mut [u8], into: &[u8], part: f64) {
-    let part = (part * 256.0) as u32;
-    for (a, b) in pixels.as_chunks_mut::<4>().0.iter_mut().zip(into.as_chunks::<4>().0) {
-        let (from, to) = (u32::from(a[3]) * (256 - part), u32::from(b[3]) * part);
-        let both = from + to;
-        if both == 0 {
-            continue;
-        }
-        for c in 0..3 {
-            a[c] = ((u32::from(a[c]) * from + u32::from(b[c]) * to) / both) as u8;
-        }
-        a[3] = (both >> 8) as u8;
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -340,8 +427,8 @@ mod tests {
             Wait::Draw
         }
 
-        fn put(&mut self, _pixels: &[u8], stride: usize) -> bool {
-            self.puts.send((self.size, stride)).is_ok()
+        fn draw(&mut self, dial: Dial, _picture: Picture) -> bool {
+            self.puts.send((self.size, dial.width as usize * 4)).is_ok()
         }
     }
 
@@ -368,5 +455,38 @@ mod tests {
         assert_eq!(at(3), (0.85, 1.0), "opens behind what closes");
         let swapped = [slice(2, 0.0, 0.5), slice(1, 0.5, 1.0)];
         assert_eq!(between(&old, &swapped, 0.5), None);
+    }
+
+    #[test]
+    fn painting_only_what_changed_leaves_the_picture_painting_all_of_it_would() {
+        let dial = Dial::fit(420, 380);
+        let stride = 420 * 4;
+        // two buffers in turn, so each holds the picture of two frames ago
+        let mut buffers = vec![vec![0; stride * 380]; 2];
+        let mut history = History::default();
+        let pieces: Vec<Slice> = (0..3)
+            .flat_map(|ring| {
+                (0..9).map(move |n| Slice {
+                    ring,
+                    ..slice(u64::from(ring * 10 + n), f64::from(n) / 9.0, f64::from(n + 1) / 9.0)
+                })
+            })
+            .collect();
+        for (frame, lit) in [0, 4, 13, 13, 26, 8, 2].into_iter().enumerate() {
+            let mut slices = pieces.clone();
+            (slices[lit].push, slices[lit].raised) = ([13.0; 2], 1.0);
+            let picture = Picture::of(slices.clone());
+            let changed = history.changed(dial, &picture);
+            let age = if frame < 2 { 0 } else { 2 };
+            let into = &mut buffers[frame % 2];
+            picture.paint(into, stride, dial, history.stale(dial, changed, age));
+            history.shown(dial, picture, changed);
+            let mut all = vec![0; stride * 380];
+            Picture::of(slices).paint(&mut all, stride, dial, whole(dial));
+            assert!(*into == all, "frame {frame}");
+            if frame == 2 {
+                assert!(changed.w < 420 || changed.h < 380, "{changed:?}");
+            }
+        }
     }
 }

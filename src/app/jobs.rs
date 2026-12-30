@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use qxtui::core::{Id, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
-use super::{Files, Msg, format, model};
+use super::{Files, Msg, disk, format, model};
 use crate::ops::{self, Answer, Conflict, Control, Event, New, Op, Progress, Side, Step, Summary};
 
 pub struct Job {
@@ -21,6 +21,8 @@ pub struct Job {
     for_all: bool,
     /// The folder whose new names are picked once it is done.
     into: Option<PathBuf>,
+    /// The folders it takes from or puts into.
+    touched: Vec<PathBuf>,
     /// A tab touched after this keeps its cursor and marks.
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
@@ -95,7 +97,9 @@ impl Files {
         self.last_job += 1;
         let id = self.last_job;
         let control = Control::default();
+        let touched = disk::touched_by(&op);
         self.jobs.push(Job {
+            touched,
             id,
             control: control.clone(),
             progress: Progress::default(),
@@ -228,6 +232,9 @@ impl Files {
         if job.permitting {
             self.permitted(ui, summary.cancelled);
         }
+        let mut touched = job.touched;
+        touched.extend(disk::touched_in(summary.record.steps()));
+        self.recount(&touched);
         let made = job.into.map(|folder| {
             let names = put_in(&folder, summary.record.steps());
             (folder, names)
@@ -243,7 +250,8 @@ impl Files {
             .collect();
         self.history.add(summary.record);
         self.find_changed(ui, &moved);
-        for tab in &mut self.tabs {
+        self.each_half(|app, at| {
+            let tab = &mut app.tabs[at];
             if let Some((folder, names)) = &made
                 && tab.folder.path() == folder
                 && !names.is_empty()
@@ -255,7 +263,7 @@ impl Files {
             if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {
                 tab.folder.refresh();
             }
-        }
+        });
     }
 
     pub fn undo(&mut self, ui: &mut Ui<Self>, again: bool) {
@@ -317,6 +325,10 @@ impl Files {
 
     /// Quits, but asks first while a job runs: it would stop half way.
     pub fn quit(&mut self, ui: &mut Ui<Self>) {
+        #[cfg(test)]
+        {
+            self.asked_to_quit += 1;
+        }
         if self.jobs.is_empty() {
             ui.quit();
             return;
@@ -378,10 +390,15 @@ impl Files {
 
     pub fn trash(&mut self, ui: &mut Ui<Self>) {
         let paths = self.listing().targets();
+        self.trash_these(ui, paths, self.settings.ask_trash);
+    }
+
+    /// Moves these to the trash, after asking if `ask` says so.
+    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, ask: bool) {
         if paths.is_empty() {
             return;
         }
-        if !self.settings.ask_trash {
+        if !ask {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
             return;

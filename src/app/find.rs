@@ -12,7 +12,7 @@ use qxtui::widgets::{Container, Label, TextEvent, TextField};
 
 use super::model::Listing;
 use super::paint::ink;
-use super::{Files, Msg};
+use super::{Files, Msg, Spot, Tab};
 use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
 
 pub struct Find {
@@ -193,6 +193,10 @@ impl Widget<Files> for Modes {
 impl Files {
     /// Searches below the open folder, or goes back to what is typed, looking in `within`.
     pub fn open_find(&mut self, ui: &mut Ui<Self>, within: Within) {
+        // results are shown as rows, in the folder's place
+        if self.tab().usage.is_some() {
+            self.leave_usage(ui);
+        }
         if self.tab().find.is_none() {
             let root = self.tab().folder.path().to_owned();
             let (search, number) = self.start_search(ui, &root);
@@ -246,7 +250,7 @@ impl Files {
         tab.listing.reveal = true;
         self.pictures.forget();
         self.sync_bar(ui);
-        ui.focus(self.panes.folder);
+        ui.focus(self.pane());
     }
 
     /// Words were typed: the search before them is over.
@@ -259,13 +263,19 @@ impl Files {
     }
 
     pub fn found(&mut self, number: u64, found: Found) {
-        let Some(tab) = self
-            .tabs
-            .iter_mut()
-            .find(|t| t.find.as_ref().is_some_and(|find| find.number == number))
-        else {
-            return;
-        };
+        let mut found = Some(found);
+        self.each_half(|app, at| {
+            let asked = app.tabs[at].find.as_ref().is_some_and(|find| find.number == number);
+            if asked && let Some(found) = found.take() {
+                app.tabs[at].take_found(found);
+            }
+        });
+    }
+}
+
+impl Tab {
+    fn take_found(&mut self, found: Found) {
+        let tab = self;
         let Some(find) = &mut tab.find else { return };
         let of = (found.query.text.clone(), found.query.within);
         if of.0 != find.text || of.1 != find.within || (find.stale && !found.done) {
@@ -281,7 +291,9 @@ impl Files {
         find.results.take(&found.hits, found.done);
         tab.listing.update(find.results.shown(&tab.listing.look));
     }
+}
 
+impl Files {
     /// Shows the results again, sorted and filtered as the listing now says.
     pub fn show_results(&mut self) {
         let tab = &mut self.tabs[self.current];
@@ -299,14 +311,13 @@ impl Files {
     /// The window changed files: what was renamed is followed at once, and the folder is read
     /// for the search anew.
     pub fn find_changed(&mut self, ui: &Ui<Self>, moved: &[(PathBuf, PathBuf)]) {
-        for at in 0..self.tabs.len() {
-            let Some(root) = self.tabs[at].find.as_ref().map(|_| self.tabs[at].folder.path())
-            else {
-                continue;
+        self.each_half(|app, at| {
+            let Some(root) = app.tabs[at].find.as_ref().map(|_| app.tabs[at].folder.path()) else {
+                return;
             };
             let root = root.to_owned();
-            let (search, number) = self.start_search(ui, &root);
-            let tab = &mut self.tabs[at];
+            let (search, number) = app.start_search(ui, &root);
+            let tab = &mut app.tabs[at];
             if let Some(find) = &mut tab.find {
                 for (from, to) in moved {
                     find.results.moved(from, to);
@@ -315,7 +326,7 @@ impl Files {
                 find.ask();
                 tab.listing.update(find.results.shown(&tab.listing.look));
             }
-        }
+        });
     }
 
     /// The bar says what the current tab searches, or is put away.
@@ -346,8 +357,9 @@ impl Files {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
         let (folder, name) = (folder.to_owned(), name.to_owned());
         self.close_find(ui);
-        self.open(ui, folder);
-        self.listing_mut().seek(vec![name]);
+        // the list, though the folder may have been counted for disk use
+        self.go_to(ui, Spot { path: folder, usage: false });
+        self.listing_mut().await_name(name);
     }
 
     /// What the status line says of the search, ahead of the count of rows.

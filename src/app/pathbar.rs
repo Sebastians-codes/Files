@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::{Cx, Flags, Styled, View, Widget};
-use qxtui::render::width;
+use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
@@ -21,13 +21,17 @@ enum Act {
     Grid,
     Size(isize),
     Search,
+    Two,
 }
 
 #[derive(Default)]
 pub struct PathBar {
+    /// The side it stands over; `None` for the one across the window.
+    side: Option<bool>,
     /// What was painted where: from a column, so many cells.
     spots: Vec<(i32, i32, Act)>,
     hover: Option<i32>,
+    calm: bool,
 }
 
 /// The path's parts from the root, the home folder standing for all above it.
@@ -51,6 +55,10 @@ fn parts(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
 impl Styled for PathBar {}
 
 impl PathBar {
+    pub fn of(right: bool) -> PathBar {
+        PathBar { side: Some(right), ..PathBar::default() }
+    }
+
     fn spot(&self, x: i32) -> Option<&(i32, i32, Act)> {
         self.spots.iter().find(|(from, cells, _)| x >= *from && x < from + cells)
     }
@@ -66,7 +74,11 @@ impl PathBar {
             canvas.part(Part::Control(ground), area, state);
             canvas.fill_rect(area, ground);
         }
-        let tint = if on { theme.text } else { theme.faint };
+        let tint = match () {
+            () if !on => theme.faint,
+            () if self.calm => theme.dim,
+            () => theme.text,
+        };
         canvas.text(x + 1, 0, said, ink(tint, ground));
         if on {
             self.spots.push((x, cells, act));
@@ -89,26 +101,66 @@ impl Widget<Files> for PathBar {
         if !cx.hovered() {
             self.hover = None;
         }
+        if let Some(right) = self.side {
+            cx.app.look_at_side(right);
+        }
+        self.calm = cx.app.aside.get();
         let tab = cx.app.tab();
+        let parts = parts(tab.folder.path(), cx.app.home());
+        let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
+        let grid = tab.usage.is_none() && cx.app.is_grid();
+        let usage = tab.usage.is_some();
+        // the folder's own name matters most: the buttons, which all have keys, make room
+        // for it, the sizes first and the view's last
+        let dots = if parts.len() > 1 { 4 } else { 0 };
+        let need = 8 + dots + parts.last().map_or(0, |part| width::of_text(&part.0));
+        let (mut size, mut search, mut two, mut view) = (grid, true, true, true);
+        let start = |size: bool, search: bool, two: bool, view: bool| {
+            let four = i32::from(search) + i32::from(two) + i32::from(view);
+            canvas.width() - 4 * four - 7 * i32::from(size)
+        };
+        if start(size, search, two, view) < need {
+            size = false;
+        }
+        if start(size, search, two, view) < need {
+            search = false;
+        }
+        if start(size, search, two, view) < need {
+            two = false;
+        }
+        if start(size, search, two, view) < need {
+            view = false;
+        }
+        let buttons = start(size, search, two, view);
         let mut x = 1;
-        x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
-        x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
+        // the two that go through the past give way before any of those
+        if need + 6 <= buttons {
+            x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
+            x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
+        }
         x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
         x += 2;
         // how the folder shows, at the right
-        let grid = cx.app.is_grid();
-        let mut right = canvas.width() - 4;
-        self.chip(canvas, right, if grid { "≡" } else { "▦" }, Act::Grid, true);
-        right -= 4;
-        self.chip(canvas, right, "⌕", Act::Search, true);
-        if grid {
+        let mut right = canvas.width();
+        if view {
+            right -= 4;
+            // from disk use the one way that is not there already is back to the folder
+            self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
+        }
+        if search {
+            right -= 4;
+            self.chip(canvas, right, "⌕", Act::Search, true);
+        }
+        if two {
+            right -= 4;
+            self.chip(canvas, right, "◫", Act::Two, true);
+        }
+        if size {
             right -= 7;
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
             self.chip(canvas, next, "+", Act::Size(1), true);
         }
-        let parts = parts(tab.folder.path(), cx.app.home());
         // the folder itself matters most: drop from the front until the rest fits
-        let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let mut first = 0;
         while first + 1 < parts.len() && x + parts[first..].iter().map(cells).sum::<i32>() > right {
             first += 1;
@@ -117,13 +169,28 @@ impl Widget<Files> for PathBar {
         if first > 0 {
             x = canvas.text(x, 0, "… › ", dim) + x;
         }
-        for (at, (name, path)) in parts.into_iter().enumerate().skip(first) {
+        for (at, (mut name, path)) in parts.into_iter().enumerate().skip(first) {
             if at > first {
                 canvas.text(x, 0, "›", dim);
                 x += 1;
             }
+            // a name longer than all the room is cut, not drawn over the buttons
+            if x + width::of_text(&name) + 2 > buttons {
+                while !name.is_empty() && x + width::of_text(&name) + 3 > buttons {
+                    name.pop();
+                }
+                name.push('…');
+            }
             x = self.chip(canvas, x, &name, Act::Go(path), true);
         }
+        // the folder of the half in use stands out from the other's
+        if let Some(&(from, cells, _)) = self.spots.last()
+            && self.side.is_some()
+            && !self.calm
+        {
+            canvas.style(from + 1, 0, cells - 2, Style::BOLD | Style::UNDERLINE);
+        }
+        cx.app.aside.set(false);
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
@@ -142,9 +209,11 @@ impl Widget<Files> for PathBar {
             Act::Forward => cx.app.forward(&mut cx.ui),
             Act::Up => cx.app.up(&mut cx.ui),
             Act::Go(path) => cx.app.open(&mut cx.ui, path),
+            Act::Grid if cx.app.tab().usage.is_some() => cx.app.leave_usage(&mut cx.ui),
             Act::Grid => cx.app.toggle_grid(),
             Act::Size(by) => cx.app.resize_grid(by),
             Act::Search => cx.app.open_find(&mut cx.ui, Within::Names),
+            Act::Two => cx.app.toggle_two(&mut cx.ui),
         }
         cx.app.changed(&mut cx.ui);
     }

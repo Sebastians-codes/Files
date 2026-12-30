@@ -113,10 +113,16 @@ impl Widget<Files> for Sidebar {
     }
 
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
-        let Some(at) = item_at(&cx.app.places, at.y) else { return };
+        let Some((at, row)) = row_at(&cx.app.places, at.y) else { return };
         if let Item::Place { path, .. } = &cx.app.places[at] {
             let path = path.clone();
-            cx.app.open(&mut cx.ui, path);
+            // the second row is how full a drive is, and leads to what fills it
+            if row == 1 {
+                cx.app.show_usage(&mut cx.ui, path);
+            } else {
+                cx.app.open(&mut cx.ui, path);
+            }
+            cx.app.changed(&mut cx.ui);
         }
     }
 
@@ -159,6 +165,11 @@ pub fn set_drives(items: &mut Vec<Item>, drives: Vec<(Volume, Option<Usage>)>) {
 
 /// The place on row `y`: a drive takes two, its name and how full it is.
 fn item_at(items: &[Item], y: i32) -> Option<usize> {
+    row_at(items, y).map(|(at, _)| at)
+}
+
+/// The place on row `y`, and which of its rows that is.
+fn row_at(items: &[Item], y: i32) -> Option<(usize, i32)> {
     let mut row = 0;
     for (at, item) in items.iter().enumerate() {
         let rows = match item {
@@ -166,7 +177,7 @@ fn item_at(items: &[Item], y: i32) -> Option<usize> {
             _ => 1,
         };
         if y >= row && y < row + rows {
-            return matches!(item, Item::Place { .. }).then_some(at);
+            return matches!(item, Item::Place { .. }).then_some((at, y - row));
         }
         row += rows;
     }

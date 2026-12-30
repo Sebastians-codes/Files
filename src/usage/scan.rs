@@ -1,13 +1,14 @@
 //! A count of folders as the pieces the view takes.
 
 use std::collections::HashMap;
-use std::ffi::OsString;
-use std::path::PathBuf;
+use std::ffi::{OsStr, OsString};
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::read::{At, Count, Counted, FolderState};
 
 use super::arcs::{LEVELS, Piece};
+use super::saved::{self, NOTES, Node, Saved};
 
 /// The most rows the middle lists by themselves; a folder of more gathers the rest, so that
 /// no news names and sorts them all on the window's thread.
@@ -72,6 +73,63 @@ impl Scan {
         Some(piece)
     }
 
+    /// What is kept of the count, for another day.
+    pub fn keep(&self) -> Saved {
+        let look = self.count.look();
+        let node = |at: At, name: &OsStr| {
+            let folder = look.folder(at);
+            let note = note_of(folder.state, folder.size.unreadable);
+            Node {
+                name: name.to_owned(),
+                size: if self.by_length { folder.size.bytes } else { folder.size.disk },
+                files: folder.size.files,
+                folders: folder.size.folders.saturating_sub(1),
+                folder: true,
+                note: note.map_or(0, |n| n + 1),
+                ..Node::default()
+            }
+        };
+        let root = node(Counted::ROOT, look.folder(Counted::ROOT).name);
+        // told apart by their numbers, which the heap can order
+        let mut found = vec![Counted::ROOT];
+        let tree = saved::grow(root, 0usize, |n| {
+            let at = found[n];
+            let mut below = Vec::new();
+            for folder in look.folders_in(at) {
+                below.push((node(folder.at, folder.name), Some(found.len())));
+                found.push(folder.at);
+            }
+            for file in look.files_in(at) {
+                let size = if self.by_length { file.bytes } else { file.disk };
+                let size = if file.counted_elsewhere { 0 } else { size };
+                let name = file.name.to_owned();
+                below.push((Node { name, size, files: 1, ..Node::default() }, None));
+            }
+            below
+        });
+        Saved::new(self.count.root().to_path_buf(), tree)
+    }
+
+    /// The way the view takes from the root to the folder at `path`. None where this count has
+    /// not got it: outside, not found yet, or on another drive.
+    pub fn way(&self, path: &Path) -> Option<Vec<(u64, String)>> {
+        let below = path.strip_prefix(self.count.root()).ok()?;
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = self.count.look();
+        let mut at = self.count.root().to_path_buf();
+        let mut way = Vec::new();
+        for part in below.components() {
+            at.push(part);
+            let found = look.find(&at)?;
+            let folder = look.folder(found);
+            if matches!(folder.state, FolderState::Gone | FolderState::Mount) {
+                return None;
+            }
+            way.push((known.folder(found), folder.name.to_string_lossy().into_owned()));
+        }
+        Some(way)
+    }
+
     /// Where the piece of the last of `keys` is on the disk.
     pub fn path(&self, keys: &[u64]) -> Option<PathBuf> {
         let known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
@@ -93,12 +151,8 @@ impl Scan {
         known: &mut Known,
     ) -> Piece {
         let folder = look.folder(at);
-        let note = match folder.state {
-            FolderState::Unreadable => Some("could not be read"),
-            FolderState::Mount => Some("another drive, not counted"),
-            _ if folder.size.unreadable > 0 => Some("some of it could not be read"),
-            _ => None,
-        };
+        let note = note_of(folder.state, folder.size.unreadable);
+        let note = note.map(|n| NOTES[usize::from(n)]);
         let mut piece = Piece {
             name: folder.name.to_string_lossy().into_owned(),
             size: if self.by_length { folder.size.bytes } else { folder.size.disk },
@@ -169,17 +223,26 @@ impl Scan {
     }
 }
 
+/// Which of [`NOTES`] is said of a folder.
+fn note_of(state: FolderState, unreadable: u64) -> Option<u8> {
+    match state {
+        FolderState::Unreadable => Some(0),
+        FolderState::Mount => Some(1),
+        _ if unreadable > 0 => Some(2),
+        _ => None,
+    }
+}
+
 enum Child<'a> {
     Folder(At),
     /// Its name, and whether another of its names counted it.
-    File(&'a std::ffi::OsStr, bool),
+    File(&'a OsStr, bool),
 }
 
 #[cfg(test)]
 mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
 
