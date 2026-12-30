@@ -260,7 +260,8 @@ fn row(
         let after = 5 + wrote + 2 + if entry.link { 2 } else { 0 };
         // where a name alone does not tell which of several it is
         let below = hit.folder_below(root);
-        if !below.as_os_str().is_empty() && c.name_end - after > 4 {
+        let worded = hit.lines.first().is_some_and(|line| line.number == 0);
+        if !worded && !below.as_os_str().is_empty() && c.name_end - after > 4 {
             let said = end_of(&below.to_string_lossy(), c.name_end - after);
             canvas.text(after, y, &said, quiet);
         }

@@ -600,8 +600,10 @@ impl Files {
 
     /// The rows from one line of the list to the next.
     fn step(&self) -> i32 {
-        // a hit in a file's contents has its line under its name
-        let lines = self.tab().find.as_ref().is_some_and(|f| f.within == Within::Contents);
+        // a hit in a file's contents has its line under its name, and so has what a shelf says
+        // of a file
+        let lines = self.tab().find.as_ref().is_some_and(|f| f.within == Within::Contents)
+            || self.tab().shelf.is_some();
         if lines || self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 

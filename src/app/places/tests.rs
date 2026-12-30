@@ -100,7 +100,12 @@ fn the_trash_says_whence_and_when_and_is_emptied_only_when_asked_twice() {
     until(&mut ui, &mut app, |app| app.listing().len() == 2);
     click(&mut ui, &mut app, "Trash", 0);
     assert_eq!(app.shelf_kind(), Some(ShelfKind::Trash));
-    sees(&mut ui, &mut app, "from ~/box · deleted 2026-03-04 05:06");
+    until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    // each says it on a row of its own, under its name
+    let shown = screen(&ui);
+    let said = shown.matches("from ~/box · deleted 2026-03-04 05:06").count();
+    assert_eq!(said, 2, "{shown}");
+    assert!(!shown.contains("Trash › files"), "{shown}");
 
     click(&mut ui, &mut app, "back", 2);
     click(&mut ui, &mut app, "Put back", 0);
@@ -238,6 +243,10 @@ fn recent_files_are_a_place_that_forgets_what_it_is_told_to() {
     click(&mut ui, &mut app, "Recent", 0);
     sees(&mut ui, &mut app, "in ~/box");
     assert_eq!(app.listing().len(), 2);
+    // the line under a name says where it is; nothing beside the name says it again
+    let shown = screen(&ui);
+    let beside = shown.lines().find(|line| line.contains("poem")).unwrap();
+    assert!(!beside.contains("box"), "{shown}");
 
     click(&mut ui, &mut app, "poem", 2);
     click(&mut ui, &mut app, "Remove from this list", 0);
