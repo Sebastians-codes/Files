@@ -50,7 +50,11 @@ impl Job<'_> {
                     let target = self.chosen(source).map(|choice| choice.target.clone());
                     let target = target.unwrap_or_else(|| real_into.join(name));
                     let left = self.journal.as_ref().is_some_and(|j| j.has_left(source));
-                    let moved = moving && left && fs::symlink_metadata(target).is_ok();
+                    let renamed = self.journal.as_ref().and_then(|j| j.renamed(source));
+                    let renamed = renamed.is_some_and(|(to, inode)| {
+                        fs::symlink_metadata(to).is_ok_and(|meta| meta.ino() == inode)
+                    });
+                    let moved = moving && (renamed || left && fs::symlink_metadata(target).is_ok());
                     if !moved {
                         self.fail(source, "not there now: is its drive plugged in?");
                     }
@@ -158,6 +162,17 @@ impl Job<'_> {
         }
     }
 
+    /// `source` is about to be renamed to `target`. Noted before, so that a job cut off between
+    /// the two knows where to look.
+    fn renaming(&mut self, source: &Path, target: &Path) {
+        let Some(journal) = &mut self.journal else { return };
+        let Ok(meta) = fs::symlink_metadata(source) else { return };
+        // a rename to another drive fails, and its numbers would mean nothing there
+        if fs::metadata(parent_of(target)).is_ok_and(|to| to.dev() == meta.dev()) {
+            journal.renaming(source, target, meta.ino());
+        }
+    }
+
     fn chosen(&self, source: &Path) -> Option<&Choice> {
         self.journal.as_ref()?.choice(source)
     }
@@ -203,34 +218,44 @@ impl Job<'_> {
         self.at(source);
         let done = self.attempt(source, |job| {
             let meta = fs::symlink_metadata(source)?;
-            let target = match job.place(source, target, false)? {
-                Place::Free(target) => target,
-                Place::Merge(target) if job.was_made(source) => {
-                    if note {
-                        job.record.push(Step::Created(target.clone()));
+            loop {
+                let target = match job.place(source, target, false)? {
+                    Place::Free(target) => target,
+                    Place::Merge(target) if job.was_made(source) => {
+                        if note {
+                            job.record.push(Step::Created(target.clone()));
+                        }
+                        let whole = job.copy_into(source, &target, false);
+                        finish_dir(&meta, &target)?;
+                        return Ok(whole);
                     }
-                    let whole = job.copy_into(source, &target, false);
-                    finish_dir(&meta, &target)?;
-                    return Ok(whole);
+                    Place::Merge(target) => return Ok(job.copy_into(source, &target, true)),
+                    Place::Leave => return Ok(false),
+                    Place::Arrived => return Ok(true),
+                };
+                if !meta.is_dir() {
+                    return Ok(match job.copy_leaf(source, &meta, &target, false)? {
+                        Place::Free(target) | Place::Merge(target) => {
+                            if note {
+                                job.record.push(Step::Created(target));
+                            }
+                            true
+                        }
+                        Place::Leave => false,
+                        Place::Arrived => true,
+                    });
                 }
-                Place::Merge(target) => return Ok(job.copy_into(source, &target, true)),
-                Place::Leave => return Ok(false),
-                Place::Arrived => return Ok(true),
-            };
-            if meta.is_dir() {
-                job.make_folder(source, &target)?;
+                match job.make_folder(source, &target) {
+                    // something came there meanwhile: ask about it
+                    Err(error) if error.kind() == io::ErrorKind::AlreadyExists => continue,
+                    made => made?,
+                }
                 if note {
                     job.record.push(Step::Created(target.clone()));
                 }
                 let whole = job.copy_into(source, &target, false);
                 finish_dir(&meta, &target)?;
-                Ok(whole)
-            } else {
-                job.copy_leaf(source, &meta, &target)?;
-                if note {
-                    job.record.push(Step::Created(target));
-                }
-                Ok(true)
+                return Ok(whole);
             }
         });
         self.progress.items_done += 1;
@@ -249,30 +274,75 @@ impl Job<'_> {
         whole
     }
 
+    /// Puts what `make` makes at `to`, a place for `source` that was found free. Something that
+    /// has come there since, from another job or program, is asked about like anything else.
+    /// Says where it went, or why not.
+    fn land(
+        &mut self,
+        source: &Path,
+        to: &Path,
+        moving: bool,
+        mut make: impl FnMut(&Path) -> io::Result<()>,
+    ) -> io::Result<Place> {
+        let mut target = to.to_owned();
+        loop {
+            match make(&target) {
+                Ok(()) => return Ok(Place::Free(target)),
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(error) => return Err(error),
+            }
+            match self.place(source, to, moving)? {
+                Place::Free(next) => target = next,
+                // only a folder can be merged, and this isn't one
+                Place::Merge(_) | Place::Leave => return Ok(Place::Leave),
+                Place::Arrived => return Ok(Place::Arrived),
+            }
+        }
+    }
+
     /// A file, a link or a pipe.
-    fn copy_leaf(&mut self, source: &Path, meta: &Metadata, target: &Path) -> io::Result<()> {
+    fn copy_leaf(
+        &mut self,
+        source: &Path,
+        meta: &Metadata,
+        target: &Path,
+        moving: bool,
+    ) -> io::Result<Place> {
         let kind = meta.file_type();
         if kind.is_symlink() {
-            symlink(fs::read_link(source)?, target)?;
-            let times = stamps(meta);
-            rustix::fs::utimensat(CWD, target, &times, AtFlags::SYMLINK_NOFOLLOW)?;
+            let to = fs::read_link(source)?;
+            self.land(source, target, moving, |target| {
+                symlink(&to, target)?;
+                let times = stamps(meta);
+                rustix::fs::utimensat(CWD, target, &times, AtFlags::SYMLINK_NOFOLLOW)?;
+                Ok(())
+            })
         } else if kind.is_file() {
-            self.copy_file(source, meta, target)?;
+            self.copy_file(source, meta, target, moving)
         } else if std::os::unix::fs::FileTypeExt::is_fifo(&kind) {
-            rustix::fs::mkfifoat(CWD, target, Mode::from_raw_mode(meta.mode()))?;
+            let mode = Mode::from_raw_mode(meta.mode());
+            self.land(source, target, moving, |target| Ok(rustix::fs::mkfifoat(CWD, target, mode)?))
         } else {
-            return Err(io::Error::other("devices and sockets can't be copied"));
+            Err(io::Error::other("devices and sockets can't be copied"))
         }
-        Ok(())
     }
 
     /// Writes beside the target and renames into place, so no half file ever has the final name.
-    fn copy_file(&mut self, source: &Path, meta: &Metadata, target: &Path) -> io::Result<()> {
+    fn copy_file(
+        &mut self,
+        source: &Path,
+        meta: &Metadata,
+        target: &Path,
+        moving: bool,
+    ) -> io::Result<Place> {
         // held locked until it has its final name: no other job writes into it
         let (part, mut to) = open_part(target)?;
         let before = self.progress.bytes_done;
-        let result = self.fill(source, meta, &mut to).and_then(|()| rename_new(&part, target));
-        if result.is_err() {
+        // what was copied is kept while a question about the name is open
+        let result = self
+            .fill(source, meta, &mut to)
+            .and_then(|()| self.land(source, target, moving, |target| rename_new(&part, target)));
+        if !matches!(result, Ok(Place::Free(_))) {
             self.progress.bytes_done = before;
             let _ = fs::remove_file(&part);
         }
@@ -353,9 +423,9 @@ impl Job<'_> {
                     Place::Leave => return Ok(false),
                     Place::Arrived => return Ok(true),
                 };
+                job.renaming(source, &target);
                 match rename_new(source, &target) {
                     Ok(()) => {
-                        job.leaving(source);
                         let from = source.to_owned();
                         job.record.push(Step::Moved { from, to: target });
                         return Ok(true);
@@ -409,7 +479,11 @@ impl Job<'_> {
     fn carry(&mut self, source: &Path, target: &Path) -> io::Result<bool> {
         let meta = fs::symlink_metadata(source)?;
         if !meta.is_dir() {
-            self.copy_leaf(source, &meta, target)?;
+            let target = &match self.copy_leaf(source, &meta, target, true)? {
+                Place::Free(target) | Place::Merge(target) => target,
+                Place::Leave => return Ok(false),
+                Place::Arrived => return Ok(true),
+            };
             if meta.is_file() {
                 let written = File::open(target)?;
                 written.sync_all()?;
@@ -435,8 +509,21 @@ impl Job<'_> {
         if meta.dev() != fs::symlink_metadata(parent_of(source))?.dev() || mounted(source) {
             return Err(io::Error::other("a mounted drive can't be moved"));
         }
-        self.make_folder(source, target)?;
-        let mark = self.record.len();
+        let mut to = target.to_owned();
+        loop {
+            match self.make_folder(source, &to) {
+                Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+                made => break made?,
+            }
+            match self.place(source, target, true)? {
+                Place::Free(next) => to = next,
+                Place::Merge(there) => return self.move_into(source, &there),
+                Place::Leave => return Ok(false),
+                Place::Arrived => return Ok(true),
+            }
+        }
+        let target = to.as_path();
+        let (mark, asked) = (self.record.len(), self.asked);
         let path = target.to_owned();
         self.record.push(Step::Made { path, what: New::Folder, mode: meta.mode() });
         let mut whole = true;
@@ -455,10 +542,14 @@ impl Job<'_> {
             self.leaving(source);
         }
         if whole && self.attempt(source, |_| fs::remove_dir(source)).is_some() {
-            // all of it went: one step undoes it
-            self.record.truncate(mark);
             let from = source.to_owned();
-            self.record.push(Step::Moved { from, to: target.to_owned() });
+            // all of it went, and nobody else's is among it: one step undoes it
+            if asked == self.asked {
+                self.record.truncate(mark);
+                self.record.push(Step::Moved { from, to: target.to_owned() });
+            } else {
+                self.record.push(Step::Unmade { path: from, what: New::Folder, mode: meta.mode() });
+            }
             return Ok(true);
         }
         Ok(false)
@@ -707,7 +798,7 @@ pub(super) fn is_folder(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::super::{Control, Dirs, History, run};
+    use super::super::{Control, Dirs, Event, History, Op, run, unfinished};
     use super::*;
 
     #[test]
@@ -716,6 +807,69 @@ mod tests {
             assert_eq!(plain_name(Path::new(bad)), None, "{bad}");
         }
         assert_eq!(plain_name(Path::new("/a/b/")), Some(OsStr::new("b")));
+    }
+
+    /// As when another job has filled the place after it was found free.
+    #[test]
+    fn what_came_to_a_free_place_meanwhile_is_asked_about() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-land");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::create_dir_all(root.join("e")).unwrap();
+        fs::write(root.join("d/f"), "mine").unwrap();
+        symlink("nowhere", root.join("link")).unwrap();
+        for name in ["f", "l", "e/f"] {
+            fs::write(root.join(name), "theirs").unwrap();
+        }
+        let dirs = Dirs { data: root.join("data"), mounts: Vec::new() };
+        let control = Control::default();
+        let answers = control.clone();
+        let mut asked = 0;
+        let mut notify = |event| {
+            if !matches!(event, Event::Progress(_)) {
+                assert!(matches!(event, Event::Conflict(_)), "{event:?}");
+                asked += 1;
+                answers.answer(Answer::KeepBoth, false);
+            }
+        };
+        let mut job = Job::new(&dirs, &control, &mut notify);
+        for (source, target) in [("d/f", "f"), ("link", "l")] {
+            let meta = fs::symlink_metadata(root.join(source)).unwrap();
+            let place = job.copy_leaf(&root.join(source), &meta, &root.join(target), false);
+            let to = root.join(format!("{target} (2)"));
+            assert!(matches!(place, Ok(Place::Free(there)) if there == to));
+        }
+        assert!(job.carry(&root.join("d"), &root.join("e")).unwrap());
+        assert_eq!(asked, 3);
+        assert_eq!(fs::read(root.join("f")).unwrap(), b"theirs");
+        assert_eq!(fs::read(root.join("f (2)")).unwrap(), b"mine");
+        assert_eq!(fs::read(root.join("e/f")).unwrap(), b"theirs");
+        assert_eq!(fs::read(root.join("e (2)/f")).unwrap(), b"mine");
+        assert!(!root.join("d").exists());
+    }
+
+    /// Cut off between the rename and whatever would have been noted after it.
+    #[test]
+    fn a_resume_knows_a_rename_that_did_finish() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-renamed");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::create_dir_all(root.join("into")).unwrap();
+        let dirs = Dirs { data: root.join("data"), mounts: Vec::new() };
+        let control = Control::default();
+        let sources = [root.join("d")];
+        let mut notify = |_| {};
+        let mut job = Job::new(&dirs, &control, &mut notify);
+        let mut journal = Journal::open(&dirs, true, &sources, &root.join("into")).unwrap();
+        journal.keep = true;
+        job.journal = Some(journal);
+        assert!(job.move_item(&sources[0], &root.join("into/d")));
+        job.journal = None;
+
+        let found = unfinished(&dirs).remove(0);
+        let summary = run(Op::Resume(found), &dirs, &control, |_| {});
+        assert_eq!(summary.failed, []);
+        assert_eq!(unfinished(&dirs), []);
     }
 
     /// The way to another drive, walked on one.

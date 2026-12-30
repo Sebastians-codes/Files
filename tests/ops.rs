@@ -1,15 +1,15 @@
 //! Every test works only in a folder of its own under the build folder, and no job is ever given
 //! a path outside it: a guard that failed must not be able to cost anything.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use files::ops::{
-    Answer, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive, plan_rename,
-    run, trash_list, unfinished,
+    Answer, Case, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive,
+    plan_rename, read_member, run, trash_list, unfinished,
 };
 
 struct Place {
@@ -103,6 +103,35 @@ fn copy(sources: &[&PathBuf], into: &Path) -> Op {
 
 fn moving(sources: &[&PathBuf], into: &Path) -> Op {
     Op::Move { sources: sources.iter().map(|&p| p.clone()).collect(), into: into.to_owned() }
+}
+
+#[test]
+fn two_jobs_putting_the_same_names_in_one_place_ask_and_never_fail() {
+    let p = place("two-jobs");
+    for n in 0..200 {
+        p.file(&format!("from/d{n}/f"), "1");
+        p.file(&format!("from/f{n}"), "2");
+    }
+    let into = p.folder("into");
+    let sources: Vec<PathBuf> =
+        fs::read_dir(p.at("from")).unwrap().map(|e| e.unwrap().path()).collect();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let control = Control::default();
+                start.wait();
+                let op = Op::Copy { sources: sources.clone(), into: into.clone() };
+                let summary = run(op, &p.dirs, &control, |event| match event {
+                    Event::Conflict(_) => control.answer(Answer::KeepBoth, false),
+                    Event::Problem { error, .. } => panic!("{error}"),
+                    Event::Progress(_) => {}
+                });
+                assert_eq!(summary.failed, []);
+            });
+        }
+    });
+    assert_eq!(fs::read_dir(&into).unwrap().count(), 800);
 }
 
 #[test]
@@ -371,12 +400,28 @@ fn the_plan_shows_what_many_renames_would_do() {
         start: 7,
         ..Rule::default()
     };
-    let names: Vec<_> = plan_rename(&paths, &rule).into_iter().map(|r| r.to).collect();
+    let names: Vec<_> = plan_rename(&paths, &rule).unwrap().into_iter().map(|r| r.to).collect();
     assert_eq!(names, ["trip 007.JPG", "trip 008.JPG"]);
     let same = Rule { template: "x{nope}".into(), ..Rule::default() };
-    let plan = plan_rename(&paths, &same);
+    let plan = plan_rename(&paths, &same).unwrap();
     assert_eq!(plan[0].to, "x{nope}");
     assert!(plan.iter().all(|r| r.problem.is_some()));
+
+    let names = |paths: &[PathBuf], rule: Rule| -> Vec<_> {
+        plan_rename(paths, &rule).unwrap().into_iter().map(|r| r.to).collect()
+    };
+    let regex = Rule {
+        find: "^IMG_([0-9]+)$".into(),
+        regex: true,
+        replace: "photo-$1".into(),
+        ..Rule::default()
+    };
+    assert_eq!(names(&paths, regex), ["photo-1.JPG", "photo-2.JPG"]);
+    let title = Rule { case: Case::Title, ..Rule::default() };
+    let shouted = [p.file("DON'T STOP_me 2ND.TXT", "")];
+    assert_eq!(names(&shouted, title), ["Don't Stop_Me 2nd.txt"]);
+    let broken = Rule { find: "(".into(), regex: true, ..Rule::default() };
+    assert!(plan_rename(&paths, &broken).is_err());
 }
 
 #[test]
@@ -410,7 +455,7 @@ fn an_archive_is_made_listed_and_taken_out_again() {
         let mut history = History::default();
         let op = Op::Compress { sources: vec![d, odd], archive: archive.clone() };
         history.add(p.done(op).record);
-        let listed = list_archive(&archive).unwrap();
+        let listed = list_archive(&archive, None).unwrap();
         let file = listed.iter().find(|m| m.path.ends_with("in")).unwrap();
         assert_eq!((file.kind, file.len), (Kind::File, 1), "{kind}: {listed:?}");
 
@@ -438,6 +483,143 @@ fn taking_out_of_an_archive_writes_over_nothing_unasked() {
     assert_eq!(p.tree("out"), ["/", "f=old"]);
     p.done(extract(&archive, &p.folder("one"), &["f"]));
     assert_eq!(p.tree("one"), ["/", "f=new"]);
+}
+
+#[test]
+fn one_entry_is_read_and_picked_out_without_the_way_to_it() {
+    for kind in ["zip", "tar.gz", "7z"] {
+        let p = place(&format!("member-{kind}"));
+        p.file("d/sub/a [1]", "hello");
+        p.file("d/sub/b", "2");
+        p.file("d/other", "3");
+        let archive = p.at(&format!("x.{kind}"));
+        p.done(Op::Compress { sources: vec![p.at("d")], archive: archive.clone() });
+        let listed = list_archive(&archive, None).unwrap();
+        let name = |path: &str| listed.iter().find(|m| m.path == Path::new(path)).unwrap();
+        let file = name("d/sub/a [1]").name.clone();
+        assert_eq!(read_member(&archive, &file, None, 100).unwrap(), b"hello", "{kind}");
+        assert_eq!(read_member(&archive, &file, None, 3).unwrap(), b"hel", "{kind}");
+        assert!(read_member(&archive, Path::new("not there"), None, 3).is_err(), "{kind}");
+
+        let only = vec![file, name("d/sub/b").name.clone()];
+        let into = p.folder("out");
+        p.done(Op::Extract { archive: archive.clone(), into, only, passphrase: None });
+        assert_eq!(p.tree("out"), ["/", "a [1]=hello", "b=2"], "{kind}");
+    }
+}
+
+#[test]
+fn an_encrypted_7z_is_read_by_7z_when_bsdtar_cannot() {
+    if std::process::Command::new("7z").arg("i").output().is_err() {
+        return;
+    }
+    for header in ["-mhe=off", "-mhe=on"] {
+        let p = place(&format!("sealed{header}"));
+        p.file("d/f", "secret text");
+        let made = std::process::Command::new("7z")
+            .current_dir(&p.root)
+            .args(["a", "-psesame", header, "a.7z", "d"])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let archive = p.at("a.7z");
+        let key = Some(OsStr::new("sesame"));
+        let listed = list_archive(&archive, key).unwrap();
+        let seen: Vec<_> = listed.iter().map(|m| (m.path.to_str().unwrap(), m.kind)).collect();
+        assert_eq!(seen, [("d", Kind::Folder), ("d/f", Kind::File)], "{header}");
+        assert_eq!(listed[1].len, 11);
+        assert!(listed[1].modified > 0);
+        assert_eq!(read_member(&archive, &listed[1].name, key, 6).unwrap(), b"secret");
+        assert!(read_member(&archive, &listed[1].name, Some(OsStr::new("no")), 6).is_err());
+        let into = p.folder("out");
+        let passphrase = key.map(OsStr::to_owned);
+        p.done(Op::Extract { archive, into, only: Vec::new(), passphrase });
+        assert_eq!(p.tree("out"), ["/", "d/", "d/f=secret text"], "{header}");
+
+        let picks = p.folder("picked");
+        let pick = |name: &str| Op::Extract {
+            archive: p.at("a.7z"),
+            into: picks.clone(),
+            only: vec![PathBuf::from(name)],
+            passphrase: key.map(OsStr::to_owned),
+        };
+        p.done(pick("d/f"));
+        assert_eq!(p.tree("picked"), ["/", "f=secret text"], "{header}");
+        let (missing, _) = p.answering(pick("d/nope"), Answer::Skip);
+        assert_eq!(missing.failed.len(), 1, "{header}");
+    }
+}
+
+/// `bsdtar` fails at the link with words of its own, after saying why it failed at the file.
+#[test]
+fn a_link_in_an_encrypted_7z_does_not_hide_that_it_is_encrypted() {
+    if std::process::Command::new("7z").arg("i").output().is_err() {
+        return;
+    }
+    let p = place("sealed-link");
+    p.file("d/f", "x");
+    symlink("f", p.at("d/s")).unwrap();
+    let made = std::process::Command::new("7z")
+        .current_dir(&p.root)
+        .args(["a", "-snl", "-psesame", "a.7z", "d"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let into = p.folder("out");
+    let passphrase = Some(OsString::from("sesame"));
+    p.done(Op::Extract { archive: p.at("a.7z"), into, only: Vec::new(), passphrase });
+    assert_eq!(p.tree("out/d"), p.tree("d"));
+}
+
+#[test]
+fn names_that_are_not_utf8_are_refused_for_a_zip_and_read_from_one_already_made() {
+    if std::process::Command::new("7z").arg("i").output().is_err() {
+        return;
+    }
+    let p = place("bytes-in-zip");
+    let bad = OsStr::from_bytes(b"bad\xff");
+    p.file("d/good", "1");
+    fs::write(p.at("d").join(bad), "2").unwrap();
+    for ending in ["zip", "7z"] {
+        let archive = p.at(&format!("refused.{ending}"));
+        let op = Op::Compress { sources: vec![p.at("d")], archive: archive.clone() };
+        let (refused, _) = p.answering(op, Answer::Cancel);
+        assert_eq!(refused.failed.len(), 1);
+        assert!(!archive.exists());
+    }
+    let made = std::process::Command::new("bsdtar")
+        .env("LC_ALL", "C.UTF-8")
+        .current_dir(&p.root)
+        .args(["-a", "-cf", "a.zip", "d"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let listed = list_archive(&p.at("a.zip"), None).unwrap();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    let into = p.folder("out");
+    p.done(Op::Extract { archive: p.at("a.zip"), into, only: Vec::new(), passphrase: None });
+    assert_eq!(p.tree("out/d"), p.tree("d"));
+}
+
+/// An archive of "." has the top itself in it, which is nothing to show.
+#[test]
+fn a_tar_of_a_folder_from_inside_lists_no_nameless_entry() {
+    let p = place("tar-of-dot");
+    p.file("d/b/c/one", "1");
+    p.file("d/b/two", "2");
+    let made = std::process::Command::new("bsdtar")
+        .current_dir(p.at("d"))
+        .args(["-cf", "../a.tar", "."])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let listed = list_archive(&p.at("a.tar"), None).unwrap();
+    assert!(listed.iter().all(|m| !m.path.as_os_str().is_empty()), "{listed:?}");
+    // picks from different depths lose only what both are in
+    let only = listed.iter().filter(|m| m.kind == Kind::File).map(|m| m.name.clone()).collect();
+    let into = p.folder("out");
+    p.done(Op::Extract { archive: p.at("a.tar"), into, only, passphrase: None });
+    assert_eq!(p.tree("out"), ["/", "c/", "c/one=1", "two=2"]);
 }
 
 /// The files under `name` that are only there while something is under way.
@@ -570,12 +752,12 @@ fn members_named_like_options_are_only_names() {
         .map(|name| p.file(&format!("d/{name}"), "1"))
         .collect();
     p.done(Op::Compress { sources, archive: p.at("a.tar") });
-    let members = list_archive(&p.at("a.tar")).unwrap();
+    let members = list_archive(&p.at("a.tar"), None).unwrap();
     assert_eq!(members.len(), 4);
     let into = p.folder("out");
-    let only = members.iter().map(|member| member.path.clone()).collect();
+    let only = members.iter().map(|member| member.name.clone()).collect();
     p.done(Op::Extract { archive: p.at("a.tar"), into, only, passphrase: None });
-    assert_eq!(p.tree("out/a"), p.tree("d"));
+    assert_eq!(p.tree("out"), p.tree("d"));
 }
 
 #[test]
@@ -641,7 +823,7 @@ fn an_owner_with_a_space_in_the_name_is_listed_all_the_same() {
         .status()
         .unwrap();
     assert!(made.success());
-    let members = list_archive(&p.at("a.tar")).unwrap();
+    let members = list_archive(&p.at("a.tar"), None).unwrap();
     assert_eq!((members[0].path.as_os_str(), members[0].len), (OsStr::new("f"), 1));
 }
 

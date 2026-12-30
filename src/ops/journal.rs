@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
 
@@ -46,6 +46,18 @@ impl Locked {
         flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
         Some(Locked(file))
     }
+
+    /// For a job's own note: [`unfinished`] in another window holds it for the moment it takes
+    /// to read, which is waited out.
+    fn patiently(file: File) -> Option<Locked> {
+        for _ in 0..100 {
+            if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
+                return Some(Locked(file));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
 }
 
 impl Drop for Locked {
@@ -62,6 +74,8 @@ pub(super) struct Journal {
     choices: HashMap<PathBuf, Choice>,
     /// The sources of a move that had arrived whole, so that they are gone for that reason.
     left: HashSet<PathBuf>,
+    /// The renames that were about to be done: the new name, and the number of what was renamed.
+    renamed: HashMap<PathBuf, (PathBuf, u64)>,
     /// There is still something to do: it stays when the job ends.
     pub keep: bool,
 }
@@ -74,7 +88,10 @@ impl Journal {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos();
         let path = folder.join(format!("{now}-{}", std::process::id()));
         let file = OpenOptions::new().append(true).create_new(true).open(&path).ok()?;
-        let mut file = Locked::new(file)?;
+        let Some(mut file) = Locked::patiently(file) else {
+            let _ = fs::remove_file(&path);
+            return None;
+        };
         let count = sources.len().to_string();
         let mut text = Vec::new();
         for field in
@@ -87,15 +104,16 @@ impl Journal {
         }
         file.0.write_all(&text).ok()?;
         file.0.sync_data().ok()?;
-        Some(Journal { path, file, choices: HashMap::new(), left: HashSet::new(), keep: false })
+        let (choices, left, renamed) = Default::default();
+        Some(Journal { path, file, choices, left, renamed, keep: false })
     }
 
     /// Takes over the note of a job that was cut off. None when another job has it already.
     pub fn take(job: &Unfinished) -> Option<Journal> {
         let file = OpenOptions::new().read(true).append(true).open(&job.journal).ok()?;
-        let file = Locked::new(file)?;
-        let Note { choices, left, .. } = parse(&job.journal)?;
-        Some(Journal { path: job.journal.clone(), file, choices, left, keep: false })
+        let file = Locked::patiently(file)?;
+        let Note { choices, left, renamed, .. } = parse(&job.journal)?;
+        Some(Journal { path: job.journal.clone(), file, choices, left, renamed, keep: false })
     }
 
     pub fn choice(&self, source: &Path) -> Option<&Choice> {
@@ -118,6 +136,16 @@ impl Journal {
     pub fn leaving(&mut self, source: &Path) {
         self.entry(b"D", source, Path::new(""));
         self.left.insert(source.to_owned());
+    }
+
+    /// Where `source` was about to be renamed to, and its number on the drive.
+    pub fn renamed(&self, source: &Path) -> Option<(&Path, u64)> {
+        self.renamed.get(source).map(|(target, inode)| (target.as_path(), *inode))
+    }
+
+    pub fn renaming(&mut self, source: &Path, target: &Path, inode: u64) {
+        self.entry(format!("R{inode}").as_bytes(), source, target);
+        self.renamed.insert(source.to_owned(), (target.to_owned(), inode));
     }
 
     fn entry(&mut self, kind: &[u8], source: &Path, target: &Path) {
@@ -169,6 +197,7 @@ struct Note {
     job: Unfinished,
     choices: HashMap<PathBuf, Choice>,
     left: HashSet<PathBuf>,
+    renamed: HashMap<PathBuf, (PathBuf, u64)>,
 }
 
 fn parse(journal: &Path) -> Option<Note> {
@@ -190,17 +219,22 @@ fn parse(journal: &Path) -> Option<Note> {
         return None;
     }
     let (mut choices, mut left) = (HashMap::new(), HashSet::new());
+    let mut renamed = HashMap::new();
     while let (Some(kind), Some(source), Some(target)) =
         (fields.next(), fields.next(), fields.next())
     {
         if kind == b"D" {
             left.insert(path(source));
+        } else if let Some(inode) = kind.strip_prefix(b"R") {
+            if let Some(inode) = std::str::from_utf8(inode).ok().and_then(|n| n.parse().ok()) {
+                renamed.insert(path(source), (path(target), inode));
+            }
         } else {
             choices.insert(path(source), Choice { target: path(target), made: kind == b"N" });
         }
     }
     let job = Unfinished { moving, sources, into, journal: journal.to_owned() };
-    Some(Note { job, choices, left })
+    Some(Note { job, choices, left, renamed })
 }
 
 #[cfg(test)]
@@ -230,6 +264,26 @@ mod tests {
         drop(journal);
         assert!(Journal::take(&found).is_some());
         drop(held);
+    }
+
+    #[test]
+    fn a_note_being_read_elsewhere_is_waited_for() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-journal-read");
+        let _ = fs::remove_dir_all(&root);
+        let dirs = Dirs { data: root.join("data"), mounts: Vec::new() };
+        let sources = [root.join("d")];
+        let mut journal = Journal::open(&dirs, true, &sources, &root.join("into")).unwrap();
+        journal.keep = true;
+        drop(journal);
+        let found = unfinished(&dirs).remove(0);
+        let reading = Locked::new(File::open(&found.journal).unwrap()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(reading);
+            });
+            assert!(Journal::take(&found).is_some());
+        });
     }
 
     #[test]

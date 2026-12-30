@@ -1,12 +1,14 @@
 //! The freedesktop trash, and deleting for good.
 
+use std::collections::BTreeSet;
 use std::ffi::{CStr, OsStr, OsString};
 use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
 use std::path::{Component, Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Mutex, PoisonError, mpsc};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags};
 use rustix::io::Errno;
@@ -34,17 +36,49 @@ pub(super) fn user_dirs() -> Dirs {
         .map(PathBuf::from)
         .filter(|path| path.is_absolute())
         .unwrap_or_else(|| home.join(".local/share"));
-    let mounts = fs::read("/proc/self/mounts").unwrap_or_default();
-    let mounts = mounts
+    Dirs { data, mounts: mounts_of(&fs::read("/proc/self/mounts").unwrap_or_default()) }
+}
+
+/// File systems that are the kernel's or a helper's own face, never a drive with a trash. Looking
+/// into an automount would mount it.
+const NO_DRIVES: [&str; 22] = [
+    "autofs",
+    "binfmt_misc",
+    "bpf",
+    "cgroup",
+    "cgroup2",
+    "configfs",
+    "debugfs",
+    "devpts",
+    "devtmpfs",
+    "efivarfs",
+    "fuse.gvfsd-fuse",
+    "fuse.portal",
+    "fusectl",
+    "hugetlbfs",
+    "mqueue",
+    "nsfs",
+    "proc",
+    "pstore",
+    "securityfs",
+    "squashfs",
+    "sysfs",
+    "tracefs",
+];
+
+/// The places in `/proc/self/mounts` where a trash can be.
+fn mounts_of(table: &[u8]) -> Vec<PathBuf> {
+    table
         .split(|&b| b == b'\n')
         .filter_map(|line| {
             let mut fields = line.split(|&b| b == b' ');
             let (_, place, kind) = (fields.next()?, fields.next()?, fields.next()?);
-            // any of them can hold a trash; looking into an automount would mount it
-            (kind != b"autofs").then(|| PathBuf::from(OsString::from_vec(unescape_mount(place))))
+            let place = PathBuf::from(OsString::from_vec(unescape_mount(place)));
+            let kernels = ["/proc", "/sys", "/dev"].iter().any(|top| place.starts_with(top));
+            let drive = !kernels && !NO_DRIVES.iter().any(|no| no.as_bytes() == kind);
+            drive.then_some(place)
         })
-        .collect();
-    Dirs { data, mounts }
+        .collect()
 }
 
 /// `\040` and the like, as `/proc/self/mounts` writes a space.
@@ -65,45 +99,91 @@ fn unescape_mount(field: &[u8]) -> Vec<u8> {
     out
 }
 
-/// What the trashes hold, newest first.
+/// How long the trashes may all be silent before those still being read are left out.
+const PATIENCE: Duration = Duration::from_millis(1500);
+
+/// What the trashes hold, newest first. A drive that doesn't answer is left out, after a wait.
 pub fn trash_list(dirs: &Dirs) -> Vec<Trashed> {
-    let uid = rustix::process::getuid().as_raw();
-    let mut trashes = vec![(dirs.data.join("Trash"), PathBuf::new())];
-    for top in &dirs.mounts {
-        trashes.push((top.join(".Trash").join(uid.to_string()), top.clone()));
-        trashes.push((top.join(format!(".Trash-{uid}")), top.clone()));
+    let data = dirs.data.clone();
+    // the home trash has no drive's top
+    let tops = std::iter::once(PathBuf::new()).chain(dirs.mounts.iter().cloned()).collect();
+    let mut items = gather(tops, PATIENCE, move |top, found| {
+        if top.as_os_str().is_empty() {
+            return read_trash(&data.join("Trash"), top, &data, found);
+        }
+        let uid = rustix::process::getuid().as_raw();
+        read_trash(&top.join(".Trash").join(uid.to_string()), top, top, found);
+        read_trash(&top.join(format!(".Trash-{uid}")), top, top, found);
+    });
+    items.sort_by(|a, b| b.deleted.cmp(&a.deleted).then_with(|| a.file.cmp(&b.file)));
+    items
+}
+
+/// Reads each of `places` on a thread of its own, so that one that hangs holds up no other. A
+/// thread that stays silent is left behind, and its place passed by until it has come back.
+fn gather<T: Send + 'static>(
+    places: Vec<PathBuf>,
+    patience: Duration,
+    read: impl Fn(&Path, &mut dyn FnMut(T)) + Send + Sync + 'static,
+) -> Vec<T> {
+    static STUCK: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+    let stuck = || STUCK.lock().unwrap_or_else(PoisonError::into_inner);
+    let read = Arc::new(read);
+    let (send, receive) = mpsc::channel();
+    let mut waited = BTreeSet::new();
+    for place in places {
+        if stuck().contains(&place) || !waited.insert(place.clone()) {
+            continue;
+        }
+        let (read, send) = (read.clone(), send.clone());
+        std::thread::spawn(move || {
+            read(&place, &mut |item| drop(send.send((Some(item), place.clone()))));
+            // cleared first: whoever gives up after this finds the place in the channel
+            STUCK.lock().unwrap_or_else(PoisonError::into_inner).remove(&place);
+            let _ = send.send((None, place));
+        });
     }
     let mut items = Vec::new();
-    for (trash, top) in trashes {
-        for entry in fs::read_dir(trash.join("info")).into_iter().flatten().flatten() {
-            let info = entry.path();
-            let name = entry.file_name();
-            let Some(stem) = name.as_bytes().strip_suffix(b".trashinfo") else { continue };
-            let file = trash.join("files").join(OsStr::from_bytes(stem));
-            let Ok(text) = fs::read(&info) else { continue };
-            if fs::symlink_metadata(&file).is_err() {
-                continue;
-            }
-            let field =
-                |key: &[u8]| text.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(key));
-            let Some(path) = field(b"Path=") else { continue };
-            let path = PathBuf::from(OsString::from_vec(decode(path)));
-            // a drive's trash names places on that drive, and no trash climbs out with `..`
-            let inside = !path.components().any(|c| c == Component::ParentDir)
-                && path.is_absolute() == top.as_os_str().is_empty();
-            let original = if inside {
-                top.join(path)
-            } else {
-                let under = if top.as_os_str().is_empty() { &dirs.data } else { &top };
-                under.join(OsStr::from_bytes(stem))
-            };
-            let deleted = field(b"DeletionDate=").unwrap_or_default();
-            let deleted = String::from_utf8_lossy(deleted).into_owned();
-            items.push(Trashed { file, info, original, deleted });
+    while !waited.is_empty() {
+        let Ok((item, place)) = receive.recv_timeout(patience) else {
+            stuck().append(&mut waited);
+            break;
+        };
+        match item {
+            Some(item) => items.push(item),
+            None => drop(waited.remove(&place)),
         }
     }
-    items.sort_by(|a, b| b.deleted.cmp(&a.deleted));
     items
+}
+
+/// The items of one trash. `top` is empty for the home trash, `under` is where an item with a path
+/// that can't be trusted is said to be from.
+fn read_trash(trash: &Path, top: &Path, under: &Path, found: &mut dyn FnMut(Trashed)) {
+    for entry in fs::read_dir(trash.join("info")).into_iter().flatten().flatten() {
+        let info = entry.path();
+        let name = entry.file_name();
+        let Some(stem) = name.as_bytes().strip_suffix(b".trashinfo") else { continue };
+        let file = trash.join("files").join(OsStr::from_bytes(stem));
+        // a drive can hold anything: reading a pipe would never end
+        if !entry.file_type().is_ok_and(|kind| kind.is_file())
+            || fs::symlink_metadata(&file).is_err()
+        {
+            continue;
+        }
+        let Ok(text) = fs::read(&info) else { continue };
+        let field =
+            |key: &[u8]| text.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(key));
+        let Some(path) = field(b"Path=") else { continue };
+        let path = PathBuf::from(OsString::from_vec(decode(path)));
+        // a drive's trash names places on that drive, and no trash climbs out with `..`
+        let inside = !path.components().any(|c| c == Component::ParentDir)
+            && path.is_absolute() == top.as_os_str().is_empty();
+        let original = if inside { top.join(path) } else { under.join(OsStr::from_bytes(stem)) };
+        let deleted = field(b"DeletionDate=").unwrap_or_default();
+        let deleted = String::from_utf8_lossy(deleted).into_owned();
+        found(Trashed { file, info, original, deleted });
+    }
 }
 
 impl Job<'_> {
@@ -256,7 +336,7 @@ impl Job<'_> {
             return false;
         }
         // the folder it is in may be reached through a link; the item itself is never one
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let Some(parent) =
             self.attempt(parent, |_| Ok(rustix::fs::open(parent, flags, Mode::empty())?))
         else {
@@ -282,7 +362,7 @@ impl Job<'_> {
                 return Ok(true);
             }
             // opened through the parent's handle: a link put in its place meanwhile is refused
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let handle = match rustix::fs::openat2(
                 parent,
                 name,
@@ -454,6 +534,44 @@ fn local_time(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_place_that_hangs_holds_up_no_other_and_is_passed_by_until_it_is_back() {
+        let release = Arc::new(Mutex::new(()));
+        let places = || vec![PathBuf::from("/hangs"), PathBuf::from("/answers")];
+        let read = |release: Arc<Mutex<()>>| {
+            move |place: &Path, found: &mut dyn FnMut(PathBuf)| {
+                found(place.to_owned());
+                if place == Path::new("/hangs") {
+                    drop(release.lock());
+                    found(place.join("late"));
+                }
+            }
+        };
+        let held = release.lock().unwrap();
+        let patience = Duration::from_millis(200);
+        let mut first = gather(places(), patience, read(release.clone()));
+        first.sort();
+        assert_eq!(first, [Path::new("/answers"), Path::new("/hangs")]);
+        let second = gather(places(), patience, read(release.clone()));
+        assert_eq!(second, [Path::new("/answers")]);
+        drop(held);
+        let back = std::iter::repeat_with(|| gather(places(), patience, read(release.clone())));
+        assert!(back.take(100).any(|found| {
+            std::thread::sleep(Duration::from_millis(5));
+            found.len() == 3
+        }));
+    }
+
+    #[test]
+    fn only_drives_are_looked_into_for_a_trash() {
+        let table = b"sysfs /sys sysfs rw 0 0\nproc /proc proc rw 0 0\n\
+            udev /dev devtmpfs rw 0 0\nshm /dev/shm tmpfs rw 0 0\n\
+            /dev/a / ext4 rw 0 0\nsystemd-1 /mnt/auto autofs rw 0 0\n\
+            portal /run/user/1/doc fuse.portal rw 0 0\n\
+            host:/x /mnt/My\\040Net nfs4 rw 0 0\n";
+        assert_eq!(mounts_of(table), [Path::new("/"), Path::new("/mnt/My Net")]);
+    }
 
     #[test]
     fn a_path_with_any_bytes_comes_back_from_the_info_file() {
