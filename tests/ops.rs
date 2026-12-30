@@ -8,7 +8,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use files::ops::{
-    Answer, Control, Dirs, Event, History, New, Op, Rule, Summary, plan_rename, run, trash_list,
+    Answer, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive, plan_rename,
+    run, trash_list,
 };
 
 struct Place {
@@ -391,4 +392,50 @@ fn permissions_are_changed_through_a_tree_and_back() {
     assert_eq!((mode("d") & 0o077, mode("d/f") & 0o077), (0, 0));
     p.back(&mut history, false);
     assert_eq!((mode("d"), mode("d/f")), before);
+}
+
+fn extract(archive: &Path, into: &Path, only: &[&str]) -> Op {
+    let only = only.iter().map(PathBuf::from).collect();
+    Op::Extract { archive: archive.to_owned(), into: into.to_owned(), only, passphrase: None }
+}
+
+#[test]
+fn an_archive_is_made_listed_and_taken_out_again() {
+    for kind in ["zip", "tar.gz", "7z"] {
+        let p = place("archive");
+        let d = p.folder("d");
+        p.file("d/in", "1");
+        let odd = p.file("-a [1]*", "2");
+        let archive = p.at(&format!("both.{kind}"));
+        let mut history = History::default();
+        let op = Op::Compress { sources: vec![d, odd], archive: archive.clone() };
+        history.add(p.done(op).record);
+        let listed = list_archive(&archive).unwrap();
+        let file = listed.iter().find(|m| m.path.ends_with("in")).unwrap();
+        assert_eq!((file.kind, file.len), (Kind::File, 1), "{kind}: {listed:?}");
+
+        let into = p.folder("out");
+        history.add(p.done(extract(&archive, &into, &[])).record);
+        assert_eq!(p.tree("out"), ["/", "both/", "both/-a [1]*=2", "both/d/", "both/d/in=1"]);
+        p.back(&mut history, false);
+        assert_eq!(p.tree("out"), ["/"], "{kind}");
+        p.back(&mut history, false);
+        assert!(!archive.exists(), "{kind}");
+        p.back(&mut history, true);
+        assert!(archive.exists(), "{kind}");
+    }
+}
+
+#[test]
+fn taking_out_of_an_archive_writes_over_nothing_unasked() {
+    let p = place("archive-conflict");
+    let f = p.file("from/f", "new");
+    let archive = p.at("a.zip");
+    p.done(Op::Compress { sources: vec![f], archive: archive.clone() });
+    p.file("out/f", "old");
+    let (summary, asked) = p.answering(extract(&archive, &p.at("out"), &[]), Answer::Skip);
+    assert_eq!((asked, summary.record.steps().len()), (1, 0));
+    assert_eq!(p.tree("out"), ["/", "f=old"]);
+    p.done(extract(&archive, &p.folder("one"), &["f"]));
+    assert_eq!(p.tree("one"), ["/", "f=new"]);
 }

@@ -6,6 +6,7 @@
 //!
 //! All paths are absolute and names are bytes, never read as text on the way to the disk.
 
+mod archive;
 mod control;
 mod copy;
 mod job;
@@ -17,6 +18,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
+pub use archive::{Member, list_archive};
 pub use control::{Answer, Control};
 pub use job::run;
 pub use rename::{Case, Problem, Renaming, Rule, plan_rename};
@@ -76,6 +78,19 @@ pub enum Op {
         user: Option<u32>,
         group: Option<u32>,
         recursive: bool,
+    },
+    /// Out of an archive into `into`: one thing as it is, several in a folder named after the
+    /// archive. `only` these members, all when empty.
+    Extract {
+        archive: PathBuf,
+        into: PathBuf,
+        only: Vec<PathBuf>,
+        passphrase: Option<OsString>,
+    },
+    /// The format is the one `archive`'s name ends in: zip, 7z, tar.gz, tar.zst, …
+    Compress {
+        sources: Vec<PathBuf>,
+        archive: PathBuf,
     },
     /// An undo or a redo, made by [`History`].
     Replay(Record),

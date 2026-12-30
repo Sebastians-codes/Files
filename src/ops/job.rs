@@ -61,6 +61,10 @@ impl<'a> Job<'a> {
             Op::SetOwner { paths, user, group, recursive } => {
                 self.set_owner(&paths, user, group, recursive)
             }
+            Op::Extract { archive, into, only, passphrase } => {
+                self.extract(&archive, &into, &only, passphrase.as_deref())
+            }
+            Op::Compress { sources, archive } => self.compress(&sources, &archive),
             Op::Replay(record) => self.replay(record),
         }
     }
