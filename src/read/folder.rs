@@ -678,3 +678,90 @@ impl Model {
         self.next = Instant::now() + GAP.max(began.elapsed() * 8);
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use std::fs;
+    use std::sync::mpsc::{Receiver, channel};
+
+    use super::super::place;
+    use super::*;
+
+    /// A folder nobody reads: the letters come from the test.
+    fn unread(path: &Path) -> (Arc<Shared>, Model) {
+        let path: Arc<Path> = path.into();
+        let model = || Model::new(path.clone(), Look::default(), Box::new(|_| {}));
+        let shared = Arc::new(Shared {
+            path: path.clone(),
+            closed: AtomicBool::new(false),
+            // nobody attends, so that nothing happens but what the test does
+            mail: Mutex::new(Mail { attended: true, ..Mail::default() }),
+            wake: Condvar::new(),
+            model: Mutex::new(model()),
+            watch: Mutex::new(None),
+        });
+        (shared, model())
+    }
+
+    fn until(news: &Receiver<Shown>, names: &str) -> Shown {
+        loop {
+            let shown = news.recv_timeout(Duration::from_secs(10)).expect(names);
+            let now: Vec<_> = shown.iter().map(|e| e.name.to_str().unwrap().to_owned()).collect();
+            if matches!(shown.state, State::Ready) && now.join(" ") == names {
+                return shown;
+            }
+        }
+    }
+
+    #[test]
+    fn half_a_rename_waits_for_the_other_half() {
+        let (shared, mut model) = unread(&place("half"));
+        (model.reading, model.next) = (false, Instant::now());
+        model.note(Change::MovedFrom(1, b"a".to_vec()), &shared);
+        assert!(model.due().unwrap() > Instant::now() + MOMENT / 2);
+    }
+
+    #[test]
+    fn a_round_that_looked_before_a_change_does_not_undo_it() {
+        let place = place("older");
+        fs::write(place.join("a"), "old").unwrap();
+        let (shared, mut model) = unread(&place);
+        let slot = model.add(b"a", Kind::File, false);
+        let id = model.entries.id(slot);
+        let dir = open_folder(&place).unwrap();
+        let old = look_at(dir.as_fd(), b"a");
+        model.names_done(dir, &shared);
+        fs::write(place.join("a"), "longer").unwrap();
+        let changes = Changes { names: [b"a".to_vec()].into(), ..Changes::default() };
+        model.take(Letter::Changed(Changed::look(changes, &place)), &shared);
+        model.take(Letter::Seen(vec![(id, old)]), &shared);
+        assert_eq!(model.entries.get(slot).facts.unwrap().size, 6);
+    }
+
+    #[test]
+    fn when_changes_were_lost_the_names_are_read_again() {
+        let place = place("lost");
+        for name in ["a", "b"] {
+            fs::write(place.join(name), "").unwrap();
+        }
+        let (send, news) = channel();
+        let folder = Folder::open(&place, Look::default(), move |shown| _ = send.send(shown));
+        let b = until(&news, "a b").get(1).unwrap().id;
+        *lock(&folder.0.watch) = None;
+        fs::remove_file(place.join("a")).unwrap();
+        fs::write(place.join("c"), "").unwrap();
+        folder.0.post(Letter::Change(Change::Lost));
+        assert_eq!(until(&news, "b c").row_of(b), Some(0));
+    }
+
+    #[test]
+    fn a_folder_closed_while_it_is_read_leaves_no_watch() {
+        let (shared, _) = unread(&place("closed"));
+        shared.closed.store(true, Ordering::SeqCst);
+        shared.clone().read();
+        while Arc::strong_count(&shared) > 1 {
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert!(lock(&shared.watch).is_none());
+    }
+}

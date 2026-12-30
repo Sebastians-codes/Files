@@ -24,3 +24,13 @@ mod watch;
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
 pub use look::{Filter, Look, Sort};
+
+/// A new empty folder for one test, beside the test program in the build folder.
+#[cfg(test)]
+fn place(name: &str) -> std::path::PathBuf {
+    let program = std::env::current_exe().unwrap();
+    let place = program.parent().unwrap().join(format!("read-{name}"));
+    let _ = std::fs::remove_dir_all(&place);
+    std::fs::create_dir_all(&place).unwrap();
+    place
+}

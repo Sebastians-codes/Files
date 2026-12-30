@@ -229,3 +229,36 @@ impl Round {
         });
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_round_looks_at_each_once_and_first_at_those_in_view() {
+        let place = super::super::place("round");
+        let mut entries = Entries::default();
+        let slots: Vec<u32> = (0..3000)
+            .map(|n| {
+                let name = format!("{n}");
+                std::fs::write(place.join(&name), "").unwrap();
+                entries.add(name.as_bytes(), Kind::Unknown, false)
+            })
+            .collect();
+        std::fs::remove_file(place.join("7")).unwrap();
+        let round = Round::new(entries.clone(), slots.clone());
+        round.look_first(&slots[2000..2040]);
+        let seen = Mutex::new(Vec::new());
+        round.run(&open_folder(&place).unwrap(), |some| {
+            lock(&seen).extend(some);
+            true
+        });
+        let seen = seen.into_inner().unwrap();
+        let mut order: Vec<u32> = seen.iter().map(|(id, _)| entries.slot(*id).unwrap()).collect();
+        assert_eq!(order[..20], slots[2000..2020], "one thread alone begins with them");
+        order.sort_unstable();
+        assert_eq!(order, slots);
+        let gone: Vec<Id> = seen.iter().filter(|(_, s)| s.is_none()).map(|(id, _)| *id).collect();
+        assert_eq!(gone, [entries.id(slots[7])]);
+    }
+}
