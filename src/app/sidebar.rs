@@ -327,14 +327,11 @@ impl Widget<Files> for Sidebar {
         }
         let carried = drag.payload().downcast_ref::<carry::Carried>();
         let folders = carried.and_then(|carried| carried.only_folders());
-        let offering = folders.is_some() && bookmarks_head(&cx.app.places).is_none();
-        if std::mem::replace(&mut self.offering, offering) != offering {
-            cx.ui.repaint();
-        }
+        let unmarked = folders.is_some() && bookmarks_head(&cx.app.places).is_none();
         if let Some((slot, first)) = slot.zip(folders.and_then(<[_]>::first)) {
             let spot = carry::Spot { into: first.clone(), opens: None, marks: true };
             *cx.app.spot.borrow_mut() = Some(spot);
-            self.over = None;
+            (self.over, self.offering) = (None, unmarked);
             self.point(cx, Some(slot.under));
             cx.ui.repaint();
             return DropEffect::Link;
@@ -353,7 +350,10 @@ impl Widget<Files> for Sidebar {
             *cx.app.spot.borrow_mut() = Some(spot);
         }
         let over = over.map(|over| over.0);
-        if std::mem::replace(&mut self.over, over) != over {
+        // only a drag that is taken is sure to be heard leaving
+        let offering = unmarked && effect != DropEffect::None;
+        let offered = std::mem::replace(&mut self.offering, offering) != offering;
+        if std::mem::replace(&mut self.over, over) != over || offered {
             cx.ui.repaint();
         }
         effect

@@ -3630,7 +3630,25 @@ pub(super) mod tests {
         frames(&mut ui, &mut app);
         let shows = |ui: &Ui<Files>| (0..30).any(|y| ui.screen().row_text(y).contains("BOOKMARKS"));
         assert!(app.marks.is_empty() && !shows(&ui));
+        // a row that takes nothing keeps no word behind it
+        let nothing = at(&mut ui, &mut app, "NETWORK");
+        let list = at(&mut ui, &mut app, "note");
+        for end in [list, nothing] {
+            carry(&mut ui, &mut app, "box", nothing, false);
+            mouse(&mut ui, &mut app, MouseKind::Motion, end, false);
+            mouse(&mut ui, &mut app, MouseKind::Release, end, false);
+            frames(&mut ui, &mut app);
+            assert!(ui.drag().is_none() && !shows(&ui), "let go at {end:?}");
+        }
         let trash = at(&mut ui, &mut app, "Trash");
+        // said where a drop is taken, and gone again on a row that takes nothing
+        carry(&mut ui, &mut app, "box", (trash.0, trash.1 + 1), false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(shows(&ui));
+        mouse(&mut ui, &mut app, MouseKind::Motion, nothing, false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(!shows(&ui));
+        mouse(&mut ui, &mut app, MouseKind::Release, nothing, false);
         let under = (trash.0, trash.1 + 1);
         carry(&mut ui, &mut app, "box", under, false);
         ui.frame(&mut app, &mut Vec::new());
