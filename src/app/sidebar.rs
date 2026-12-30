@@ -267,11 +267,11 @@ impl Files {
         section("BOOKMARKS", marks.collect());
         section("DEVICES", self.drives.iter().filter_map(device).collect());
         let shares = self.shares.iter().map(|share| {
-            let look = (Sign::Drive, "⇄");
+            let look = (Sign::Server, "⇄");
             place(share.name.clone(), share.path.clone(), look, Role::Share)
         });
         let connect = "Connect to server…".to_owned();
-        let connect = place(connect, PathBuf::new(), (Sign::Folder, "+"), Role::Connect);
+        let connect = place(connect, PathBuf::new(), (Sign::Plus, "+"), Role::Connect);
         section("NETWORK", shares.chain([connect]).collect());
         self.places = items;
     }

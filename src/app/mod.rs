@@ -11,6 +11,7 @@ mod find;
 mod folder_art;
 mod format;
 mod halves;
+mod inside;
 mod jobs;
 mod kept;
 mod kind;
@@ -21,6 +22,7 @@ mod paint;
 mod pathbar;
 mod peek;
 mod places;
+mod props;
 mod rename_many;
 mod rows;
 mod settings_page;
@@ -134,7 +136,7 @@ impl Tab {
 
     fn title(&self, home: &Path) -> String {
         let path = self.folder.path();
-        if let Some(shelf) = &self.shelf {
+        if let Some(shelf) = self.shelf.as_ref().filter(|s| s.kind != places::ShelfKind::Archive) {
             return shelf.kind.name().to_owned();
         }
         if path == home {
@@ -245,12 +247,25 @@ pub enum Msg {
     /// These with that program, which is to stay the one for this type if one is named.
     With(Vec<PathBuf>, String, Option<String>),
     Extract,
-    Unlock(PathBuf, PathBuf, String),
+    /// The passphrase of an archive: it, where to, what of it, the word.
+    Unlock(PathBuf, PathBuf, Vec<PathBuf>, String),
+    /// The passphrase of an archive whose names are sealed.
+    Names(PathBuf, String),
+    /// Members of an archive, dragged: it, what of it, where to.
+    Unpack(PathBuf, Vec<PathBuf>, PathBuf),
     AskCompress,
     Compress(Vec<PathBuf>, PathBuf, String),
     Permissions,
     Permit(u16, bool),
     Deep(bool),
+    /// The window of what a file is: the marked ones, or this folder.
+    AskProperties(Option<PathBuf>),
+    Properties(u64, props::News),
+    /// One of that window's buttons.
+    PropertiesDone(Id<Modal<Files>>, usize),
+    PropertiesGone,
+    /// A file of an archive, taken out to be opened.
+    TakenOut(Result<PathBuf, String>, bool),
     /// The permissions files have after a change.
     Modes(Vec<(PathBuf, u16)>),
     RenameRule(rename_many::Field, String),
@@ -320,6 +335,15 @@ pub struct Files {
     /// The user's folders that carry a sign, by where they are.
     known: HashMap<PathBuf, PlaceKind>,
     permissions: actions::Permissions,
+    properties: Option<props::Properties>,
+    /// Counts the windows, so news of one is not shown in the next.
+    properties_opened: u64,
+    /// The last archive listed.
+    listed: inside::Listed,
+    /// The passphrases of the archives whose very names are sealed, as long as the window is.
+    keys: HashMap<PathBuf, std::ffi::OsString>,
+    /// What was copied in an archive: the archive, and what it calls them.
+    held_inside: Option<(PathBuf, Vec<PathBuf>)>,
     /// Changes of permissions asked for while one was still being made, of whatever files.
     mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
@@ -376,7 +400,11 @@ impl Files {
 
     /// The order and filter `path` is read in, from `look` and how that folder is looked at.
     fn look_at(&self, path: &Path, look: Look) -> (FolderView, Look) {
-        let shelf = self.shelf_at(path).is_some();
+        // the trash and the recent files are lists of their own; an archive is a folder to look at
+        let shelf = matches!(
+            self.shelf_at(path),
+            Some(places::ShelfKind::Trash | places::ShelfKind::Recent)
+        );
         let mut view = self.folders.view(path, &self.settings);
         if shelf {
             (view.view, view.sort, view.descending) = (ViewKind::Details, Sort::Found, false);
@@ -502,8 +530,8 @@ impl Files {
         if self.tab().find.is_some() {
             return self.close_find(ui);
         }
-        // a shelf lies in no folder
-        if self.tab().shelf.is_some() {
+        // the trash and the recent files lie in no folder
+        if self.tab().shelf.is_some() && !self.in_archive() {
             return;
         }
         if let Some(above) = self.tab().folder.path().parent() {
@@ -533,6 +561,8 @@ impl Files {
                 self.new_tab(ui, path);
             }
             Some((path, true)) => self.open(ui, path),
+            Some((path, false)) if self.in_archive() => self.open_member(ui, path, true),
+            Some((path, false)) if inside::browsable(&path) => self.open(ui, path),
             Some((path, false)) => self.open_file(ui, path),
             None => {}
         }
@@ -640,8 +670,8 @@ impl Files {
     fn step_of(&self, tab: &Tab) -> i32 {
         // a hit in a file's contents has its line under its name, and so has what a shelf says
         // of a file
-        let lines =
-            tab.find.as_ref().is_some_and(|f| f.within == Within::Contents) || tab.shelf.is_some();
+        let lines = tab.find.as_ref().is_some_and(|f| f.within == Within::Contents)
+            || tab.shelf.as_ref().is_some_and(|s| s.kind != places::ShelfKind::Archive);
         if lines || self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 
@@ -757,6 +787,9 @@ impl Files {
     }
 
     fn terminal_here(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let dirs = &self.env.desktop;
         let done = desktop::terminal::here(dirs, self.tab().folder.path())
             .ok_or_else(|| "No terminal found".to_owned())
@@ -866,6 +899,7 @@ impl Files {
                     item("Rename", "F2", Msg::Rename),
                     item("Compress…", "", Msg::AskCompress),
                     item("Permissions…", "", Msg::Permissions),
+                    item("Properties…", "I", Msg::AskProperties(None)),
                     item("Move to trash", "Del", Msg::Trash),
                     item("Delete for good", "Shift+Del", Msg::DeleteAsk),
                 ];
@@ -905,6 +939,11 @@ impl Files {
                     two
                 },
                 item("Disk use", "", Msg::ShowUsage(self.tab().folder.path().to_owned())),
+                item(
+                    "Properties…",
+                    "",
+                    Msg::AskProperties(Some(self.tab().folder.path().to_owned())),
+                ),
                 item(
                     "Add this folder to the sidebar",
                     "Ctrl+D",
@@ -982,7 +1021,8 @@ impl Files {
         if self.open.is_none() && self.stays() {
             return;
         }
-        let now = self.here().map(|(path, _)| (path, self.stamp()));
+        // what is in an archive is not on the disk to be shown
+        let now = self.here().map(|(path, _)| (path, self.stamp())).filter(|_| !self.in_archive());
         let changed = matches!((&self.previewing, &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
         self.previewing = now.clone();
@@ -1173,8 +1213,12 @@ impl Files {
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
             self.moving().mark();
         } else if key.key == Key::Space {
-            if let Some((path, _)) = self.here() {
-                self.view_file(ui, path);
+            if let Some((path, folder)) = self.here() {
+                if !self.in_archive() {
+                    self.view_file(ui, path);
+                } else if !folder {
+                    self.open_member(ui, path, false);
+                }
             }
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
@@ -1223,6 +1267,7 @@ impl Files {
                     self.back(ui);
                 }
                 Key::Left | Key::Backspace => self.up(ui),
+                Key::Enter if key.alt => self.open_properties(ui, None),
                 Key::Enter if self.settings.enter == settings::Enter::Rename => self.rename(ui),
                 Key::Right | Key::Enter => self.enter(ui),
                 Key::Delete if key.shift => self.delete(ui),
@@ -1247,6 +1292,8 @@ impl Files {
                     '+' | '=' if grid => self.resize_grid(1),
                     '-' if grid => self.resize_grid(-1),
                     'i' => self.toggle_side(ui),
+                    // Alt+Enter does this too, but hyq keeps that one for itself
+                    'I' => self.open_properties(ui, None),
                     'g' if pending == Some('g') => self.moving().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),
@@ -1434,12 +1481,27 @@ impl App for Files {
             Msg::Programs(found) => self.pick_program(ui, found),
             Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
             Msg::Extract => self.extract_here(ui),
-            Msg::Unlock(archive, into, word) => {
-                self.extract(ui, archive, into, Some(word.into()));
+            Msg::Unlock(archive, into, only, word) => {
+                let passphrase = Some(word.into());
+                self.start(ui, crate::ops::Op::Extract { archive, into, only, passphrase });
             }
+            Msg::Names(archive, word) => {
+                self.keys.insert(archive, word.into());
+                self.load_shelves(ui);
+            }
+            Msg::Unpack(archive, only, into) => self.unpack(ui, archive, only, into),
             Msg::AskCompress => self.ask_compress(ui),
             Msg::Compress(sources, folder, name) => self.compress(ui, sources, &folder, &name),
             Msg::Permissions => self.open_permissions(ui),
+            Msg::AskProperties(folder) => self.open_properties(ui, folder),
+            Msg::Properties(number, news) => self.properties_news(ui, number, news),
+            Msg::PropertiesDone(window, chip) => self.properties_done(ui, window, chip),
+            Msg::PropertiesGone => self.properties = None,
+            Msg::TakenOut(Ok(path), true) => self.open_file(ui, path),
+            Msg::TakenOut(Ok(path), false) => self.view_file(ui, path),
+            Msg::TakenOut(Err(error), _) => {
+                ui.toast(error);
+            }
             Msg::Permit(bit, on) => self.permit(ui, bit, on),
             Msg::Deep(deep) => self.set_deep(deep),
             Msg::Modes(modes) => self.modes_are(modes),
@@ -1546,7 +1608,7 @@ fn recent_place(dirs: &desktop::Dirs) -> Item {
     Item::Place {
         name: "Recent".to_owned(),
         path: dirs.data_home.join("recently-used.xbel"),
-        sign: Sign::Text,
+        sign: Sign::Clock,
         letter: "◷",
         tint: Theme::default().dim,
         full: None,
@@ -1794,6 +1856,11 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         types,
         thumbs,
         permissions: Default::default(),
+        properties: None,
+        properties_opened: 0,
+        listed: Default::default(),
+        keys: HashMap::new(),
+        held_inside: None,
         mode_changes: VecDeque::new(),
         renaming: None,
         aside: Default::default(),
@@ -3305,7 +3372,13 @@ pub(super) mod tests {
         assert!(kept.hidden && !kept.ask_trash);
     }
 
-    fn mouse(ui: &mut Ui<Files>, app: &mut Files, kind: MouseKind, at: (i32, i32), ctrl: bool) {
+    pub(super) fn mouse(
+        ui: &mut Ui<Files>,
+        app: &mut Files,
+        kind: MouseKind,
+        at: (i32, i32),
+        ctrl: bool,
+    ) {
         let (px, py, button, shift, alt) = (-1, -1, 0, false, false);
         let event = MouseEvent { x: at.0, y: at.1, button, kind, px, py, shift, ctrl, alt };
         ui.dispatch_mouse(app, &event);
@@ -3313,13 +3386,19 @@ pub(super) mod tests {
         frames(ui, app);
     }
 
-    fn at(ui: &mut Ui<Files>, app: &mut Files, text: &str) -> (i32, i32) {
+    pub(super) fn at(ui: &mut Ui<Files>, app: &mut Files, text: &str) -> (i32, i32) {
         let (x, y) = cell_of(ui, app, text);
         (x as i32, y as i32)
     }
 
     /// Presses on `from` and carries it to `to`, without letting go.
-    fn carry(ui: &mut Ui<Files>, app: &mut Files, from: &str, to: (i32, i32), ctrl: bool) {
+    pub(super) fn carry(
+        ui: &mut Ui<Files>,
+        app: &mut Files,
+        from: &str,
+        to: (i32, i32),
+        ctrl: bool,
+    ) {
         let from = at(ui, app, from);
         mouse(ui, app, MouseKind::Press, from, false);
         mouse(ui, app, MouseKind::Motion, (from.0 + 1, from.1), ctrl);
