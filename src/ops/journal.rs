@@ -62,6 +62,8 @@ pub(super) struct Journal {
     choices: HashMap<PathBuf, Choice>,
     /// The sources of a move that had arrived whole, so that they are gone for that reason.
     left: HashSet<PathBuf>,
+    /// The renames that were about to be done: the new name, and the number of what was renamed.
+    renamed: HashMap<PathBuf, (PathBuf, u64)>,
     /// There is still something to do: it stays when the job ends.
     pub keep: bool,
 }
@@ -87,15 +89,16 @@ impl Journal {
         }
         file.0.write_all(&text).ok()?;
         file.0.sync_data().ok()?;
-        Some(Journal { path, file, choices: HashMap::new(), left: HashSet::new(), keep: false })
+        let (choices, left, renamed) = Default::default();
+        Some(Journal { path, file, choices, left, renamed, keep: false })
     }
 
     /// Takes over the note of a job that was cut off. None when another job has it already.
     pub fn take(job: &Unfinished) -> Option<Journal> {
         let file = OpenOptions::new().read(true).append(true).open(&job.journal).ok()?;
         let file = Locked::new(file)?;
-        let Note { choices, left, .. } = parse(&job.journal)?;
-        Some(Journal { path: job.journal.clone(), file, choices, left, keep: false })
+        let Note { choices, left, renamed, .. } = parse(&job.journal)?;
+        Some(Journal { path: job.journal.clone(), file, choices, left, renamed, keep: false })
     }
 
     pub fn choice(&self, source: &Path) -> Option<&Choice> {
@@ -118,6 +121,16 @@ impl Journal {
     pub fn leaving(&mut self, source: &Path) {
         self.entry(b"D", source, Path::new(""));
         self.left.insert(source.to_owned());
+    }
+
+    /// Where `source` was about to be renamed to, and its number on the drive.
+    pub fn renamed(&self, source: &Path) -> Option<(&Path, u64)> {
+        self.renamed.get(source).map(|(target, inode)| (target.as_path(), *inode))
+    }
+
+    pub fn renaming(&mut self, source: &Path, target: &Path, inode: u64) {
+        self.entry(format!("R{inode}").as_bytes(), source, target);
+        self.renamed.insert(source.to_owned(), (target.to_owned(), inode));
     }
 
     fn entry(&mut self, kind: &[u8], source: &Path, target: &Path) {
@@ -169,6 +182,7 @@ struct Note {
     job: Unfinished,
     choices: HashMap<PathBuf, Choice>,
     left: HashSet<PathBuf>,
+    renamed: HashMap<PathBuf, (PathBuf, u64)>,
 }
 
 fn parse(journal: &Path) -> Option<Note> {
@@ -190,17 +204,22 @@ fn parse(journal: &Path) -> Option<Note> {
         return None;
     }
     let (mut choices, mut left) = (HashMap::new(), HashSet::new());
+    let mut renamed = HashMap::new();
     while let (Some(kind), Some(source), Some(target)) =
         (fields.next(), fields.next(), fields.next())
     {
         if kind == b"D" {
             left.insert(path(source));
+        } else if let Some(inode) = kind.strip_prefix(b"R") {
+            if let Some(inode) = std::str::from_utf8(inode).ok().and_then(|n| n.parse().ok()) {
+                renamed.insert(path(source), (path(target), inode));
+            }
         } else {
             choices.insert(path(source), Choice { target: path(target), made: kind == b"N" });
         }
     }
     let job = Unfinished { moving, sources, into, journal: journal.to_owned() };
-    Some(Note { job, choices, left })
+    Some(Note { job, choices, left, renamed })
 }
 
 #[cfg(test)]

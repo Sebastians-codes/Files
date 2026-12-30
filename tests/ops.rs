@@ -106,6 +106,35 @@ fn moving(sources: &[&PathBuf], into: &Path) -> Op {
 }
 
 #[test]
+fn two_jobs_putting_the_same_names_in_one_place_ask_and_never_fail() {
+    let p = place("two-jobs");
+    for n in 0..200 {
+        p.file(&format!("from/d{n}/f"), "1");
+        p.file(&format!("from/f{n}"), "2");
+    }
+    let into = p.folder("into");
+    let sources: Vec<PathBuf> =
+        fs::read_dir(p.at("from")).unwrap().map(|e| e.unwrap().path()).collect();
+    let start = std::sync::Barrier::new(2);
+    std::thread::scope(|scope| {
+        for _ in 0..2 {
+            scope.spawn(|| {
+                let control = Control::default();
+                start.wait();
+                let op = Op::Copy { sources: sources.clone(), into: into.clone() };
+                let summary = run(op, &p.dirs, &control, |event| match event {
+                    Event::Conflict(_) => control.answer(Answer::KeepBoth, false),
+                    Event::Problem { error, .. } => panic!("{error}"),
+                    Event::Progress(_) => {}
+                });
+                assert_eq!(summary.failed, []);
+            });
+        }
+    });
+    assert_eq!(fs::read_dir(&into).unwrap().count(), 800);
+}
+
+#[test]
 fn a_copy_takes_modes_times_and_links_as_they_are() {
     let p = place("copy");
     p.file("a/tool", "run");

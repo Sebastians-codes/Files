@@ -27,6 +27,8 @@ pub(super) struct Job<'a> {
     pub resuming: bool,
     /// The note of the copy or move under way.
     pub journal: Option<Journal>,
+    /// How often something was found in the way.
+    pub asked: u64,
     /// Answers given for all: for each pairing of files and folders, and for problems.
     held: [Option<Answer>; 5],
 }
@@ -51,6 +53,7 @@ impl<'a> Job<'a> {
             reported: Instant::now(),
             reported_bytes: 0,
             held: [None; 5],
+            asked: 0,
             resuming: false,
             journal: None,
         }
@@ -136,6 +139,7 @@ impl<'a> Job<'a> {
     pub fn ask(&mut self, from: &Path, to: &Path) -> io::Result<Answer> {
         let from = side(from)?;
         let to = side(to)?;
+        self.asked += 1;
         let folders = from.kind == Kind::Folder && to.kind == Kind::Folder;
         // "replace all" said of files must not go on to replace whole folders
         let class =
