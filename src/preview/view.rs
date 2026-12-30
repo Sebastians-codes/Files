@@ -14,7 +14,7 @@ use qxtui::core::theme::ThemeRole;
 use qxtui::core::{App, Cancel, Cx, Flags, Graphics, Picture, View, Widget, WidgetId};
 use qxtui::render::{TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format as Pixels, Still};
-use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
+use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PointerShape};
 use qxtui::{Point, Rect, Size};
 
 use super::code::{self, Code, Match};
@@ -1154,6 +1154,13 @@ where
             }
             _ => false,
         }
+    }
+
+    // the buttons and lines of a video's or a sound's bar
+    fn pointer_shape(&self, cx: &View<'_, A>, at: Point) -> Option<PointerShape> {
+        let Content::Media(stage) = &self.content else { return None };
+        let rect = cx.rect();
+        stage.at(Point::new(at.x - rect.x, at.y - rect.y)).map(|_| PointerShape::Hand)
     }
 
     /// Two clicks are on the same thing on one sign, on one row of a text, and on one picture.

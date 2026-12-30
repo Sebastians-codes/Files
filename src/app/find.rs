@@ -8,7 +8,7 @@ use qxtui::Size;
 use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, Id, Styled, Ui, View, Widget, WidgetId};
 use qxtui::render::width;
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 use qxtui::widgets::{
     Container, Label, Segments, SegmentsEvent, Strip, TextEvent, TextField, button_width,
     paint_button,
@@ -181,6 +181,12 @@ impl Widget<Files> for BestFirst {
             cx.ui.repaint();
         }
         false
+    }
+
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        let button = 1..1 + button_width(BEST);
+        let shown = cx.app.seen_in_use().listing.look.sort != Sort::Found;
+        (shown && button.contains(&(at.x - cx.rect().x))).then_some(PointerShape::Hand)
     }
 
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, _: qxtui::Point) {

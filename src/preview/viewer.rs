@@ -10,7 +10,7 @@ use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
 use qxtui::render::{Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
-use qxtui::terminal::{KeyEvent, MouseEvent, MouseKind};
+use qxtui::terminal::{KeyEvent, MouseEvent, MouseKind, PointerShape};
 use qxtui::{Color, Point, Rect};
 
 use super::strip::{self, Strip};
@@ -316,6 +316,14 @@ where
     /// file shown.
     fn key(&mut self, _cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
         !key.is_ctrl('c')
+    }
+
+    // the sign that closes it and the small pictures of the other files
+    fn pointer_shape(&self, cx: &View<'_, A>, at: Point) -> Option<PointerShape> {
+        let Places { stage, strip, .. } = self.places(cx.rect(), cx.graphics().colors);
+        let close = !self.whole && Self::close_sign(stage).contains(at.x, at.y);
+        let over = self.strip.hit(at, self.paths.len()).filter(|_| !strip.is_empty());
+        (close || over.is_some_and(|n| n != self.at)).then_some(PointerShape::Hand)
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, event: &MouseEvent) -> bool {

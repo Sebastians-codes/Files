@@ -2093,6 +2093,38 @@ pub(super) mod tests {
         (screen[y][..screen[y].find(text).unwrap()].chars().count(), y)
     }
 
+    #[test]
+    fn the_pointer_is_a_hand_over_the_bar_s_buttons_and_the_search_choice() {
+        let (mut ui, mut app, _, _, terminal) = dropping("app-hand");
+        let shape_at = |ui: &mut Ui<Files>, app: &mut Files, (x, y): (usize, usize)| {
+            // from a bare cell, so that the shape is said again
+            for (x, y) in [(99, 29), (x, y)] {
+                terminal.take_output();
+                terminal.input(format!("\x1b[<35;{};{}M", x + 1, y + 1).as_bytes());
+                ui.turn(app);
+                ui.drain();
+            }
+            let out = String::from_utf8_lossy(&terminal.take_output()).into_owned();
+            let said = out.rsplit_once("\x1b]22;").map(|(_, rest)| rest.split('\x1b').next());
+            said.flatten().unwrap_or("").to_owned()
+        };
+        let up = cell_of(&mut ui, &mut app, "↑");
+        assert_eq!(shape_at(&mut ui, &mut app, up), "pointer");
+        // between it and the path
+        assert_eq!(shape_at(&mut ui, &mut app, (up.0 + 2, up.1)), "");
+
+        app.open_find(&mut ui, Within::Names);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        let names = cell_of(&mut ui, &mut app, "Names");
+        assert_eq!(shape_at(&mut ui, &mut app, names), "pointer");
+        app.sort_by(Sort::Name);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        let best = cell_of(&mut ui, &mut app, "Best first");
+        assert_eq!(shape_at(&mut ui, &mut app, best), "pointer");
+    }
+
     fn base64(bytes: &[u8]) -> String {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut said = String::new();

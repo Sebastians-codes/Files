@@ -2,10 +2,10 @@ use std::fs;
 use std::process::Command;
 use std::sync::Arc;
 use std::thread;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use qxtui::core::Ui;
-use qxtui::terminal::Key;
+use qxtui::terminal::{HeadlessTerminal, Key};
 use qxtui::widgets::Label;
 
 use super::*;
@@ -157,4 +157,41 @@ fn a_click_stops_a_video_and_two_give_it_the_window() {
     assert!(at(&rig) - before < 5.0, "{before} {}", at(&rig));
     rig.ui.dispatch_key(&mut Window, &escape);
     rig.wait_for("the end", |rig| rig.ui.get(rig.viewer).is_none());
+}
+
+#[test]
+fn the_pointer_is_a_hand_over_the_viewer_s_buttons() {
+    let source = "testsrc2=s=160x90:r=10:d=60";
+    let mut rig = Rig::new("viewer-hand", "a.mkv", "video/x-matroska", source);
+    let terminal = HeadlessTerminal::new(qxtui::Size::new(100, 30)).unwrap();
+    let handle = terminal.handle();
+    rig.ui.connect(terminal).unwrap();
+    rig.wait_for("the bar", |rig| {
+        rig.stage().is_some_and(|stage| {
+            stage.placed().plan.cells(Does::Whole, stage.placed().bar).is_some()
+        })
+    });
+    let own = rig.ui.rect(rig.viewer().preview.unwrap());
+    let placed = rig.stage().unwrap().placed();
+    let sign = placed.plan.cells(Does::Whole, placed.bar).unwrap();
+    let sign = Point::new(own.x + sign.x, own.y + sign.y);
+    let close = Viewer::close_sign(rig.viewer().boxed(rig.ui.rect(rig.viewer)));
+    let mut shape = String::new();
+    let mut over = |rig: &mut Rig, at: Point| {
+        handle.input(format!("\x1b[<35;{};{}M", at.x + 1, at.y + 1).as_bytes());
+        // the bar fades in
+        for _ in 0..5 {
+            rig.ui.turn(&mut Window);
+            rig.ui.drain();
+            let out = String::from_utf8_lossy(&handle.take_output()).into_owned();
+            if let Some((_, said)) = out.rsplit_once("\x1b]22;") {
+                said.split('\x1b').next().unwrap().clone_into(&mut shape);
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+        shape.clone()
+    };
+    assert_eq!(over(&mut rig, sign), "pointer", "a button of the video's bar");
+    assert_eq!(over(&mut rig, MIDDLE), "", "the video itself");
+    assert_eq!(over(&mut rig, Point::new(close.x + 1, close.y)), "pointer", "the closing sign");
 }
