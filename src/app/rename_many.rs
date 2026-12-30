@@ -136,7 +136,7 @@ impl Files {
     }
 
     /// Moves the keyboard round the fields and then the buttons, where digits and arrows choose.
-    /// A modal keeps Tab to itself, so it is taken before it gets there.
+    /// A modal's own Tab goes round its fields only, so it is taken before it gets there.
     pub fn rename_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
         let Some(renaming) = &self.renaming else { return false };
         let stops: Vec<WidgetId> = renaming
