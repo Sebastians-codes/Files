@@ -89,9 +89,9 @@ impl Widget<Files> for PathBar {
         let mut x = 1;
         x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
         x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
-        x = self.chip(canvas, x, "↑", Act::Up, tab.path.parent().is_some());
+        x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
         x += 2;
-        let parts = parts(&tab.path, &cx.app.home);
+        let parts = parts(tab.folder.path(), cx.app.home());
         // the folder itself matters most: drop from the front until the rest fits
         let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let mut first = 0;

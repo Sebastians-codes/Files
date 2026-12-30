@@ -1,5 +1,6 @@
 //! Places, drives and network folders, down the left.
 
+use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Flags, View, Widget};
@@ -7,6 +8,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
 use super::paint::ink;
+use crate::desktop::drives::{DriveKind, Usage, Volume};
 
 pub enum Item {
     Head(&'static str),
@@ -14,6 +16,7 @@ pub enum Item {
         name: String,
         path: std::path::PathBuf,
         sign: Sign,
+        tint: Color,
         /// How full the drive is, of 100.
         full: Option<u8>,
     },
@@ -43,8 +46,8 @@ impl Widget<Files> for Sidebar {
                 Item::Head(title) => {
                     canvas.text(1, y, title, ink(theme.dim, theme.panel_bg));
                 }
-                Item::Place { name, path, sign, full } => {
-                    let current = *path == cx.app.tab().path;
+                Item::Place { name, path, sign, tint, full } => {
+                    let current = *path == cx.app.tab().folder.path();
                     let hover = cx.hovered() && self.hover == Some(at);
                     let colors = canvas.row_colors(current, theme.text);
                     let band = Rect::new(0, y, width, 1);
@@ -54,7 +57,7 @@ impl Widget<Files> for Sidebar {
                         canvas.part(Part::Row(colors.bg), band, state);
                         canvas.fill_rect(band, colors.bg);
                     }
-                    let tint = if current { colors.fg } else { theme.dim };
+                    let tint = if current { colors.fg } else { *tint };
                     let mark = Part::Mark { sign: *sign, ink: tint, ground: colors.bg };
                     canvas.part(mark, Rect::new(2, y, 2, 1), PartState::default());
                     canvas.text(2, y, "·", ink(tint, colors.bg));
@@ -101,6 +104,33 @@ impl Widget<Files> for Sidebar {
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {
         self.hover = None;
         cx.ui.repaint();
+    }
+}
+
+/// Puts the mounted file systems under the places, in place of what was there.
+pub fn set_drives(items: &mut Vec<Item>, drives: Vec<(Volume, Option<Usage>)>) {
+    if let Some(at) = items.iter().position(|item| matches!(item, Item::Gap)) {
+        items.truncate(at);
+    }
+    let theme = qxtui::core::theme::Theme::default();
+    let mounted = drives.into_iter().filter_map(|(volume, usage)| {
+        let path = volume.mounted?;
+        // where the system starts from is nobody's device to browse
+        if path.starts_with("/boot") || path.starts_with("/efi") {
+            return None;
+        }
+        let full = usage.filter(|u| u.total > 0).map(|u| {
+            let used = u.total.saturating_sub(u.available);
+            (used.saturating_mul(100) / u.total) as u8
+        });
+        let name = if path.as_os_str() == "/" { "System".to_owned() } else { volume.name };
+        let sign = if volume.kind == DriveKind::Internal { Sign::Save } else { Sign::ArrowUp };
+        Some(Item::Place { name, path, sign, tint: theme.dim, full })
+    });
+    let mounted: Vec<Item> = mounted.collect();
+    if !mounted.is_empty() {
+        items.extend([Item::Gap, Item::Head("DEVICES")]);
+        items.extend(mounted);
     }
 }
 

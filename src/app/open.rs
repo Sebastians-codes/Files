@@ -1,0 +1,38 @@
+//! Opening a file with the program the desktop has for it.
+
+use std::path::PathBuf;
+
+use qxtui::core::Ui;
+
+use super::{Files, Msg};
+use crate::desktop::apps::{self, Apps, Target};
+use crate::desktop::mime::MimeDb;
+use crate::desktop::{self, run};
+
+fn start(dirs: &desktop::Dirs, path: PathBuf) -> Result<(), String> {
+    let types = MimeDb::load(dirs);
+    let programs = Apps::load(dirs);
+    let mime = types.of(&path);
+    let program = *programs
+        .for_mime(&types, &mime)
+        .first()
+        .ok_or_else(|| format!("No program opens {mime}"))?;
+    let commands = apps::commands(dirs, program, &[Target::Path(path)])
+        .ok_or_else(|| "No terminal found".to_owned())?;
+    for command in &commands {
+        run::detached(dirs, command).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
+impl Files {
+    pub fn open_file(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
+        // the programs' files are many: read off the frame thread
+        std::thread::spawn(move || {
+            if let Err(error) = start(&dirs, path) {
+                sender.post(Msg::Say(error));
+            }
+        });
+    }
+}

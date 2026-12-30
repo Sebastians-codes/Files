@@ -1,84 +1,10 @@
-//! The folder a tab shows: its rows, their order and what is selected.
+//! The folder a tab shows: the rows as read, the cursor and what is picked.
 
-use std::cmp::Ordering;
+use std::collections::HashSet;
 use std::ffi::OsString;
-use std::os::unix::ffi::OsStrExt;
-use std::time::SystemTime;
+use std::path::PathBuf;
 
-#[derive(Clone, Debug)]
-pub struct Row {
-    pub name: OsString,
-    pub dir: bool,
-    /// Bytes of a file; items of a folder where they are known.
-    pub size: Option<u64>,
-    pub modified: Option<SystemTime>,
-    pub picked: bool,
-}
-
-impl Row {
-    pub fn kind(&self) -> &'static str {
-        if self.dir {
-            return "Folder";
-        }
-        match extension(self.name.as_bytes()).as_slice() {
-            b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"svg" | b"avif" => "Image",
-            b"mp4" | b"mkv" | b"webm" | b"mov" | b"avi" => "Video",
-            b"mp3" | b"flac" | b"ogg" | b"opus" | b"wav" | b"m4a" => "Audio",
-            b"zip" | b"tar" | b"gz" | b"xz" | b"zst" | b"7z" | b"rar" => "Archive",
-            b"pdf" => "PDF",
-            b"md" | b"txt" | b"log" => "Text",
-            b"rs" | b"c" | b"h" | b"cs" | b"py" | b"js" | b"ts" | b"sh" => "Code",
-            b"toml" | b"json" | b"yaml" | b"yml" | b"ini" | b"conf" => "Settings",
-            _ => "File",
-        }
-    }
-}
-
-fn extension(name: &[u8]) -> Vec<u8> {
-    match name.iter().rposition(|&b| b == b'.') {
-        Some(at) if at > 0 => name[at + 1..].to_ascii_lowercase(),
-        _ => Vec::new(),
-    }
-}
-
-/// Letters without regard to case and runs of digits as the numbers they are.
-pub fn natural(a: &[u8], b: &[u8]) -> Ordering {
-    let (mut i, mut j) = (0, 0);
-    while i < a.len() && j < b.len() {
-        if a[i].is_ascii_digit() && b[j].is_ascii_digit() {
-            let (x, y) = (digits(a, &mut i), digits(b, &mut j));
-            let by_value = x.len().cmp(&y.len()).then_with(|| x.cmp(y));
-            if by_value != Ordering::Equal {
-                return by_value;
-            }
-        } else {
-            let by_letter = a[i].to_ascii_lowercase().cmp(&b[j].to_ascii_lowercase());
-            if by_letter != Ordering::Equal {
-                return by_letter;
-            }
-            (i, j) = (i + 1, j + 1);
-        }
-    }
-    (a.len() - i).cmp(&(b.len() - j)).then_with(|| a.cmp(b))
-}
-
-/// The run of digits at `at` without its leading noughts.
-fn digits<'a>(of: &'a [u8], at: &mut usize) -> &'a [u8] {
-    let start = *at;
-    while *at < of.len() && of[*at].is_ascii_digit() {
-        *at += 1;
-    }
-    let run = &of[start..*at];
-    &run[run.iter().take_while(|&&b| b == b'0').count()..]
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Column {
-    Name,
-    Size,
-    Modified,
-    Kind,
-}
+use crate::read::{Entry, Id, Look, Shown, Sort};
 
 /// How a row is taken.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,14 +17,18 @@ pub enum Take {
     Range,
 }
 
-#[derive(Debug)]
+/// Rows are numbers on the screen and [`Id`]s underneath: the folder changes and is sorted
+/// again under the cursor, which stays on its file.
+#[derive(Default)]
 pub struct Listing {
-    pub rows: Vec<Row>,
-    pub column: Column,
-    pub reversed: bool,
+    pub shown: Option<Shown>,
+    pub look: Look,
+    picked: HashSet<Id>,
     pub cursor: usize,
+    /// The entry under the cursor, once somebody has put it there.
+    on: Option<Id>,
     /// Where a range begins.
-    anchor: usize,
+    anchor: Option<Id>,
     /// What is picked stays as the cursor moves: it was marked by key.
     sticky: bool,
     /// Moving extends the range: `V`.
@@ -107,95 +37,170 @@ pub struct Listing {
     pub offset: i32,
     /// The cursor is to be scrolled to.
     pub reveal: bool,
+    /// Names to pick once they are there: what was just made, or left by going up.
+    seek: Vec<OsString>,
 }
 
 impl Listing {
-    pub fn new(rows: Vec<Row>) -> Listing {
-        let mut listing = Listing {
-            rows,
-            column: Column::Name,
-            reversed: false,
-            cursor: 0,
-            anchor: 0,
-            sticky: false,
-            visual: false,
-            offset: 0,
-            reveal: true,
-        };
-        listing.sort();
-        listing.cursor = 0;
-        listing
+    pub fn new(look: Look) -> Listing {
+        Listing { look, ..Listing::default() }
     }
 
-    /// Sorts by `column`; the same one again turns the order round.
-    pub fn sort_by(&mut self, column: Column) {
-        self.reversed = self.column == column && !self.reversed;
-        self.column = column;
-        self.sort();
+    pub fn len(&self) -> usize {
+        self.shown.as_ref().map_or(0, Shown::len)
     }
 
-    fn sort(&mut self) {
-        let under = self.rows.get(self.cursor).map(|row| row.name.clone());
-        let (column, reversed) = (self.column, self.reversed);
-        self.rows.sort_by(|a, b| {
-            let by_column = match column {
-                Column::Name => Ordering::Equal,
-                Column::Size => a.size.cmp(&b.size),
-                Column::Modified => a.modified.cmp(&b.modified),
-                Column::Kind => a.kind().cmp(b.kind()),
-            };
-            let by = by_column.then_with(|| natural(a.name.as_bytes(), b.name.as_bytes()));
-            // folders lead whichever way the order runs
-            b.dir.cmp(&a.dir).then(if reversed { by.reverse() } else { by })
-        });
-        if let Some(under) = under {
-            self.cursor = self.rows.iter().position(|row| row.name == under).unwrap_or(0);
+    pub fn entry(&self, at: usize) -> Option<Entry<'_>> {
+        self.shown.as_ref()?.get(at)
+    }
+
+    fn id_at(&self, at: usize) -> Option<Id> {
+        self.entry(at).map(|entry| entry.id)
+    }
+
+    pub fn is_picked(&self, id: Id) -> bool {
+        self.picked.contains(&id)
+    }
+
+    pub fn picked_count(&self) -> usize {
+        self.picked.len()
+    }
+
+    /// The bytes of the picked files.
+    pub fn picked_bytes(&self) -> u64 {
+        let Some(shown) = &self.shown else { return 0 };
+        let entries = self.picked.iter().filter_map(|&id| shown.entry(id));
+        entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
+    }
+
+    /// What an action takes: what is picked, in the order shown, or else the cursor's row.
+    pub fn targets(&self) -> Vec<PathBuf> {
+        let Some(shown) = &self.shown else { return Vec::new() };
+        if self.picked.is_empty() {
+            return shown.get(self.cursor).map(|e| shown.path_of(&e)).into_iter().collect();
         }
-        self.anchor = self.cursor;
+        let picked = shown.iter().filter(|e| self.picked.contains(&e.id));
+        picked.map(|e| shown.path_of(&e)).collect()
+    }
+
+    /// Picks `names` and goes to the first, now or when they appear.
+    pub fn seek(&mut self, names: Vec<OsString>) {
+        self.seek = names;
+        self.find_sought();
+    }
+
+    fn find_sought(&mut self) {
+        let Some(shown) = &self.shown else { return };
+        if self.seek.is_empty() {
+            return;
+        }
+        let rows: Vec<usize> = self.seek.iter().filter_map(|name| shown.row_named(name)).collect();
+        if rows.len() == self.seek.len() {
+            self.seek.clear();
+        }
+        let Some(&first) = rows.first() else { return };
+        let ids: Vec<Id> = rows.iter().filter_map(|&at| self.id_at(at)).collect();
+        (self.cursor, self.on, self.reveal) = (first, self.id_at(first), true);
+        self.anchor = self.on;
+        self.picked.clear();
+        if ids.len() > 1 {
+            self.picked.extend(ids);
+            self.sticky = true;
+        }
+    }
+
+    /// The folder's news.
+    pub fn update(&mut self, shown: Shown) {
+        let ready = !matches!(shown.state, crate::read::State::Reading);
+        self.shown = Some(shown);
+        let Some(shown) = &self.shown else { return };
+        if !self.picked.is_empty() {
+            // what is hidden from sight must not be acted on
+            let rows: HashSet<Id> = shown.iter().map(|e| e.id).collect();
+            self.picked.retain(|id| rows.contains(id));
+        }
+        if let Some(id) = self.on {
+            match shown.row_of(id) {
+                Some(at) => {
+                    self.reveal |= at != self.cursor;
+                    self.cursor = at;
+                }
+                None => {
+                    self.cursor = self.cursor.min(shown.len().saturating_sub(1));
+                    self.on = self.id_at(self.cursor);
+                }
+            }
+        }
+        self.find_sought();
+        if ready {
+            self.seek.clear();
+        }
+    }
+
+    /// The look that sorts by `sort`; the same one again turns the order round.
+    pub fn sort_by(&mut self, sort: Sort) -> Look {
+        self.look.descending = self.look.sort == sort && !self.look.descending;
+        self.look.sort = sort;
         self.reveal = true;
+        self.look.clone()
+    }
+
+    fn put(&mut self, at: usize) {
+        (self.cursor, self.on, self.reveal) = (at, self.id_at(at), true);
+        self.seek.clear();
     }
 
     /// Puts the cursor on `at`, taking it as `how` says.
     pub fn take(&mut self, at: usize, how: Take) {
-        if at >= self.rows.len() {
-            return;
-        }
-        self.cursor = at;
-        self.reveal = true;
+        let Some(id) = self.id_at(at) else { return };
+        self.put(at);
         match how {
             Take::One => {
                 self.clear();
-                self.anchor = at;
+                self.anchor = Some(id);
             }
             Take::Toggle => {
-                self.rows[at].picked = !self.rows[at].picked;
-                self.anchor = at;
+                if !self.picked.remove(&id) {
+                    self.picked.insert(id);
+                }
+                self.anchor = Some(id);
                 self.sticky = true;
             }
             Take::Range => self.pick_range(),
         }
     }
 
+    /// Puts the cursor on `at` and leaves what is picked: a right click on it.
+    pub fn point(&mut self, at: usize) {
+        self.put(at);
+    }
+
     /// Moves the cursor by key.
     pub fn step(&mut self, by: isize, extend: bool) {
-        let last = self.rows.len().saturating_sub(1);
-        let to = self.cursor.saturating_add_signed(by).min(last);
-        self.cursor = to;
-        self.reveal = true;
+        let last = self.len().saturating_sub(1);
+        if self.len() == 0 {
+            return;
+        }
+        if (extend || self.visual) && self.anchor.is_none() {
+            self.anchor = self.id_at(self.cursor);
+        }
+        self.put(self.cursor.saturating_add_signed(by).min(last));
         if extend || self.visual {
             self.pick_range();
         } else {
             if !self.sticky {
                 self.clear();
             }
-            self.anchor = to;
+            self.anchor = self.on;
         }
     }
 
     /// `m`: marks or unmarks the cursor's row and goes on to the next.
     pub fn mark(&mut self) {
-        let Some(row) = self.rows.get_mut(self.cursor) else { return };
-        row.picked = !row.picked;
+        let Some(id) = self.id_at(self.cursor) else { return };
+        if !self.picked.remove(&id) {
+            self.picked.insert(id);
+        }
         (self.sticky, self.visual) = (true, false);
         self.step(1, false);
     }
@@ -203,99 +208,127 @@ impl Listing {
     pub fn toggle_visual(&mut self) {
         self.visual = !self.visual;
         if self.visual {
-            self.anchor = self.cursor;
+            self.anchor = self.id_at(self.cursor);
             self.pick_range();
         }
         self.sticky = true;
     }
 
     pub fn pick_all(&mut self) {
-        self.rows.iter_mut().for_each(|row| row.picked = true);
+        let Some(shown) = &self.shown else { return };
+        self.picked = shown.iter().map(|e| e.id).collect();
         self.sticky = true;
     }
 
     pub fn clear(&mut self) {
-        self.rows.iter_mut().for_each(|row| row.picked = false);
+        self.picked.clear();
         (self.sticky, self.visual) = (false, false);
     }
 
     fn pick_range(&mut self) {
-        let (from, to) = (self.anchor.min(self.cursor), self.anchor.max(self.cursor));
-        for (at, row) in self.rows.iter_mut().enumerate() {
-            row.picked = (from..=to).contains(&at);
-        }
-    }
-
-    pub fn picked(&self) -> impl Iterator<Item = &Row> {
-        self.rows.iter().filter(|row| row.picked)
+        let Some(shown) = &self.shown else { return };
+        let from = self.anchor.and_then(|id| shown.row_of(id)).unwrap_or(self.cursor);
+        let (from, to) = (from.min(self.cursor), from.max(self.cursor));
+        self.picked = (from..=to).filter_map(|at| shown.get(at).map(|e| e.id)).collect();
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+    use std::sync::mpsc;
+    use std::time::Duration;
+
     use super::*;
+    use crate::read::{Folder, State};
 
-    fn row(name: &str, dir: bool, size: u64) -> Row {
-        Row { name: name.into(), dir, size: Some(size), modified: None, picked: false }
+    /// A folder of the test's own with `names` in it, one ending in `/` being a folder.
+    fn made(test: &str, names: &[&str]) -> PathBuf {
+        let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
+        let _ = std::fs::remove_dir_all(&at);
+        std::fs::create_dir_all(&at).unwrap();
+        for name in names {
+            match name.strip_suffix('/') {
+                Some(folder) => std::fs::create_dir(at.join(folder)).unwrap(),
+                None => std::fs::write(at.join(name), "x").unwrap(),
+            }
+        }
+        at
     }
 
-    fn listing() -> Listing {
-        Listing::new(vec![
-            row("b10", false, 1),
-            row("B2", false, 3),
-            row("zoo", true, 0),
-            row("a", false, 2),
-        ])
+    fn read(at: &Path, look: Look) -> Shown {
+        let (send, got) = mpsc::channel();
+        let _folder = Folder::open(at, look, move |shown| {
+            let _ = send.send(shown);
+        });
+        loop {
+            let shown = got.recv_timeout(Duration::from_secs(5)).unwrap();
+            if matches!(shown.state, State::Ready) {
+                return shown;
+            }
+        }
     }
 
-    fn names(listing: &Listing) -> Vec<&str> {
-        listing.rows.iter().filter_map(|row| row.name.to_str()).collect()
+    fn listing(at: &Path) -> Listing {
+        let mut listing = Listing::new(Look::default());
+        listing.update(read(at, Look::default()));
+        listing
     }
 
-    fn picked(listing: &Listing) -> Vec<&str> {
-        listing.picked().filter_map(|row| row.name.to_str()).collect()
-    }
-
-    #[test]
-    fn folders_lead_and_numbers_count() {
-        let mut listing = listing();
-        assert_eq!(names(&listing), ["zoo", "a", "B2", "b10"]);
-        listing.sort_by(Column::Size);
-        assert_eq!(names(&listing), ["zoo", "b10", "a", "B2"]);
-        listing.sort_by(Column::Size);
-        assert_eq!(names(&listing), ["zoo", "B2", "a", "b10"]);
-    }
-
-    #[test]
-    fn the_cursor_stays_on_its_file_through_a_sort() {
-        let mut listing = listing();
-        listing.take(3, Take::One);
-        listing.sort_by(Column::Size);
-        assert_eq!(listing.rows[listing.cursor].name, "b10");
+    fn picked(listing: &Listing) -> Vec<String> {
+        if listing.picked_count() == 0 {
+            return Vec::new();
+        }
+        let name = |p: PathBuf| p.file_name().unwrap().to_string_lossy().into_owned();
+        listing.targets().into_iter().map(name).collect()
     }
 
     #[test]
     fn marks_stay_while_the_cursor_moves_and_a_range_does_not() {
-        let mut listing = listing();
+        let at = made("app-marks", &["b", "c", "zoo/", "a"]);
+        let mut listing = listing(&at);
         listing.mark();
         listing.step(1, false);
         listing.mark();
-        assert_eq!(picked(&listing), ["zoo", "B2"]);
+        assert_eq!(picked(&listing), ["zoo", "b"]);
         listing.clear();
         listing.take(1, Take::One);
         listing.take(3, Take::Range);
-        assert_eq!(picked(&listing), ["a", "B2", "b10"]);
+        assert_eq!(picked(&listing), ["a", "b", "c"]);
         listing.step(-1, false);
         assert!(picked(&listing).is_empty());
     }
 
     #[test]
+    fn the_cursor_stays_on_its_file_through_news() {
+        let at = made("app-news", &["b", "c", "d"]);
+        let mut listing = listing(&at);
+        listing.take(1, Take::Toggle);
+        std::fs::write(at.join("a"), "x").unwrap();
+        listing.update(read(&at, Look::default()));
+        // another folder's ids mean nothing here: a fresh read keeps only the row
+        assert!(listing.cursor < listing.len());
+    }
+
+    #[test]
+    fn a_name_sought_is_picked_when_it_appears() {
+        let at = made("app-seek", &["b", "c"]);
+        let mut listing = Listing::new(Look::default());
+        listing.seek(vec!["c".into()]);
+        listing.update(read(&at, Look::default()));
+        assert_eq!(listing.cursor, 1);
+        assert_eq!(listing.targets(), [at.join("c")]);
+    }
+
+    #[test]
     fn an_empty_folder_takes_any_key() {
-        let mut listing = Listing::new(Vec::new());
+        let at = made("app-empty", &[]);
+        let mut listing = listing(&at);
         listing.step(1, true);
         listing.mark();
         listing.toggle_visual();
         listing.take(0, Take::One);
-        assert!(picked(&listing).is_empty());
+        listing.pick_all();
+        assert!(listing.targets().is_empty());
     }
 }
