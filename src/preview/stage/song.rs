@@ -129,6 +129,11 @@ impl Stage {
         Some((picture, frame, fit))
     }
 
+    /// Where a cover of this shape is painted in `area` while only its small picture is there.
+    pub(super) fn cover_cells(&self, look: &Look, area: Rect, set: &Setting) -> Option<Rect> {
+        self.cover(look, area, set).map(|(picture, ..)| picture)
+    }
+
     /// How a cover of this shape is made for `area`.
     pub fn cover_fit(&self, look: &Look, area: Rect, set: &Setting) -> Option<Fit> {
         self.cover(look, area, set).map(|(.., fit)| fit)

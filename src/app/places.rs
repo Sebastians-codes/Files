@@ -29,6 +29,16 @@ pub enum ShelfKind {
     Archive,
 }
 
+impl ShelfKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            ShelfKind::Trash => "Trash",
+            ShelfKind::Recent => "Recent",
+            ShelfKind::Archive => "Archive",
+        }
+    }
+}
+
 /// What a tab shows in place of its folder's rows.
 pub struct Shelf {
     pub kind: ShelfKind,
@@ -544,7 +554,7 @@ impl Files {
             Act::DrivesChanged => self.load_drives(ui),
             Act::Shares(shares) => {
                 self.shares = shares;
-                self.arrange();
+                self.arrange_places();
             }
         }
     }
@@ -567,7 +577,7 @@ impl Files {
         match bookmarks::edit(&self.env.desktop, change) {
             Ok(marks) => {
                 self.marks = marks;
-                self.arrange();
+                self.arrange_places();
             }
             Err(error) => ui.toast(format!("The sidebar is as it was: {error}")),
         }
@@ -608,7 +618,7 @@ impl Files {
             }
             self.drives.push((volume, usage));
         }
-        self.arrange();
+        self.arrange_places();
     }
 
     /// Does `work` to a drive off the frame thread, says what came of it, and lists them again.
@@ -669,7 +679,7 @@ impl Files {
     }
 
     /// Takes the tabs out of what is to be unmounted: they would keep it busy.
-    fn leave(&mut self, ui: &mut Ui<Self>, mounts: &[PathBuf]) {
+    fn leave_mounts(&mut self, ui: &mut Ui<Self>, mounts: &[PathBuf]) {
         let home = self.home().to_owned();
         self.each_half(|app, at| {
             let path = app.tabs[at].folder.path();
@@ -689,7 +699,7 @@ impl Files {
         let mounts = self.mounts_of(|volume| volume.device == device);
         let name = self.drives.iter().find(|(v, _)| v.device == device);
         let name = name.map(|(v, _)| v.name.clone()).unwrap_or_default();
-        self.leave(ui, &mounts);
+        self.leave_mounts(ui, &mounts);
         self.drive_work(ui, move |tools| {
             Some(Msg::Say(match drives::unmount(tools, &device) {
                 Ok(()) => format!("“{name}” is unmounted"),
@@ -700,7 +710,7 @@ impl Files {
 
     fn eject(&mut self, ui: &mut Ui<Self>, disk: PathBuf, name: String) {
         let mounts = self.mounts_of(|volume| volume.disk == disk);
-        self.leave(ui, &mounts);
+        self.leave_mounts(ui, &mounts);
         self.drive_work(ui, move |tools| {
             Some(Msg::Say(match drives::eject(tools, &disk) {
                 Ok(()) => format!("“{name}” can be taken out now"),
@@ -731,7 +741,7 @@ impl Files {
     }
 
     fn disconnect(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
-        self.leave(ui, std::slice::from_ref(&path));
+        self.leave_mounts(ui, std::slice::from_ref(&path));
         let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
         let gvfs = self.env.runtime.join("gvfs");
         std::thread::spawn(move || {

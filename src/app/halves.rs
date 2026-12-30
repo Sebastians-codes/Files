@@ -4,12 +4,39 @@
 
 use std::path::PathBuf;
 
+use qxtui::Rect;
 use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::Split;
 
 use super::places::ShelfKind;
-use super::{Files, LEAST_BESIDE, Msg, Spot, Tab, views::Pane};
+use super::views::{self, Mode, Pane};
+use super::{Files, LEAST_BESIDE, Msg, Spot, Tab};
 use crate::ops::Op;
+use crate::usage::UsageView;
+
+/// The sides of the window that show: both or one, and the one in use.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Sides {
+    pub two: bool,
+    pub right: bool,
+}
+
+impl Sides {
+    pub fn show(self, right: bool) -> bool {
+        self.two || self.right == right
+    }
+}
+
+impl Tab {
+    pub(super) fn sides(&self) -> Sides {
+        Sides { two: self.other.is_some(), right: self.right }
+    }
+
+    /// How the folder is drawn in the room this half has.
+    pub(super) fn mode(&self) -> Mode {
+        views::mode(self.view, self.width)
+    }
+}
 
 impl Files {
     /// The tab's half in use; while the other is being drawn or scrolled, that one.
@@ -35,6 +62,17 @@ impl Files {
         self.aside.set(self.tabs[self.current].right != right);
     }
 
+    /// The side that `tab` speaks of.
+    pub(super) fn looked_at(&self) -> bool {
+        self.tabs[self.current].right != self.aside.get()
+    }
+
+    /// The current tab's half on this side, or the only one it has.
+    pub(super) fn half(&self, right: bool) -> &Tab {
+        let tab = &self.tabs[self.current];
+        tab.other.as_deref().filter(|_| tab.right != right).unwrap_or(tab)
+    }
+
     /// Every half of every tab.
     pub(super) fn halves(&self) -> impl Iterator<Item = &Tab> {
         self.tabs.iter().flat_map(|tab| std::iter::once(tab).chain(tab.other.as_deref()))
@@ -46,6 +84,9 @@ impl Files {
         let Some(mut other) = tab.other.take() else { return false };
         std::mem::swap(tab, &mut *other);
         tab.other = Some(other);
+        if at == self.current {
+            self.turned();
+        }
         true
     }
 
@@ -62,7 +103,7 @@ impl Files {
 
     /// The pane of the half in use.
     pub(super) fn pane(&self) -> Id<Pane> {
-        self.panes.folder[usize::from(self.tabs[self.current].right)]
+        self.panes.folder[usize::from(self.sides().right)]
     }
 
     /// Goes over to the other half.
@@ -87,11 +128,11 @@ impl Files {
 
     /// A press in the half not in use takes it into use, and then does what it always does.
     pub(super) fn pressed_at(&mut self, ui: &mut Ui<Self>, x: i32, y: i32) {
-        let tab = &self.tabs[self.current];
-        if tab.other.is_none() {
+        let sides = self.sides();
+        if !sides.two {
             return;
         }
-        let other = self.panes.column[usize::from(!tab.right)].raw();
+        let other = self.panes.column[usize::from(!sides.right)].raw();
         let mut at: Option<WidgetId> = ui.widget_at(self, x, y);
         while let Some(id) = at {
             if id == other {
@@ -108,13 +149,42 @@ impl Files {
         width <= 0 || width > 2 * LEAST_BESIDE.0
     }
 
-    /// Shows the sides the current tab has and there is room for.
+    /// The room for the rows of a side as the current tab is to show. Until it does, that is
+    /// the pane's own, or that of a view of disk use `kept` in its place, or what the pane will
+    /// have where a half comes or goes.
+    pub(super) fn room(
+        &self,
+        ui: &Ui<Self>,
+        right: bool,
+        kept: [Option<Id<UsageView>>; 2],
+    ) -> Rect {
+        let rect = |right| {
+            let pane = self.panes.folder[usize::from(right)];
+            kept[usize::from(right)].map_or_else(|| ui.rect(pane), |view| ui.rect(view))
+        };
+        let (now, next) = (self.sides(), self.tabs[self.current].sides());
+        if now.two == next.two && now.show(right) {
+            return rect(right);
+        }
+        let all = ui.rect(self.panes.halves).w;
+        let w = if !next.two || !self.both_fit(all) {
+            if next.right == right { all } else { 0 }
+        } else {
+            let held = ui.get(self.panes.halves).and_then(Split::held);
+            let least = LEAST_BESIDE.0;
+            let second = held.unwrap_or(all / 2).clamp(least, (all - 1 - least).max(least));
+            if right { second } else { all - 1 - second }
+        };
+        Rect { w, ..rect(now.right) }
+    }
+
+    /// Shows the sides that are to show and there is room for.
     pub(super) fn fit_halves(&self, ui: &mut Ui<Self>) {
-        let tab = &self.tabs[self.current];
-        let both = tab.other.is_some() && self.both_fit(ui.rect(self.panes.halves).w);
+        let sides = self.sides();
+        let both = sides.two && self.both_fit(ui.rect(self.panes.halves).w);
         for right in [false, true] {
             let at = usize::from(right);
-            ui.set_collapsed(self.panes.column[at], !both && tab.right != right);
+            ui.set_collapsed(self.panes.column[at], !both && sides.right != right);
             ui.set_collapsed(self.panes.path[at], !both);
         }
         ui.set_collapsed(self.panes.page_path, both);
@@ -132,6 +202,7 @@ impl Files {
         if two == self.tabs[self.current].other.is_some() {
             return;
         }
+        self.leave_all();
         if two {
             let path = self.tab().folder.path().to_owned();
             self.add_half(ui, path);
@@ -153,6 +224,7 @@ impl Files {
     /// Opens `path` in the other half, which the tab is given if it has none.
     pub(super) fn open_beside(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
         if self.tabs[self.current].other.is_none() {
+            self.leave_all();
             self.add_half(ui, path);
         } else {
             self.swap_halves(self.current);

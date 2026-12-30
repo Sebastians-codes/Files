@@ -42,7 +42,7 @@ checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 [[package]]
 name = "qxtui"
 version = "0.1.0"
-source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#acab50c9def6c7d8f5c70b357402615aaa6dd2e2"
+source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#79763d47ad5817484b7c090d2a860d1cc7f54e35"
 dependencies = [
  "libc",
  "rustix",

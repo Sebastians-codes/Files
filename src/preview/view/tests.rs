@@ -8,6 +8,7 @@ use qxtui::core::{Id, Ui};
 
 use super::*;
 use crate::preview::bar::Does;
+use crate::testing::Keeper;
 
 mod paper;
 
@@ -32,6 +33,8 @@ struct Rig {
     shell: Shell,
     preview: Id<Preview>,
     folder: PathBuf,
+    /// The terminal, where there is one that keeps pictures.
+    keeper: Option<Keeper>,
 }
 
 impl Rig {
@@ -58,6 +61,7 @@ impl Rig {
                 ("svg", "image/svg+xml"),
                 ("wav", "audio/x-wav"),
                 ("pdf", "application/pdf"),
+                ("gif", "image/gif"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -68,7 +72,7 @@ impl Rig {
         let preview = ui.root(widget);
         ui.on(preview, Some);
         ui.focus(preview);
-        let mut rig = Self { ui, shell: Shell::default(), preview, folder };
+        let mut rig = Self { ui, shell: Shell::default(), preview, folder, keeper: None };
         rig.frame();
         rig
     }
@@ -103,7 +107,27 @@ impl Rig {
     }
 
     fn frame(&mut self) {
-        self.ui.frame(&mut self.shell, &mut Vec::new());
+        if self.keeper.is_none() {
+            self.ui.frame(&mut self.shell, &mut Vec::new());
+            return;
+        }
+        self.turn();
+        // pictures are unpacked and sent by threads
+        let begun = Instant::now();
+        while Arc::strong_count(&self.widget().coming) > 1 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "a picture never came");
+            thread::sleep(Duration::from_millis(1));
+            self.turn();
+        }
+        self.turn();
+    }
+
+    fn turn(&mut self) {
+        self.ui.turn(&mut self.shell);
+        self.ui.drain();
+        if let Some(keeper) = &mut self.keeper {
+            keeper.hear();
+        }
     }
 
     /// Runs the jobs, and those that they lead to.
@@ -353,11 +377,17 @@ fn a_long_text_written_again_keeps_its_place_until_all_of_it_is_read() {
     assert_eq!(rig.widget().facts().unwrap().content, ["100001 lines"]);
 }
 
+/// What is painted: the file before while the next one is on its way.
+fn seen(rig: &Rig) -> &Content {
+    let preview = rig.widget();
+    preview.left.as_ref().map_or(&preview.content, |left| &left.content)
+}
+
 #[test]
 fn a_picture_written_again_stays_until_the_new_one_is_ready() {
     let mut rig = Rig::new("view-again-picture");
     let picture = rig.ffmpeg("a.png", &["color=red:s=320x200", "-frames:v", "1"]);
-    let standing = |rig: &Rig| match &rig.widget().content {
+    let standing = |rig: &Rig| match seen(rig) {
         Content::Media(stage) => {
             (stage.picture.as_ref().map(|picture| picture.id()), stage.look.unwrap().width)
         }
@@ -375,6 +405,48 @@ fn a_picture_written_again_stays_until_the_new_one_is_ready() {
     rig.settle();
     let (new, wide) = standing(&rig);
     assert!(new.is_some() && new != old && wide == 100.0);
+}
+
+#[test]
+fn a_picture_that_takes_long_does_not_hold_the_one_before_for_ever() {
+    let mut rig = Rig::new("view-slow-picture");
+    let [one, two] = ["one.png", "two.png"]
+        .map(|name| rig.ffmpeg(name, &["color=red:s=320x200", "-frames:v", "1"]));
+    rig.show(&one);
+    rig.settle();
+    rig.pass(SETTLE);
+    rig.show(&two);
+    // it is known what it is, and nobody decodes it
+    rig.ui.run_held_jobs();
+    rig.frame();
+    rig.pass(STAYS - Duration::from_millis(1));
+    assert!(rig.row(0).starts_with("▨  one.png"));
+    assert_eq!(rig.widget().facts().map(|facts| &facts.path), Some(&one));
+    assert!(!rig.shown().contains(&"two.png"));
+    rig.pass(Duration::from_millis(1));
+    assert!(rig.row(0).starts_with("▨  two.png"));
+    assert_eq!(rig.shown().last(), Some(&"two.png"));
+    rig.settle();
+    assert!(matches!(seen(&rig), Content::Media(stage) if stage.picture.is_some()));
+}
+
+#[test]
+fn a_video_keeps_its_own_size_when_its_thumbnail_comes() {
+    let mut rig = Rig::with_pictures("view-small-video");
+    let clip = rig.ffmpeg("a.gif", &["testsrc=s=300x200:d=0.2"]);
+    let thumbs = Thumbs::new(&rig.folder.join("cache"));
+    thumbs.get(&clip, "image/gif", Edge::Large, &Cancel::default()).unwrap();
+    rig.with(|preview, cx| preview.ahead(cx, std::slice::from_ref(&clip)));
+    rig.settle();
+    rig.pass(SETTLE);
+    rig.settle();
+    rig.show(&clip);
+    // the thumbnail is there, the first frame not yet
+    rig.frame();
+    let Content::Media(stage) = &rig.widget().content else { panic!("no stage") };
+    assert!(stage.picture.is_some() && stage.fit.is_none(), "not the thumbnail");
+    let picture = stage.placed().picture;
+    assert_eq!((picture.w, picture.h, stage.is_small), (30, 10, false));
 }
 
 #[test]
@@ -497,10 +569,11 @@ fn a_picture_waits_until_nobody_walks_on() {
     assert!(rig.row(0).ends_with("320 × 200"));
     rig.show(&two);
     rig.settle();
-    assert!(rig.row(0).starts_with("▨  two.png") && fit(&rig).is_none());
+    // meanwhile the one before stays, with its name
+    assert!(rig.row(0).starts_with("▨  one.png") && fit(&rig).is_none());
     rig.pass(SETTLE);
     rig.settle();
-    assert!(fit(&rig) == Some(first));
+    assert!(rig.row(0).starts_with("▨  two.png") && fit(&rig) == Some(first));
     // another room, another picture, once it has kept its size
     rig.ui.resize(30, 14);
     rig.frame();

@@ -12,6 +12,7 @@ use super::Files;
 use super::paint::ink;
 use super::places::ShelfKind;
 use crate::read::Within;
+use crate::settings::View as ViewKind;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Act {
@@ -102,20 +103,17 @@ impl Widget<Files> for PathBar {
         if !cx.hovered() {
             self.hover = None;
         }
-        if let Some(right) = self.side {
-            cx.app.look_at_side(right);
-        }
-        self.calm = cx.app.aside.get();
-        let tab = cx.app.tab();
+        let seen = cx.app.seen_at(self.side.unwrap_or(cx.app.sides().right));
+        self.calm = seen.calm;
         // where a shelf's list is kept is nobody's business: it has its name and no way up
-        let shelf = tab.shelf.as_ref().is_some_and(|shelf| shelf.kind != ShelfKind::Archive);
+        let shelf = seen.shelf.filter(|kind| *kind != ShelfKind::Archive);
         let parts = match shelf {
-            true => vec![(tab.title(cx.app.home()), tab.folder.path().to_owned())],
-            false => parts(tab.folder.path(), cx.app.home()),
+            Some(kind) => vec![(kind.name().to_owned(), seen.path.to_owned())],
+            None => parts(seen.path, cx.app.home()),
         };
         let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
-        let grid = tab.usage.is_none() && cx.app.is_grid();
-        let usage = tab.usage.is_some();
+        let usage = seen.usage.is_some();
+        let grid = !usage && seen.view.view == ViewKind::Grid;
         // the folder's own name matters most: the buttons, which all have keys, make room
         // for it, the sizes first and the view's last
         let dots = if parts.len() > 1 { 4 } else { 0 };
@@ -141,10 +139,10 @@ impl Widget<Files> for PathBar {
         let mut x = 1;
         // the two that go through the past give way before any of those
         if need + 6 <= buttons {
-            x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
-            x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
+            x = self.chip(canvas, x, "‹", Act::Back, seen.back);
+            x = self.chip(canvas, x, "›", Act::Forward, seen.forward);
         }
-        x = self.chip(canvas, x, "↑", Act::Up, !shelf && tab.folder.path().parent().is_some());
+        x = self.chip(canvas, x, "↑", Act::Up, shelf.is_none() && seen.path.parent().is_some());
         x += 2;
         // how the folder shows, at the right
         let mut right = canvas.width();
@@ -196,7 +194,6 @@ impl Widget<Files> for PathBar {
         {
             canvas.style(from + 1, 0, cells - 2, Style::BOLD | Style::UNDERLINE);
         }
-        cx.app.aside.set(false);
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
