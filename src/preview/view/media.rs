@@ -12,7 +12,7 @@ use super::super::bar::Does;
 use super::super::blend::Laid;
 use super::super::loupe::{self, Level, Loupe};
 use super::super::media;
-use super::super::stage::{self, SQUARE, Setting};
+use super::super::stage::{self, Coming, SQUARE, Setting};
 use super::super::tones::Tones;
 use super::*;
 
@@ -103,6 +103,27 @@ fn said(info: &Info, viewer: bool) -> Vec<String> {
     named.chain(size).chain(info.length.map(clock)).collect()
 }
 
+/// Lets `loupe` draw a picture of its own, which is shown from its first frame on.
+fn draw<A: App>(
+    cx: &mut Cx<'_, A, PreviewEvent>,
+    stage: &mut Stage,
+    set: &Setting,
+    loupe: Loupe,
+    fit: Fit,
+) where
+    A::Msg: Send,
+{
+    let loupe = Arc::new(loupe);
+    let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
+    stage.coming = Some(Coming { picture, fit, loupe: Some(Arc::clone(&loupe)) });
+    stage.lay_coming(set);
+    let (me, sender) = (cx.ui.me(), cx.ui.sender());
+    // for as long as the picture is looked at in this room
+    _ = thread::Builder::new().name("loupe".into()).spawn(move || {
+        loupe.show(frames, || sender.to(me, Said::Drawn(Arc::clone(&loupe))));
+    });
+}
+
 impl Preview {
     pub(super) fn setting(&self, theme: &Theme, colors: Colors, cell: Size) -> Setting {
         let tones = Tones::of(theme);
@@ -152,7 +173,7 @@ impl Preview {
                 run.refit(fit);
                 // the cells it has now are laid out for this
                 match &mut stage.coming {
-                    Some((_, coming)) => *coming = fit,
+                    Some(coming) => coming.fit = fit,
                     None => stage.fit = Some(fit),
                 }
             }
@@ -166,7 +187,7 @@ impl Preview {
         if stage.info.is_some() && (fit.is_none() || fit == stage.made) {
             return;
         }
-        let is_sharp = stage.loupe.as_ref().is_some_and(|loupe| loupe.is_sharp());
+        let is_sharp = stage.loupes().any(Loupe::is_sharp);
         if is_sharp {
             stage.made = fit;
             return;
@@ -209,9 +230,11 @@ impl Preview {
                 stage.look = info_look.or(stage.look);
                 stage.is_small = false;
                 let level = Level { size: fit.pixels, bytes: pixels };
-                match &stage.loupe {
-                    Some(loupe) => loupe.renew(level),
-                    None => self.look_through(cx, level),
+                if stage.loupes().next().is_some() {
+                    let level = Arc::new(level);
+                    stage.loupes().for_each(|loupe| loupe.renew(&level));
+                } else {
+                    self.look_through(cx, level);
                 }
             } else {
                 let still = Still::pixels(fit.pixels, Pixels::Rgba, pixels);
@@ -240,23 +263,36 @@ impl Preview {
         let Some(look) = stage.look else { return };
         let (room, fit) = stage::closer(area, &set, most);
         let side = [look.width as f32, look.height as f32];
-        let loupe = Arc::new(Loupe::new(side, room, level, Laid::default()));
-        let (picture, frames) = cx.ui.video(room.size, Pixels::Rgba);
-        stage.coming = Some((picture, fit));
-        stage.loupe = Some(Arc::clone(&loupe));
-        self.dress(cx);
-        let (me, sender, part) = (cx.ui.me(), cx.ui.sender(), self.part);
-        // it draws for as long as the picture is looked at
-        _ = thread::Builder::new().name("loupe".into()).spawn(move || {
-            loupe.show(frames, || sender.to(me, Said::Drawn(part)));
-        });
+        draw(cx, stage, &set, Loupe::new(side, room, level, Laid::default()), fit);
+    }
+
+    /// The first frame of `loupe` is there: from now on that is what is on the screen.
+    pub(super) fn seen<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, loupe: &Arc<Loupe>) {
+        let Content::Media(stage) = &self.content else { return };
+        let is_it = |of: &&Coming| of.loupe.as_ref().is_some_and(|of| Arc::ptr_eq(of, loupe));
+        let Some(cells) = stage.coming.as_ref().filter(is_it).map(|coming| coming.fit.cells) else {
+            return;
+        };
+        let is_first = stage.loupe.is_none();
+        self.drawn();
+        if is_first {
+            self.go_over(cx);
+            self.wake(cx);
+        }
+        if self.ahead.is_some_and(|ahead| ahead.cells == cells) {
+            self.filled(cx);
+        }
+        cx.ui.repaint();
     }
 
     /// The first frame of the picture is there.
     pub(super) fn drawn(&mut self) {
         if let Content::Media(stage) = &mut self.content
-            && let Some((picture, fit)) = stage.coming.take()
+            && let Some(Coming { picture, fit, loupe }) = stage.coming.take()
         {
+            if let Some(before) = std::mem::replace(&mut stage.loupe, loupe) {
+                before.stop();
+            }
             stage.look = stage.info.as_ref().and_then(|info| info.picture);
             (stage.picture, stage.fit) = (Some(picture), Some(fit));
             stage.small = None;
@@ -270,21 +306,19 @@ impl Preview {
     fn closer<A: App>(
         &mut self,
         cx: &mut Cx<'_, A, PreviewEvent>,
-        change: impl FnOnce(&Loupe, bool),
+        change: impl Fn(&Loupe, bool),
     ) -> bool
     where
         A::Msg: Send,
     {
         let gently = cx.ui.theme().shapes.glide > 0;
-        let Some(loupe) = self.loupe() else { return false };
-        change(loupe, gently);
+        let Content::Media(stage) = &self.content else { return false };
+        if stage.loupes().next().is_none() {
+            return false;
+        }
+        stage.loupes().for_each(|loupe| change(loupe, gently));
         self.sharpen(cx);
         true
-    }
-
-    fn loupe(&self) -> Option<&Loupe> {
-        let Content::Media(stage) = &self.content else { return None };
-        stage.loupe.as_deref()
     }
 
     /// Reads the picture at its own size once that is seen.
@@ -293,7 +327,7 @@ impl Preview {
         A::Msg: Send,
     {
         let Content::Media(stage) = &mut self.content else { return };
-        let needs = stage.loupe.as_ref().is_some_and(|loupe| loupe.needs_more());
+        let needs = stage.loupes().any(Loupe::needs_more);
         let (Some(look), Some(path)) = (stage.look, self.path.clone()) else { return };
         if !needs || stage.sharpens {
             return;
@@ -313,8 +347,10 @@ impl Preview {
     }
 
     pub(super) fn sharp(&mut self, levels: Vec<Arc<Level>>) {
-        if let Some(loupe) = self.loupe().filter(|_| !levels.is_empty()) {
-            loupe.sharpen(levels);
+        if let Content::Media(stage) = &self.content
+            && !levels.is_empty()
+        {
+            stage.loupes().for_each(|loupe| loupe.sharpen(&levels));
         }
     }
 
@@ -337,7 +373,7 @@ impl Preview {
             (stage.look, stage.is_small) = (Some(look), false);
             if let Some(fit) = stage.framed(room.area, &room.set, Some(can.video)) {
                 let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
-                stage.coming = Some((picture, fit));
+                stage.coming = Some(Coming { picture, fit, loupe: None });
                 let rate = rate.min(f64::from(can.rate.max(1)));
                 screen = Some(Screen { frames, rate });
             }
@@ -350,7 +386,7 @@ impl Preview {
         let long = stage.moving().is_some() && stage.length().is_some_and(|length| length > 6.0);
         stage.poster = !self.plays && begins.is_none();
         let from = begins.unwrap_or(if stage.poster && long { 3.0 } else { 0.0 });
-        let fit = stage.coming.as_ref().map(|(_, fit)| *fit);
+        let fit = stage.coming.as_ref().map(|coming| coming.fit);
         let run = Arc::new(Run::new(fit, has_sound, from, !self.plays));
         run.set_volume(self.volume, self.muted);
         self.search_turn += 1;
@@ -491,8 +527,8 @@ impl Preview {
                 'f' => Does::Whole,
                 '0' => return self.closer(cx, |loupe, gently| loupe.set(0.0, gently)),
                 '1' => return self.closer(cx, |loupe, gently| loupe.set(1.0, gently)),
-                '+' | '=' if stage.loupe.is_some() => Does::More,
-                '-' if stage.loupe.is_some() => Does::Less,
+                '+' | '=' if stage.loupes().next().is_some() => Does::More,
+                '-' if stage.loupes().next().is_some() => Does::Less,
                 '+' | '=' if stage.plays() => {
                     self.set_volume(self.volume + LOUDER, true);
                     return true;
@@ -654,29 +690,27 @@ impl Preview {
         let room = self.room(&mut cx.ui, rect);
         let part = self.part;
         let top = self.caption && self.detail.is_some();
+        let ahead = self.ahead.map(|ahead| Rect::new(0, 0, ahead.cells.w, ahead.cells.h));
         let Content::Media(stage) = &mut self.content else { return };
         if room.is_empty() {
             return;
         }
         let Room { area, set, most } = room;
         stage.top = top;
-        if let Some(loupe) = &stage.loupe {
-            let (room, fit) = stage::closer(area, &set, most);
-            loupe.refit(room);
-            match &mut stage.coming {
-                Some((_, coming)) => *coming = fit,
-                None => stage.fit = Some(fit),
+        if let (Some(loupe), Some(fit)) = (&stage.loupe, stage.fit) {
+            loupe.lay(stage.laid(&stage.place(stage.stands(area), &set), &fit, &set));
+            // one after the other: a room that changes all the time would never see one
+            let (room, next) = stage::closer(ahead.unwrap_or(area), &set, most);
+            if stage.coming.is_none() && (loupe.room, fit) != (room, next) {
+                let loupe = loupe.moved(room);
+                draw(cx, stage, &set, loupe, next);
             }
+        } else if let Some(run) = stage.run()
+            && let Some(fit) = stage.coming.as_ref().map(|coming| coming.fit).or(stage.fit)
+        {
+            run.lay(stage.laid(&stage.place(area, &set), &fit, &set));
         }
-        if let Some(fit) = stage.coming.as_ref().map(|(_, fit)| *fit).or(stage.fit) {
-            let laid = stage.laid(&stage.place(area, &set), &fit, &set);
-            if let Some(run) = stage.run() {
-                run.lay(laid);
-            }
-            if let Some(loupe) = &stage.loupe {
-                loupe.lay(laid);
-            }
-        }
+        stage.lay_coming(&set);
         if let Some((pill, pixels)) = stage.new_pill(area, &set) {
             let still = Still::pixels(pill.size, Pixels::Rgba, pixels);
             stage.pill = Some((cx.ui.picture(still), pill));

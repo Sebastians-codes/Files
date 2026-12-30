@@ -22,7 +22,7 @@ use super::find::{self, Find, Typed};
 use super::foot::Foot;
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
-use super::loupe::Level;
+use super::loupe::{Level, Loupe};
 use super::media::{Fit, Info, Look};
 use super::pages::{self, Pages, Print, Zoom};
 use super::pdf;
@@ -42,6 +42,8 @@ mod paper;
 
 /// Somebody who walks on within this time doesn't want the file decoded.
 const SETTLE: Duration = Duration::from_millis(60);
+/// How long a picture may take to be drawn for the whole window before that is shown without it.
+pub(super) const HOLDS: Duration = Duration::from_millis(150);
 /// How long the room has to keep its size before a picture is decoded for it.
 const REFIT: Duration = Duration::from_millis(150);
 /// How long the file before stays when nothing can be shown of the next one yet, counted from
@@ -60,6 +62,7 @@ const FADING: u32 = 5;
 const WHEELED: u32 = 6;
 const RESTED: u32 = 7;
 const LEFT: u32 = 8;
+const HELD: u32 = 9;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -89,13 +92,25 @@ pub enum PreviewEvent {
     Close,
     /// q: done with what the preview is part of.
     Quit,
-    /// The picture is to have all the room there is, or no longer.
+    /// The picture is to have all the room there is, or no longer: whoever can give it that
+    /// calls [`Preview::fill`].
     Whole,
+    /// What [`Preview::fill`] was called for is ready: this is the time to lay it out so.
+    Filled(bool),
     /// How much of what floats over the picture is to be seen, from 0 to 1.
     Light(f32),
     /// It is gone: how far the file it showed had played, and how loud, of 100, and whether heard
     /// at all.
     Left { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
+}
+
+/// The room a picture is to have.
+#[derive(Clone, Copy)]
+struct Ahead {
+    whole: bool,
+    /// Those of the picture and what is around it.
+    cells: Size,
+    limit: AnimId,
 }
 
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
@@ -172,6 +187,8 @@ pub struct Preview {
     /// Where in a file it begins to play.
     begins: Option<(PathBuf, f64)>,
     leaving: Option<AnimId>,
+    /// The room it is to have as soon as there is a picture for that.
+    ahead: Option<Ahead>,
 }
 
 struct Left {
@@ -215,7 +232,7 @@ enum Said {
     There(u64, Seen),
     /// Of the content with this number.
     Read(u64, Read),
-    Drawn(u64),
+    Drawn(Arc<Loupe>),
     Sharp(u64, Vec<Arc<Level>>),
     Letters(u64, Option<(Size, Vec<u8>)>),
 }
@@ -290,6 +307,7 @@ impl Preview {
             rests: None,
             begins: None,
             leaving: None,
+            ahead: None,
         }
     }
 
@@ -303,6 +321,7 @@ impl Preview {
         if self.path.as_deref() == Some(path) {
             return;
         }
+        self.filled(cx);
         self.path = Some(path.to_owned());
         self.stale = false;
         self.hurried = self.settling.is_some();
@@ -443,6 +462,37 @@ impl Preview {
         });
     }
 
+    /// It is to have `size` cells, all of the window if it is to be `whole`. What is on the screen
+    /// stays as it is until there is a picture for that, a few milliseconds and [`HOLDS`] at
+    /// most: then [`PreviewEvent::Filled`] says so. Asked again before that, all stays as it is.
+    pub fn fill<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, whole: bool, size: Size) {
+        let Rect { w, h, .. } = self.areas(size).content;
+        let Content::Media(stage) = &mut self.content else { return self.fill_now(cx, whole) };
+        if let Some(ahead) = self.ahead.take() {
+            cx.ui.cancel(ahead.limit);
+            return stage.stay();
+        }
+        if stage.loupe.is_none() || w < 1 || h < 1 {
+            return self.fill_now(cx, whole);
+        }
+        let limit = cx.ui.after(HELD, HOLDS);
+        self.ahead = Some(Ahead { whole, cells: Size::new(w, h), limit });
+        cx.ui.repaint();
+    }
+
+    /// Has the room it waits for, whether there is a picture for that or not.
+    fn filled<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if let Some(ahead) = self.ahead.take() {
+            cx.ui.cancel(ahead.limit);
+            self.fill_now(cx, ahead.whole);
+        }
+    }
+
+    fn fill_now<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, whole: bool) {
+        self.whole = whole;
+        cx.ui.emit(PreviewEvent::Filled(whole));
+    }
+
     /// Shows nothing, and ends all that plays or is being read.
     pub fn clear<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
     where
@@ -487,6 +537,14 @@ impl Preview {
     #[cfg(test)]
     pub fn stage(&self) -> Option<&Stage> {
         if let Content::Media(stage) = &self.content { Some(stage) } else { None }
+    }
+
+    /// As if what is on its way never came.
+    #[cfg(test)]
+    pub fn lose_coming(&mut self) {
+        let Content::Media(stage) = &mut self.content else { return };
+        let loupe = stage.coming.as_mut().and_then(|coming| coming.loupe.as_mut()).unwrap();
+        *loupe = Arc::new(loupe.moved(loupe.room));
     }
 
     fn run(&self) -> Option<&Run> {
@@ -1099,7 +1157,9 @@ where
             Key::Up | Key::Left if self.steps => PreviewEvent::Step(-1),
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
             // from the whole window back into the smaller view first
-            Key::Escape if self.whole => PreviewEvent::Whole,
+            Key::Escape if self.ahead.map_or(self.whole, |ahead| ahead.whole) => {
+                PreviewEvent::Whole
+            }
             Key::Space | Key::Escape => PreviewEvent::Close,
             Key::Char if key.ch == 'q' => PreviewEvent::Quit,
             Key::Char if key.ch == '/' => return self.open_find(cx),
@@ -1255,6 +1315,7 @@ where
                 self.go_over(cx);
             }
             WHEELED => self.wheeled = None,
+            HELD => self.filled(cx),
             RESTED => {
                 self.rests = None;
                 self.tell();
@@ -1295,6 +1356,8 @@ where
         if let Some(timer) = self.refit.take() {
             cx.ui.cancel(timer);
         }
+        // the room that was to come isn't as it was
+        self.filled(cx);
         if matches!(self.content, Content::Media(_) | Content::Pages(_)) {
             self.refit = Some(cx.ui.after(RESIZED, REFIT));
         }
@@ -1329,16 +1392,8 @@ where
             }
             Said::Playing(number, note) => return self.playing(cx, number, note),
             Said::There(number, seen) => return self.there(cx, number, seen),
-            Said::Drawn(part) | Said::Sharp(part, _) | Said::Letters(part, _)
-                if part != self.part =>
-            {
-                return;
-            }
-            Said::Drawn(_) => {
-                self.drawn();
-                self.go_over(cx);
-                return self.wake(cx);
-            }
+            Said::Drawn(loupe) => return self.seen(cx, &loupe),
+            Said::Sharp(part, _) | Said::Letters(part, _) if part != self.part => return,
             Said::Sharp(_, levels) => return self.sharp(levels),
             Said::Letters(_, drawn) => {
                 self.letters(cx, drawn);

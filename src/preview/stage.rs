@@ -74,11 +74,11 @@ pub struct Stage {
     pub is_small: bool,
     /// The number of the picture; one with a lower number comes too late.
     pub number: u64,
-    /// The one that moves, until its first frame is there.
-    pub coming: Option<(Picture, Fit)>,
+    /// What shows it next, until its first frame is there.
+    pub coming: Option<Coming>,
     /// What plays, and its number.
     pub run: Option<(u64, Arc<Run>)>,
-    /// A picture in the viewer: what shows it.
+    /// A picture in the viewer: what draws it, in the cells its `fit` says.
     pub loupe: Option<Arc<Loupe>>,
     /// Its own size was asked for.
     pub sharpens: bool,
@@ -105,6 +105,13 @@ pub struct Stage {
     /// What the sign is for that the pointer rests on.
     pub tip: Option<(Does, Cow<'static, str>)>,
     held: Option<Held>,
+}
+
+/// A picture in frames that somebody draws: a run, or a loupe.
+pub struct Coming {
+    pub picture: Picture,
+    pub fit: Fit,
+    pub loupe: Option<Arc<Loupe>>,
 }
 
 /// What the pointer holds.
@@ -174,9 +181,21 @@ impl Stage {
         if let Some((_, run)) = self.run.take() {
             run.stop();
         }
-        if let Some(loupe) = self.loupe.take() {
+        self.loupes().for_each(Loupe::stop);
+    }
+
+    /// The picture is no longer wanted at the size that is on its way.
+    pub fn stay(&mut self) {
+        if let Some(loupe) = self.coming.take().and_then(|coming| coming.loupe) {
             loupe.stop();
         }
+    }
+
+    /// What it is looked at through: the one on the screen, and one for another room that is on
+    /// its way.
+    pub fn loupes(&self) -> impl Iterator<Item = &Loupe> {
+        let coming = self.coming.as_ref().and_then(|coming| coming.loupe.as_ref());
+        self.loupe.iter().chain(coming).map(|loupe| &**loupe)
     }
 
     pub fn run(&self) -> Option<&Run> {
@@ -271,7 +290,7 @@ impl Stage {
         if self.moving().is_some() {
             return Some(Shows::Round { paused: !self.goes() });
         }
-        Some(Shows::Still { percent: self.loupe.as_ref()?.percent() })
+        Some(Shows::Still { percent: self.loupes().next()?.percent() })
     }
 
     /// The bar for something of `room` cells.
@@ -284,6 +303,21 @@ impl Stage {
         let louder = matches!(self.pointed(), Some(Does::Sound | Does::Loudness))
             || self.held == Some(Held::Loudness);
         Plan::new(&shows, room.w - 2, tall, set.cell, set.steps, louder)
+    }
+
+    /// Its first frame is on its way and brings the bar along, which has round ends only there.
+    pub(super) fn has_yet_to_draw(&self) -> bool {
+        self.loupe.is_none() && self.loupes().next().is_some()
+    }
+
+    /// The part of `area` that what it is looked at through has: drawn for another room it keeps
+    /// its size until there is one for this.
+    pub fn stands(&self, area: Rect) -> Rect {
+        let Some(Fit { cells, .. }) = self.fit.filter(|_| self.loupe.is_some()) else {
+            return area;
+        };
+        let (x, y) = (area.x + (area.w - cells.w) / 2, area.y + (area.h - cells.h) / 2);
+        Rect::new(x, y, cells.w, cells.h)
     }
 
     /// Where a picture and its bar go in `area`.
@@ -309,7 +343,7 @@ impl Stage {
             Rect::new(of.x + (of.w - plan.wide) / 2, y, plan.wide, plan.tall)
         };
         let frame = match () {
-            () if self.loupe.is_some() => area,
+            () if self.loupes().next().is_some() => area,
             () if bar.is_empty() || self.moving().is_none() => picture,
             // with the row the time at the pointer is in
             () => around(picture, Rect { y: bar.y - 2, h: bar.h + 2, ..bar }),
@@ -401,6 +435,14 @@ impl Stage {
         }
     }
 
+    /// Lays out the first frame of the loupe that is on its way.
+    pub fn lay_coming(&self, set: &Setting) {
+        let Some(Coming { fit, loupe: Some(loupe), .. }) = &self.coming else { return };
+        let placed = self.place(Rect::new(0, 0, fit.cells.w, fit.cells.h), set);
+        // the pointer is on what there is now
+        loupe.lay(Laid { bubble: None, ..self.laid(&placed, fit, set) });
+    }
+
     /// The time at the pointer or what the sign there is for, and the cells that takes above
     /// the bar.
     fn bubble(&self, placed: &Placed, set: &Setting) -> Option<(Rect, String)> {
@@ -435,7 +477,10 @@ impl Stage {
             canvas.text_centered(area.y + area.h / 2, "This terminal can't show pictures", dim);
             return;
         }
-        let placed = self.place(area, set);
+        let mut placed = self.place(self.stands(area), set);
+        if self.has_yet_to_draw() {
+            (placed.plan, placed.bar) = Default::default();
+        }
         if set.viewer {
             let (seen, frame) = match (&self.loupe, &self.fit) {
                 (Some(loupe), _) => (loupe.seen(), placed.frame),
@@ -564,7 +609,7 @@ impl Stage {
         match self.held {
             Some(Held::Picture(last, moved)) => {
                 let now = pixel(event, set.cell);
-                if let Some(loupe) = &self.loupe {
+                for loupe in self.loupes() {
                     loupe.drag([now[0] - last[0], now[1] - last[1]]);
                 }
                 self.held = Some(Held::Picture(now, moved || now != last));
