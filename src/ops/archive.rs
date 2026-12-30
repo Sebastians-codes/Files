@@ -6,11 +6,12 @@
 use std::collections::{HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::fs::{self, File, Permissions};
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt};
+use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::Kind;
@@ -40,12 +41,52 @@ fn bsdtar() -> Command {
 
 fn seven(verb: &str, passphrase: Option<&OsStr>) -> Command {
     let mut command = Command::new("7z");
-    let mut password = OsString::from("-p");
-    password.push(passphrase.unwrap_or_default());
     // no wildcards in names, and never a question
     command.env("LC_ALL", "C.UTF-8").stdin(Stdio::null());
-    command.arg(verb).arg(password).arg("-spd");
+    command.arg(verb).arg("-spd");
+    // the empty one, or it asks; a real one is typed to it, see `spawn`
+    if passphrase.is_none() {
+        command.arg("-p");
+    }
     command
+}
+
+/// `bsdtar`, to read an archive with.
+fn reader(passphrase: Option<&OsStr>) -> Command {
+    let mut command = bsdtar();
+    // never none, or it asks on the terminal; a real one is typed to it, see `spawn`
+    if passphrase.is_none() {
+        command.args(["--passphrase", "-"]);
+    }
+    command
+}
+
+/// The longest passphrase `bsdtar` reads whole.
+const PASSPHRASE: usize = 1023;
+
+/// Starts `command`, typing it `passphrase` where it asks for one: an argument could be read by
+/// every user of the machine.
+fn spawn(command: &mut Command, passphrase: Option<&OsStr>) -> io::Result<Child> {
+    if let Some(passphrase) = passphrase {
+        let bytes = passphrase.as_bytes();
+        if bytes.len() > PASSPHRASE || bytes.iter().any(|&b| b == b'\n' || b == b'\r') {
+            return Err(io::Error::other("a passphrase is one line of at most 1023 bytes"));
+        }
+        command.stdin(Stdio::piped());
+        // with a terminal the helper would ask there and not read what it is given
+        // SAFETY: between fork and exec this makes one system call and nothing else.
+        unsafe {
+            command.pre_exec(|| Ok(rustix::process::setsid().map(drop)?));
+        }
+    }
+    #[cfg(test)]
+    tests::STARTED.lock().unwrap().push(command.get_args().map(OsStr::to_owned).collect());
+    let mut child = command.spawn().map_err(|error| missing(command, error))?;
+    if let (Some(passphrase), Some(mut stdin)) = (passphrase, child.stdin.take()) {
+        // one that needs none may be gone already
+        let _ = stdin.write_all(&[passphrase.as_bytes(), b"\n"].concat());
+    }
+    Ok(child)
 }
 
 fn missing(command: &Command, error: io::Error) -> io::Error {
@@ -59,7 +100,8 @@ fn missing(command: &Command, error: io::Error) -> io::Error {
 
 /// What the last line of a failed run said.
 fn said(errors: &[u8]) -> io::Error {
-    let text = String::from_utf8_lossy(errors);
+    // what `bsdtar` asked before it failed is no part of why
+    let text = String::from_utf8_lossy(errors).replace("Enter passphrase:", "");
     // why comes before what followed from it
     let why = ["Wrong password", "encrypted", "assphrase", "unreadable filename"];
     let line = text
@@ -91,20 +133,19 @@ fn of_a_sealing_kind(archive: &Path) -> bool {
         && (magic == *b"7z\xbc\xaf\x27\x1c" || magic.starts_with(b"Rar!"))
 }
 
-fn output(mut command: Command) -> io::Result<Vec<u8>> {
-    let output = command.output().map_err(|error| missing(&command, error))?;
+fn output(mut command: Command, passphrase: Option<&OsStr>) -> io::Result<Vec<u8>> {
+    command.stdout(Stdio::piped()).stderr(Stdio::piped());
+    let output = spawn(&mut command, passphrase)?.wait_with_output()?;
     if output.status.success() { Ok(output.stdout) } else { Err(said(&output.stderr)) }
 }
 
 /// What `archive` holds, with the folders it leaves out. Reads it through: not for the main
 /// thread.
 pub fn list_archive(archive: &Path, passphrase: Option<&OsStr>) -> io::Result<Vec<Member>> {
-    // an encrypted one would ask for its passphrase on the terminal
-    let mut command = bsdtar();
-    command.arg("--passphrase").arg(passphrase.unwrap_or(OsStr::new("-")));
+    let mut command = reader(passphrase);
     // owners by number: a name with a space in it would shift every field after it
     command.args(["--numeric-owner", "-tvf"]).arg(archive);
-    let members = match output(command) {
+    let members = match output(command, passphrase) {
         Ok(text) => {
             let lines = text.split(|&b| b == b'\n').filter(|line| !line.is_empty());
             let unread = || io::Error::other("bsdtar listed something that can't be read");
@@ -118,7 +159,7 @@ pub fn list_archive(archive: &Path, passphrase: Option<&OsStr>) -> io::Result<Ve
         Err(error) if for_seven(archive, &error) => {
             let mut command = seven("l", passphrase);
             command.args(["-ba", "-slt"]).arg(archive);
-            seven_members(&output(command)?)
+            seven_members(&output(command, passphrase)?)
         }
         Err(error) => return Err(error),
     };
@@ -132,11 +173,10 @@ pub fn read_member(
     passphrase: Option<&OsStr>,
     limit: usize,
 ) -> io::Result<Vec<u8>> {
-    let mut command = bsdtar();
-    command.arg("--passphrase").arg(passphrase.unwrap_or(OsStr::new("-")));
+    let mut command = reader(passphrase);
     // stops at the first thing of that name
     command.arg("-xOqf").arg(archive).arg("--").arg(literal(name));
-    let error = match start_of(command, limit) {
+    let error = match start_of(command, passphrase, limit) {
         Ok(bytes) => return Ok(bytes),
         Err(error) => error,
     };
@@ -145,7 +185,7 @@ pub fn read_member(
     }
     let mut command = seven("x", passphrase);
     command.arg("-so").arg(archive).arg("--").arg(name);
-    let bytes = start_of(command, limit)?;
+    let bytes = start_of(command, passphrase, limit)?;
     // `7z` writes nothing and is content for a name that isn't there
     if bytes.is_empty() && !list_archive(archive, passphrase)?.iter().any(|m| m.name == name) {
         return Err(error);
@@ -154,9 +194,9 @@ pub fn read_member(
 }
 
 /// The first `limit` bytes `command` writes; it is stopped once they are there.
-fn start_of(mut command: Command, limit: usize) -> io::Result<Vec<u8>> {
+fn start_of(mut command: Command, passphrase: Option<&OsStr>, limit: usize) -> io::Result<Vec<u8>> {
     command.stdout(Stdio::piped()).stderr(Stdio::piped());
-    let mut child = command.spawn().map_err(|error| missing(&command, error))?;
+    let mut child = spawn(&mut command, passphrase)?;
     let (out, errors) = (child.stdout.take(), child.stderr.take());
     // both are drained at once, or one full pipe stops the other
     let errors = std::thread::spawn(move || drain(errors));
@@ -433,9 +473,9 @@ fn passing(folder: &Path, suffix: &OsStr) -> PathBuf {
 
 impl Job<'_> {
     /// Runs `command` to its end, or until the job is cancelled.
-    fn helper(&mut self, mut command: Command) -> io::Result<()> {
+    fn helper(&mut self, mut command: Command, passphrase: Option<&OsStr>) -> io::Result<()> {
         command.stdout(Stdio::null()).stderr(Stdio::piped());
-        let mut child = command.spawn().map_err(|error| missing(&command, error))?;
+        let mut child = spawn(&mut command, passphrase)?;
         let pipe = child.stderr.take();
         let reader = std::thread::spawn(move || drain(pipe));
         let status = loop {
@@ -467,13 +507,11 @@ impl Job<'_> {
         let unpacked = passing(into, OsStr::new("unpacked"));
         let done = self.attempt(archive, |job| {
             fs::create_dir(&unpacked)?;
-            let mut command = bsdtar();
-            // never none, or it asks on the terminal
-            command.arg("--passphrase").arg(passphrase.unwrap_or(OsStr::new("-")));
+            let mut command = reader(passphrase);
             command.arg("-xf").arg(archive).arg("-C").arg(&unpacked);
             // past "--" a member called "-P" is a name, not an option
             command.arg("--").args(only.iter().map(|name| literal(name)));
-            let mut result = job.helper(command);
+            let mut result = job.helper(command, passphrase);
             let sealed = result.as_ref().is_err_and(|error| for_seven(archive, error));
             if sealed && !job.control.is_cancelled() {
                 // whatever the first try left would be in the way of the second
@@ -484,7 +522,7 @@ impl Job<'_> {
                 let mut command = seven("x", passphrase);
                 command.arg("-y").arg(output).arg(archive).arg("--").args(only);
                 let first = result;
-                result = job.helper(command);
+                result = job.helper(command, passphrase);
                 // `7z` is content with a name that isn't there
                 let there = |name: &PathBuf| {
                     clean(name)
@@ -562,7 +600,7 @@ impl Job<'_> {
                 command.arg("-C").arg(parent_of(source));
                 command.arg(operand(source.file_name().unwrap_or_default()));
             }
-            let result = job.helper(command);
+            let result = job.helper(command, None);
             if result.is_err() {
                 let _ = fs::remove_file(&part);
             }
@@ -628,6 +666,11 @@ fn bare_name(archive: &Path) -> OsString {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::ops::{Control, Dirs, Op, run};
+    use std::sync::Mutex;
+
+    /// The arguments of every helper the tests of this crate's library start.
+    pub(super) static STARTED: Mutex<Vec<Vec<OsString>>> = Mutex::new(Vec::new());
 
     #[test]
     fn a_listing_line_gives_the_name_as_it_is() {
@@ -679,5 +722,51 @@ mod tests {
         assert_eq!(literal(Path::new("a*[1]?")), OsString::from("a\\*\\[1]\\?"));
         assert_eq!(operand(OsStr::new("@x")), OsString::from("./@x"));
         assert_eq!(operand(OsStr::new("x@")), OsString::from("x@"));
+    }
+
+    #[test]
+    fn a_passphrase_is_in_no_argument() {
+        if Command::new("7z").arg("i").output().is_err() {
+            return;
+        }
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-passphrase");
+        let _ = fs::remove_dir_all(&root);
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/f"), "hidden").unwrap();
+        let secret = "open sesame";
+        // a zip is read by `bsdtar`, a 7z by `7z`
+        for (archive, header) in [("a.zip", None), ("a.7z", Some("-mhe=on"))] {
+            let made = Command::new("7z")
+                .current_dir(&root)
+                .arg("a")
+                .arg(format!("-p{secret}"))
+                .args(header)
+                .args([archive, "d"])
+                .output()
+                .unwrap();
+            assert!(made.status.success());
+            let archive = root.join(archive);
+            let key = Some(OsStr::new(secret));
+            let listed = list_archive(&archive, key).unwrap();
+            let file = &listed.iter().find(|m| m.kind == Kind::File).unwrap().name;
+            assert_eq!(read_member(&archive, file, key, 100).unwrap(), b"hidden");
+            let wrong = read_member(&archive, file, Some(OsStr::new("open")), 100).unwrap_err();
+            assert!(!wrong.to_string().contains("Enter pass"), "{wrong}");
+            let into = root.join(format!("out{}", header.unwrap_or_default()));
+            fs::create_dir(&into).unwrap();
+            let dirs = Dirs { data: root.join("data"), mounts: Vec::new() };
+            let passphrase = key.map(OsStr::to_owned);
+            let op = Op::Extract { archive, into: into.clone(), only: Vec::new(), passphrase };
+            let done = run(op, &dirs, &Control::default(), |_| {});
+            assert!(done.failed.is_empty(), "{:?}", done.failed);
+            assert_eq!(fs::read(into.join("d/f")).unwrap(), b"hidden");
+        }
+        let started = STARTED.lock().unwrap();
+        assert!(started.len() >= 8);
+        let told = |argument: &OsString| {
+            argument.as_bytes().windows(secret.len()).any(|at| at == secret.as_bytes())
+        };
+        assert!(!started.iter().flatten().any(told), "{started:?}");
+        let _ = fs::remove_dir_all(&root);
     }
 }

@@ -1,7 +1,7 @@
 //! The small pictures of the grid: asked for by what is in view, made on threads of their own,
 //! the last asked for first.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
@@ -11,7 +11,7 @@ use qxtui::core::{Cancel, Picture};
 use crate::preview::{Edge, Thumb, Thumbs, Types};
 
 const WORKERS: usize = 2;
-/// Past this many the pictures are dropped, and made again from the cache when in view.
+/// Past this many, those out of view are dropped, and made again from the cache when back.
 const KEPT: usize = 600;
 
 /// A file as it was when its picture was asked for, and how large it was to be.
@@ -69,8 +69,10 @@ impl Pictures {
 
     /// Asks for those of `files` that there are none of, the first of them first.
     pub fn want(&mut self, files: Vec<(PathBuf, i128)>, edge: Edge) {
-        if self.edge.replace(edge).is_some_and(|before| before != edge) || self.held.len() > KEPT {
+        if self.edge.replace(edge).is_some_and(|before| before != edge) {
             self.forget();
+        } else if self.held.len() > KEPT {
+            self.keep(&files);
         }
         let new = |(path, time): &(PathBuf, i128)| {
             self.held.get(path).is_none_or(|(held, _)| held != time)
@@ -97,6 +99,15 @@ impl Pictures {
         }
     }
 
+    /// Drops all but those of `files`. Never those: a view can show more than is kept, and
+    /// would ask for them again at every frame.
+    fn keep(&mut self, files: &[(PathBuf, i128)]) {
+        let shown: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
+        self.held.retain(|path, _| shown.contains(path.as_path()));
+        let mut wanted = self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+        wanted.retain(|(path, ..)| shown.contains(path.as_path()));
+    }
+
     /// Drops all, and what was not yet begun.
     pub fn forget(&mut self) {
         self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner).clear();
@@ -113,5 +124,27 @@ impl Queue {
             }
             wanted = self.more.wait(wanted).unwrap_or_else(PoisonError::into_inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_view_of_more_than_is_kept_asks_for_each_once() {
+        let mut pictures = Pictures::default();
+        let edge = Edge::filling(100);
+        let files = |range: std::ops::Range<usize>| -> Vec<(PathBuf, i128)> {
+            range.map(|n| (PathBuf::from(n.to_string()), 0)).collect()
+        };
+        let queued = |pictures: &Pictures| pictures.queue.wanted.lock().unwrap().len();
+        for _ in 0..3 {
+            pictures.want(files(0..KEPT + 100), edge);
+            assert_eq!((pictures.held.len(), queued(&pictures)), (KEPT + 100, KEPT + 100));
+        }
+        // scrolled on: what is still in view stays, the rest goes
+        pictures.want(files(KEPT..KEPT + 150), edge);
+        assert_eq!((pictures.held.len(), queued(&pictures)), (150, 150));
     }
 }

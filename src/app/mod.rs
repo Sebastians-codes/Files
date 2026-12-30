@@ -425,10 +425,12 @@ impl Files {
 
     /// One size up or down from the one that shows.
     fn resize_grid(&mut self, by: isize) {
-        let size = views::fitting(self.tab().view.grid_size, self.width.get());
-        let listing = self.listing_mut();
-        listing.reveal = true;
-        self.tabs[self.current].view.grid_size = views::stepped(size, by);
+        let kept = self.tab().view.grid_size;
+        let Some(size) = views::resized(kept, by, self.width.get()) else {
+            return;
+        };
+        self.listing_mut().reveal = true;
+        self.tabs[self.current].view.grid_size = size;
         self.remember();
     }
 
