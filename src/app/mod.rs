@@ -19,6 +19,7 @@ mod open;
 mod paint;
 mod pathbar;
 mod peek;
+mod places;
 mod rename_many;
 mod rows;
 mod settings_page;
@@ -45,7 +46,7 @@ use qxtui::widgets::{
 };
 use qxtui::{Point, Size};
 
-use crate::desktop::{self, drives, places::PlaceKind};
+use crate::desktop::{self, bookmarks, drives, network, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types, ViewerEvent};
 use crate::read::{Folder, Look, Shown, Sort, State, Within};
@@ -56,7 +57,7 @@ use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
 use peek::{News, Peeks};
-use sidebar::{Item, Sidebar};
+use sidebar::{Item, Role, Sidebar};
 use thumbs::Pictures;
 use views::{Column, Mode, Pane};
 
@@ -101,6 +102,8 @@ struct Tab {
     usage: Option<disk::Usage>,
     /// The search below this folder, while there is one.
     find: Option<find::Find>,
+    /// The trash or the recent files, shown in place of the folder's rows.
+    shelf: Option<places::Shelf>,
     /// The tab's other half, while it shows two folders.
     other: Option<Box<Tab>>,
     /// Which side of the window this half is on.
@@ -130,6 +133,9 @@ impl Tab {
 
     fn title(&self, home: &Path) -> String {
         let path = self.folder.path();
+        if let Some(shelf) = &self.shelf {
+            return shelf.kind.name().to_owned();
+        }
         if path == home {
             return "Home".to_owned();
         }
@@ -178,9 +184,10 @@ pub enum Msg {
     Job(u64, ops::Event),
     Done(u64, ops::Summary),
     Answer(u64, Option<usize>),
-    Drives(Vec<drives::Volume>),
+    /// The sidebar, and what its places do.
+    Side(places::Act),
     Usage(PathBuf, drives::Usage),
-    Places(Vec<Item>, HashMap<PathBuf, PlaceKind>),
+    Places(Vec<Item>, HashMap<PathBuf, PlaceKind>, Vec<bookmarks::Bookmark>),
     Peek(peek::Of, peek::Found),
     /// Something changed in a folder whose pictures show.
     Stir(PathBuf),
@@ -260,6 +267,8 @@ pub struct Env {
     pub cache: PathBuf,
     /// Where the settings file is.
     pub settings: PathBuf,
+    /// Where the session keeps what runs, network folders among it: `$XDG_RUNTIME_DIR`.
+    pub runtime: PathBuf,
 }
 
 /// A file a preview was given, with its size and time of change.
@@ -268,7 +277,11 @@ type Previewed = Option<(PathBuf, Option<(u64, i64)>)>;
 pub struct Files {
     env: Env,
     settings: Settings,
+    /// The sidebar, made of the user's folders, bookmarks, drives and network folders.
     places: Vec<Item>,
+    own: Vec<Item>,
+    marks: Vec<bookmarks::Bookmark>,
+    shares: Vec<network::Share>,
     drives: Vec<(drives::Volume, Option<drives::Usage>)>,
     /// Copies and moves cut off, waiting to be asked about.
     cut_off: Vec<ops::Unfinished>,
@@ -349,7 +362,11 @@ impl Files {
 
     /// The order and filter `path` is read in, from `look` and how that folder is looked at.
     fn look_at(&self, path: &Path, look: Look) -> (FolderView, Look) {
-        let view = self.folders.view(path, &self.settings);
+        let shelf = self.shelf_at(path).is_some();
+        let mut view = self.folders.view(path, &self.settings);
+        if shelf {
+            (view.view, view.sort, view.descending) = (ViewKind::Details, Sort::Found, false);
+        }
         let look = Look {
             sort: view.sort,
             descending: view.descending,
@@ -358,12 +375,21 @@ impl Files {
             hidden: self.hidden,
             ..look
         };
+        // the trash shows all that was put in it
+        let look = match shelf {
+            true => {
+                Look { hidden: true, group: crate::read::Group::None, ..Files::shelf_look(look) }
+            }
+            false => look,
+        };
         (view, look)
     }
 
     fn tab_on(&self, ui: &Ui<Self>, path: PathBuf) -> Tab {
         let (view, look) = self.look_at(&path, Look::default());
+        let shelf = self.new_shelf(&path);
         Tab {
+            shelf,
             view,
             folder: Files::read(ui, path, &look),
             listing: Listing::new(look),
@@ -410,16 +436,19 @@ impl Files {
         {
             listing.seek(vec![first.to_owned()]);
         }
-        (tab.folder, tab.listing) = (Files::read(ui, path, &look), listing);
+        let shelf = self.new_shelf(&path);
+        let tab = &mut self.tabs[at];
+        (tab.folder, tab.listing, tab.shelf) = (Files::read(ui, path, &look), listing, shelf);
         // the bar goes with the results, but takes no more keys
         if tab.find.take().is_some() && ui.focused() == Some(self.bar.field.raw()) {
             ui.focus(self.pane());
         }
+        self.load_shelf(ui, at);
         self.titles(ui);
     }
 
     fn open(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
-        let usage = self.counts(&path);
+        let usage = self.shelf_at(&path).is_none() && self.counts(&path);
         self.go_to(ui, Spot { path, usage });
     }
 
@@ -458,6 +487,10 @@ impl Files {
     fn up(&mut self, ui: &mut Ui<Self>) {
         if self.tab().find.is_some() {
             return self.close_find(ui);
+        }
+        // a shelf lies in no folder
+        if self.tab().shelf.is_some() {
+            return;
         }
         if let Some(above) = self.tab().folder.path().parent() {
             let above = above.to_owned();
@@ -505,6 +538,7 @@ impl Files {
         let tab = self.tab_on(ui, path.clone());
         self.tabs.insert(self.current + 1, tab);
         self.current += 1;
+        self.load_shelf(ui, self.current);
         if self.settings.split {
             self.add_half(ui, path);
         }
@@ -516,9 +550,10 @@ impl Files {
         self.leave();
         let tab = &mut self.tabs[self.current];
         tab.listing.look = look.clone();
-        match tab.find {
-            Some(_) => self.show_results(),
-            None => tab.folder.set_look(look),
+        match (&tab.find, &tab.shelf) {
+            (Some(_), _) => self.show_results(),
+            (None, Some(_)) => self.show_shelf(),
+            (None, None) => tab.folder.set_look(look),
         }
     }
 
@@ -529,6 +564,9 @@ impl Files {
         if self.tab().find.is_some() {
             return self.show_results();
         }
+        if self.tab().shelf.is_some() {
+            return self.show_shelf();
+        }
         let tab = &mut self.tabs[self.current];
         (tab.view.sort, tab.view.descending) = (look.sort, look.descending);
         tab.folder.set_look(look);
@@ -538,6 +576,9 @@ impl Files {
     /// Keeps how the current folder is looked at.
     fn remember(&mut self) {
         let tab = &self.tabs[self.current];
+        if tab.shelf.is_some() {
+            return;
+        }
         self.folders.set(tab.folder.path(), tab.view, &mut self.settings);
         self.save();
     }
@@ -583,8 +624,10 @@ impl Files {
 
     /// The rows from one line of a half's list to the next.
     fn step_of(&self, tab: &Tab) -> i32 {
-        // a hit in a file's contents has its line under its name
-        let lines = tab.find.as_ref().is_some_and(|f| f.within == Within::Contents);
+        // a hit in a file's contents has its line under its name, and so has what a shelf says
+        // of a file
+        let lines =
+            tab.find.as_ref().is_some_and(|f| f.within == Within::Contents) || tab.shelf.is_some();
         if lines || self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 
@@ -790,6 +833,9 @@ impl Files {
             item.enabled = !self.held.is_empty();
             item
         };
+        if self.tab().shelf.is_some() {
+            return self.shelf_menu(ui, at, on_row);
+        }
         let items = match on_row {
             true => {
                 let mut items = vec![
@@ -811,7 +857,9 @@ impl Files {
                 ];
                 if let Some((path, true)) = self.here() {
                     items.insert(4, item("Open beside", "", Msg::Beside(path.clone())));
-                    items.insert(5, item("Disk use", "", Msg::ShowUsage(path)));
+                    items.insert(5, item("Disk use", "", Msg::ShowUsage(path.clone())));
+                    let mark = Msg::Side(places::Act::Mark(path));
+                    items.insert(6, item("Add to the sidebar", "", mark));
                 }
                 if self.tab().other.is_some() {
                     let at = items.iter().position(|item| item.label == "Rename").unwrap_or(0);
@@ -843,6 +891,11 @@ impl Files {
                     two
                 },
                 item("Disk use", "", Msg::ShowUsage(self.tab().folder.path().to_owned())),
+                item(
+                    "Add this folder to the sidebar",
+                    "Ctrl+D",
+                    Msg::Side(places::Act::Mark(self.tab().folder.path().to_owned())),
+                ),
                 item("Back", "b", Msg::Back),
                 item("Settings…", ",", Msg::OpenSettings),
             ],
@@ -1093,6 +1146,11 @@ impl Files {
         if self.tab().usage.is_some() {
             return self.disk_key(ui, key);
         }
+        if key.is_ctrl('d') && self.tab().shelf.is_none() {
+            let folder = self.tab().folder.path().to_owned();
+            self.mark(ui, &folder);
+            return true;
+        }
         if key.ctrl && matches!(ch, '1' | '2') {
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
@@ -1262,7 +1320,12 @@ impl App for Files {
                 self.each_half(|app, at| {
                     let tab = &mut app.tabs[at];
                     if let Some(shown) = shown.take_if(|shown| tab.folder.sent(shown)) {
-                        tab.folder_listing().update(shown);
+                        // the trash or the list of recent files changed
+                        if tab.shelf.is_some() {
+                            app.load_shelf(ui, at);
+                        } else {
+                            tab.folder_listing().update(shown);
+                        }
                     }
                 });
             }
@@ -1305,26 +1368,25 @@ impl App for Files {
                 self.open_find(ui, within);
                 self.changed(ui);
             }
-            Msg::Reveal => self.reveal_in_folder(ui),
+            Msg::Reveal => match self.here() {
+                Some((path, _)) if self.tab().shelf.is_some() => self.reveal(ui, &path),
+                _ => self.reveal_in_folder(ui),
+            },
             Msg::Job(id, event) => self.job_news(ui, id, event),
             Msg::Done(id, summary) => self.job_done(ui, id, summary),
             Msg::Answer(id, chip) => self.answer(ui, id, chip),
-            Msg::Drives(drives) => {
-                self.drives = drives.into_iter().map(|volume| (volume, None)).collect();
-                sidebar::set_drives(&mut self.places, self.drives.clone());
-            }
+            Msg::Side(msg) => self.side(ui, msg),
             Msg::Usage(at, usage) => {
                 for drive in &mut self.drives {
                     if drive.0.mounted.as_ref() == Some(&at) {
                         drive.1 = Some(usage);
                     }
                 }
-                sidebar::set_drives(&mut self.places, self.drives.clone());
+                self.arrange_places();
             }
-            Msg::Places(places, known) => {
-                self.known = known;
-                self.places = places;
-                sidebar::set_drives(&mut self.places, self.drives.clone());
+            Msg::Places(own, known, marks) => {
+                (self.known, self.own, self.marks) = (known, own, marks);
+                self.arrange_places();
             }
             Msg::CutOff(jobs) => {
                 self.cut_off = jobs;
@@ -1451,6 +1513,7 @@ fn first_places(env: &Env) -> Vec<Item> {
     vec![
         Item::Head("PLACES"),
         place("Home".to_owned(), home, (Sign::Home, "⌂", theme.accent)),
+        recent_place(&env.desktop),
         trash_place(&env.ops.data),
     ]
 }
@@ -1458,12 +1521,31 @@ fn first_places(env: &Env) -> Vec<Item> {
 type PlaceLook = (Sign, &'static str, Color);
 
 fn place(name: String, path: PathBuf, (sign, letter, tint): PlaceLook) -> Item {
-    Item::Place { name, path, sign, letter, tint, full: None }
+    Item::Place { name, path, sign, letter, tint, full: None, role: Role::Folder }
+}
+
+fn recent_place(dirs: &desktop::Dirs) -> Item {
+    Item::Place {
+        name: "Recent".to_owned(),
+        path: dirs.data_home.join("recently-used.xbel"),
+        sign: Sign::Text,
+        letter: "◷",
+        tint: Theme::default().dim,
+        full: None,
+        role: Role::Recent,
+    }
 }
 
 fn trash_place(data: &Path) -> Item {
-    let look = (Sign::Delete, "×", Theme::default().dim);
-    place("Trash".to_owned(), data.join("Trash/files"), look)
+    Item::Place {
+        name: "Trash".to_owned(),
+        path: data.join("Trash/files"),
+        sign: Sign::Delete,
+        letter: "×",
+        tint: Theme::default().dim,
+        full: None,
+        role: Role::Trash,
+    }
 }
 
 /// How the user's own folders look beside the folder and in its list; `None` for the plain ones.
@@ -1479,7 +1561,7 @@ fn place_look(kind: PlaceKind, theme: &Theme) -> Option<PlaceLook> {
     })
 }
 
-/// The user's folders and bookmarks. Looks at each, and one may be on a mount that is gone.
+/// The user's folders. Looks at each, and one may be on a mount that is gone.
 fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
     let theme = Theme::default();
     let folder = (Sign::Folder, "■", theme.dim);
@@ -1489,13 +1571,7 @@ fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
         let name = found.name.to_string_lossy().into_owned();
         items.push(place(name, found.path, look));
     }
-    for mark in desktop::bookmarks::load(dirs).unwrap_or_default() {
-        let Some(path) = mark.path() else { continue };
-        let name = mark
-            .label
-            .unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
-        items.push(place(name, path, folder));
-    }
+    items.push(recent_place(dirs));
     items.push(trash_place(data));
     items
 }
@@ -1656,6 +1732,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let cache = env.cache.clone();
     let mut files = Files {
         places: first_places(&env),
+        own: first_places(&env),
+        marks: Vec::new(),
+        shares: Vec::new(),
         drives: Vec::new(),
         cut_off: Vec::new(),
         saver: Saver::start(env.settings.clone(), ui.sender()),
@@ -1702,6 +1781,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     };
     let tab = files.tab_on(ui, start);
     files.tabs.push(tab);
+    files.load_shelf(ui, 0);
     if files.settings.split {
         let path = files.tab().folder.path().to_owned();
         files.add_half(ui, path);
@@ -1713,12 +1793,14 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     files.status(ui);
     let (desktop, ops, sender) = (files.env.desktop.clone(), files.env.ops.clone(), ui.sender());
     std::thread::spawn(move || {
-        sender.post(Msg::Places(places(&desktop, &ops.data), known(&desktop)));
+        let marks = bookmarks::load(&desktop).unwrap_or_default();
+        sender.post(Msg::Places(places(&desktop, &ops.data), known(&desktop), marks));
         let cut_off = ops::unfinished(&ops);
         if !cut_off.is_empty() {
             sender.post(Msg::CutOff(cut_off));
         }
     });
+    files.load_drives(ui);
     files
 }
 
@@ -1804,7 +1886,8 @@ pub fn run(start: Start) -> io::Result<()> {
         .filter(|at| !at.is_empty())
         .map_or_else(|| desktop.home.join(".cache"), PathBuf::from);
     let settings = desktop.config_home.join("files");
-    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings };
+    let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(PathBuf::new, PathBuf::from);
+    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings, runtime };
     let said = Settings::load(&env.settings).settings;
     let chosen = (said.start == settings::Start::Folder && !said.start_folder.is_empty())
         .then(|| PathBuf::from(said.start_folder));
@@ -1813,33 +1896,21 @@ pub fn run(start: Start) -> io::Result<()> {
         .or(chosen)
         .or_else(|| std::env::current_dir().ok())
         .unwrap_or_else(|| env.desktop.home.clone());
-    let tools = drives::Tools::find(&env.desktop);
-    let sender = ui.sender();
-    // asking for the drives takes as long as the slowest of them
-    std::thread::spawn(move || {
-        let Ok(volumes) = drives::list(&tools) else { return };
-        let mounted: Vec<PathBuf> = volumes.iter().filter_map(|v| v.mounted.clone()).collect();
-        sender.post(Msg::Drives(volumes));
-        // each on its own: one that does not answer must not hold the others
-        for at in mounted {
-            let sender = sender.clone();
-            std::thread::spawn(move || {
-                if let Ok(usage) = drives::usage(&at) {
-                    sender.post(Msg::Usage(at, usage));
-                }
-            });
-        }
-    });
     let mut files = build(&mut ui, env, folder);
     files.listing_mut().seek(start.select);
     // Shift+click takes a range; a terminal that keeps Shift leaves v and Shift+arrows
     ui.shift_mouse(true);
+    let watch = files.watch_drives(&ui);
     ui.run(&mut files);
+    if let Some(mut watch) = watch {
+        let _ = watch.kill();
+        let _ = watch.wait();
+    }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use qxtui::terminal::{MouseEvent, MouseKind};
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
@@ -1874,6 +1945,7 @@ mod tests {
             ops: ops::Dirs { data: at.join("data"), mounts: Vec::new() },
             cache: at.join("cache"),
             settings: at.join("config/files"),
+            runtime: at.join("run"),
         };
         let mut ui = Ui::new(100, 30);
         let app = build(&mut ui, env, at.join("home"));
@@ -2095,6 +2167,47 @@ mod tests {
         input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
         ui.turn(&mut app);
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+    }
+
+    #[test]
+    fn nothing_is_dropped_into_a_place_that_is_no_folder() {
+        let (mut ui, mut app, home, from, input) = dropping("app-drop-nowhere");
+        let list = home.parent().unwrap().join("data/recently-used.xbel");
+        for place in ["Recent", "Connect to"] {
+            drop_on(&mut ui, &mut app, &input, place, &from.join("c"));
+            assert!(app.jobs.is_empty(), "{place}");
+        }
+        cell_of(&mut ui, &mut app, "Recent");
+        app.open(&mut ui, list.clone());
+        drop_on(&mut ui, &mut app, &input, "Name", &from.join("c"));
+        cell_of(&mut ui, &mut app, "Drop into a folder");
+        assert!(app.jobs.is_empty() && from.join("c").exists() && !list.exists());
+        // a terminal that only pastes: one that has reported a drag is not asked twice
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-nowhere");
+        let list = home.parent().unwrap().join("data/recently-used.xbel");
+        app.open(&mut ui, list.clone());
+        paste_on(&mut ui, &mut app, &input, "PLACES", &from.join("c"));
+        cell_of(&mut ui, &mut app, "Paste into a folder");
+        assert!(app.jobs.is_empty() && from.join("c").exists() && !list.exists());
+    }
+
+    #[test]
+    fn a_drop_on_the_scrolled_sidebar_goes_to_the_place_under_it() {
+        let (mut ui, mut app, home, from, input) = dropping("app-drop-scrolled");
+        // more folders than the window has rows, so that it scrolls
+        for n in 0..30 {
+            let folder = home.join(format!("m{n:02}"));
+            std::fs::create_dir(&folder).unwrap();
+            app.side(&mut ui, places::Act::Mark(folder));
+        }
+        cell_of(&mut ui, &mut app, "m05");
+        let (x, y) = cell_of(&mut ui, &mut app, "PLACES");
+        for _ in 0..4 {
+            input.input(format!("\x1b[<65;{};{}M", x + 1, y + 1).as_bytes());
+            ui.turn(&mut app);
+        }
+        drop_on(&mut ui, &mut app, &input, "m20", &from.join("c"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("m20/c").exists());
     }
 
     #[test]
@@ -2996,7 +3109,7 @@ mod tests {
     }
 
     /// Draws until the count's news has come in.
-    fn settle(ui: &mut Ui<Files>, app: &mut Files) {
+    pub(super) fn settle(ui: &mut Ui<Files>, app: &mut Files) {
         for _ in 0..50 {
             ui.frame(app, &mut Vec::new());
             std::thread::sleep(Duration::from_millis(5));

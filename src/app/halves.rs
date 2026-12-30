@@ -8,6 +8,7 @@ use qxtui::Rect;
 use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::Split;
 
+use super::places::ShelfKind;
 use super::views::{self, Mode, Pane};
 use super::{Files, LEAST_BESIDE, Msg, Spot, Tab};
 use crate::ops::Op;
@@ -244,7 +245,7 @@ impl Files {
             return;
         };
         let into = other.folder.path().to_owned();
-        if other.find.is_some() || other.usage.is_some() {
+        if other.find.is_some() || other.usage.is_some() || other.shelf.is_some() {
             ui.toast("The other side shows no folder");
             return;
         }
@@ -252,7 +253,10 @@ impl Files {
         if sources.is_empty() {
             return;
         }
-        if !moving {
+        // what is moved out of the trash would leave its note behind
+        if moving && self.shelf_kind() == Some(ShelfKind::Trash) {
+            ui.toast("Put it back, or copy it out");
+        } else if !moving {
             self.start(ui, Op::Copy { sources, into });
         } else if sources.iter().all(|path| path.parent() == Some(&into)) {
             ui.toast("Both sides show this folder");

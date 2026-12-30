@@ -95,6 +95,7 @@ impl Film {
             ops: ops::Dirs { data: at.join("data"), mounts: Vec::new() },
             cache: at.join("cache"),
             settings: at.join("config/files"),
+            runtime: at.join("run"),
         };
         let mut ui = Ui::new(SCREEN.w, SCREEN.h);
         let app = build(&mut ui, env, home.clone());

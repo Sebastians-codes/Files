@@ -947,7 +947,7 @@ impl<A: App> Widget<A> for UsageView {
             way.push_str(name);
         }
         canvas.text(2, 0, &way, strong(title));
-        let mut sum = format!("{}  ·  {} files", size_text(middle.size), count_text(middle.files));
+        let mut sum = format!("{}  ·  {}", size_text(middle.size), files_text(middle.files));
         if self.left > 0 {
             sum = format!("counting, {} folders to go  ·  {sum}", count_text(self.left.into()));
         }

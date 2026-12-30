@@ -27,6 +27,7 @@ pub use grid::{draw_folders, file_covers, fitting, folder_covers, has_pictures, 
 use super::model::Listing;
 use super::paint::ink;
 use super::peek::Wish;
+use super::places::ShelfKind;
 use super::{Files, Tab, rows};
 use crate::preview::Edge;
 use crate::read::{Entry, State};
@@ -112,7 +113,11 @@ pub(super) fn note(tab: &Tab) -> Option<String> {
         State::Failed(error) => return Some(format!("This folder cannot be read: {error}")),
         State::Gone => "This folder is gone",
         State::Ready if shown.is_empty() && shown.filtered > 0 => "Nothing here has that name",
-        State::Ready if shown.is_empty() => "Empty folder",
+        State::Ready if shown.is_empty() => match tab.shelf.as_ref().map(|shelf| shelf.kind) {
+            Some(ShelfKind::Trash) => "The trash is empty",
+            Some(ShelfKind::Recent) => "No recent files",
+            None => "Empty folder",
+        },
         _ => return None,
     };
     Some(note.to_owned())

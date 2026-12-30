@@ -19,6 +19,11 @@ impl Files {
 
     pub fn take_drop(&mut self, ui: &mut Ui<Self>, drag: &Drag, into: PathBuf) {
         let pasted = drag.offer().is_some_and(Offer::is_pasted);
+        // the list of recent files is a place with no folder behind it
+        if into == self.recent_file() {
+            ui.toast(if pasted { "Paste into a folder" } else { "Drop into a folder" });
+            return;
+        }
         let mut sources = drag.offer().map(Offer::paths).unwrap_or_default();
         // dropped where it already is
         sources.retain(|source| source.parent() != Some(&into));
