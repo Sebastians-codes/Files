@@ -13,7 +13,7 @@ use super::super::blend::Laid;
 use super::super::glass::Glass;
 use super::super::loupe::{self, Level, Loupe};
 use super::super::media;
-use super::super::stage::{self, SQUARE, Setting, pill};
+use super::super::stage::{self, SQUARE, Setting};
 use super::super::tones::Tones;
 use super::*;
 
@@ -251,6 +251,7 @@ impl Preview {
         {
             stage.look = stage.info.as_ref().and_then(|info| info.picture);
             (stage.picture, stage.fit) = (Some(picture), Some(fit));
+            stage.small = None;
             stage.is_small = false;
             // the small one may still be on its way
             stage.number = self.pictures;
@@ -668,12 +669,12 @@ impl Preview {
                 loupe.lay(laid);
             }
         }
-        if let Some(size) = stage.pill_size(area, &set) {
-            let made_for = (size, set.tones.body);
-            if stage.pill.as_ref().is_none_or(|(_, of)| *of != made_for) {
-                let still = Still::pixels(size, Pixels::Rgba, pill(size, set.tones.body));
-                stage.pill = Some((cx.ui.picture(still), made_for));
-            }
+        if let Some(pill) = stage.pill_for(area, &set)
+            && stage.pill.as_ref().is_none_or(|(_, of)| *of != pill)
+        {
+            let pixels = pill.paint(stage.small.as_ref());
+            let still = Still::pixels(pill.size, Pixels::Rgba, pixels);
+            stage.pill = Some((cx.ui.picture(still), pill));
         }
         let title = stage.info.as_ref().and_then(|info| info.title.clone());
         if let (Some(title), Some(cells)) = (title, stage.large_title(area, &set))

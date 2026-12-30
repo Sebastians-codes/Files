@@ -13,6 +13,8 @@ use qxtui::text::syntax::Language;
 
 use super::contents::Contents;
 use super::kind::{self, Format, HEAD, Kind};
+use super::loupe::Level;
+use super::media;
 use super::pdf::{self, Paper};
 use super::prose;
 use super::text::{MOST, Text};
@@ -31,6 +33,13 @@ pub struct Looked {
     pub body: Body,
 }
 
+/// The small picture that stands in for a large one until that is there.
+pub struct Small {
+    pub thumb: Thumb,
+    /// Its pixels, for the bar that floats on it.
+    pub level: Option<Level>,
+}
+
 pub enum Body {
     /// `whole` unless there is more of it to be read with [`rest`].
     Text {
@@ -42,7 +51,7 @@ pub enum Body {
     /// What a decoder has to open, and the small picture there is of it already.
     Media {
         format: Format,
-        small: Option<Thumb>,
+        small: Option<Small>,
     },
     Paper {
         paper: Paper,
@@ -110,7 +119,12 @@ pub fn look(
             }
         }
         Kind::Picture(format) | Kind::Video(format) | Kind::Sound(format) => {
-            Body::Media { format, small: small(path, thumbs) }
+            let small = small(path, thumbs).map(|thumb| {
+                let level = media::unpacked(&thumb.png)
+                    .map(|(size, bytes)| Level { size, bytes: bytes.to_vec() });
+                Small { thumb, level }
+            });
+            Body::Media { format, small }
         }
         Kind::Pdf => {
             let (paper, chapters) = thread::scope(|scope| {

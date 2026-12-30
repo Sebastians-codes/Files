@@ -14,14 +14,14 @@ use qxtui::{Color, Point, Rect, Size};
 use super::bar::{self, Brush, Does, Plan, SMALL, Shows, TALL, Way};
 use super::blend::{Area, Laid};
 use super::kind::Format;
-use super::loupe::{self, Loupe};
+use super::loupe::{self, Level, Loupe};
 use super::media::{self, Fit, Info, Look};
 use super::play::Run;
 use super::tones::Tones;
 
 mod song;
 
-pub use song::{SQUARE, drawn_cover, finish, pill};
+pub use song::{Pill, SQUARE, drawn_cover, finish};
 
 /// A wheel's step changes the volume by this much.
 pub const LOUDER: i32 = 5;
@@ -89,8 +89,10 @@ pub struct Stage {
     pub lettering: Option<(Picture, Size)>,
     /// The cells its letters were asked for.
     pub lettered: Option<Size>,
-    /// The body of a bar that floats on no picture, and what it was made for.
-    pub pill: Option<(Picture, (Size, Color))>,
+    /// The body of a bar that is in no frame, and what it was made for.
+    pub pill: Option<(Picture, Pill)>,
+    /// The pixels of the small one, until there are frames with the bar in them.
+    pub small: Option<Level>,
     /// How much of the bar is there: it fades away while nobody needs it.
     pub light: f32,
     /// What was painted last, for the pointer.
@@ -154,6 +156,7 @@ impl Stage {
             lettering: None,
             lettered: None,
             pill: None,
+            small: None,
             light: 1.0,
             placed: Placed::default(),
             over: None,
@@ -729,10 +732,11 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_bar_lies_on_the_picture_or_below_it_and_never_on_its_edge() {
+    const AREA: Rect = Rect::new(3, 4, 106, 25);
+
+    fn viewer() -> Setting {
         let tones = Tones::of(&Theme::default());
-        let set = Setting {
+        Setting {
             colors: Colors::Full,
             cell: Size::new(12, 24),
             masks: None,
@@ -743,18 +747,64 @@ mod tests {
             steps: true,
             volume: 100,
             muted: false,
-        };
-        let area = Rect::new(3, 4, 106, 25);
+        }
+    }
+
+    /// A video of a minute, this wide and 1000 pixels high.
+    fn video(width: i32) -> Stage {
+        let look = Look { width: f64::from(width), height: 1000.0, rate: Some(25.0), tiles: None };
+        let mut stage = Stage::new(Format::Matroska, 0);
+        stage.look = Some(look);
+        stage.info = Some(Info { picture: Some(look), length: Some(60.0), ..Info::default() });
+        stage
+    }
+
+    #[test]
+    fn beside_the_round_ends_of_a_bar_is_the_small_picture_it_floats_on() {
+        let set = viewer();
+        // red tells how far to the right a pixel is, green how far down
+        let size = Size::new(200, 100);
+        let pixel = |n: i32| [(n % 200) as u8, (n / 200) as u8, 0, 255];
+        let level = || Level { size, bytes: (0..20_000).flat_map(pixel).collect() };
+        for (width, is_on) in [(2000, true), (400, false)] {
+            let mut stage = video(width);
+            stage.small = Some(level());
+            let Placed { picture, bar, .. } = stage.place(AREA, &set);
+            assert_eq!(picture.x < bar.x && bar.right() < picture.right(), is_on);
+            let pill = stage.pill_for(AREA, &set).unwrap();
+            let bytes = pill.paint(stage.small.as_ref());
+            let at = |x: i32, y: i32| {
+                let at = (y * pill.size.w + x) as usize * 4;
+                <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+            };
+            let Size { w, h } = pill.size;
+            let body = set.tones.body;
+            assert_eq!(at(w / 2, h / 2), [body.r(), body.g(), body.b(), 255]);
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let [red, green, _, alpha] = at(x, y);
+                assert_eq!(alpha, if is_on { 255 } else { 0 }, "{width}: at {x}, {y}");
+                if is_on {
+                    let across =
+                        f64::from((bar.x - picture.x) * 12 + x) / f64::from(picture.w * 12);
+                    let down = f64::from((bar.y - picture.y) * 24 + y) / f64::from(picture.h * 24);
+                    let is_near = |seen: u8, is: f64| (f64::from(seen) - is).abs() < 2.0;
+                    let place = (across * 200.0, down * 100.0);
+                    assert!(
+                        is_near(red, place.0) && is_near(green, place.1),
+                        "{red}, {green} at {place:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bar_lies_on_the_picture_or_below_it_and_never_on_its_edge() {
+        let set = viewer();
         let (mut on, mut below) = (0, 0);
         for width in (200..4000).step_by(40) {
-            let look =
-                Look { width: f64::from(width), height: 1000.0, rate: Some(25.0), tiles: None };
-            let mut stage = Stage::new(Format::Matroska, 0);
-            stage.look = Some(look);
-            let length = Some(60.0);
-            stage.info = Some(Info { picture: Some(look), length, ..Info::default() });
-            let Placed { picture, bar, plan, .. } = stage.place(area, &set);
-            assert!(!plan.is_empty() && bar.bottom() < area.bottom(), "{width}: {bar:?}");
+            let Placed { picture, bar, plan, .. } = video(width).place(AREA, &set);
+            assert!(!plan.is_empty() && bar.bottom() < AREA.bottom(), "{width}: {bar:?}");
             if bar.y >= picture.bottom() {
                 below += 1;
             } else {

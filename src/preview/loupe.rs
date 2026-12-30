@@ -472,7 +472,7 @@ fn draw(
 }
 
 /// The colour at `at`, between the four pixels around it. Outside of the picture there is none.
-fn sample(level: &Level, at: [f32; 2], into: &mut [u8]) {
+pub fn sample(level: &Level, at: [f32; 2], into: &mut [u8]) {
     let (wide, high) = (level.size.w, level.size.h);
     let is_out = |at: f32, side: i32| at < -0.01 || at > side as f32 + 0.01;
     if is_out(at[0], wide) || is_out(at[1], high) {
