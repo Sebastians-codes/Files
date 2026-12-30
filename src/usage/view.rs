@@ -901,7 +901,7 @@ impl<A: App> Widget<A> for UsageView {
         }
         let shown = self.slices(&colours, &lit);
         let Some(mut rings) = self.rings.take() else {
-            let (video, frames) = cx.ui.video(Size::new(dial.width, dial.height), Format::Rgba);
+            let (video, frames) = cx.ui.video(Size::new(dial.width, dial.height), Format::Bgra);
             let painter = Painter::start(frames, shown.clone(), dial);
             self.rings = Some(Rings { video, painter, shown, of });
             return;
