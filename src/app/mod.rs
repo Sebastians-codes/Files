@@ -1036,14 +1036,9 @@ impl Files {
         let page = 20;
         let grid = self.is_grid();
         let shows = self.shows;
-        let two = self.tab().other.is_some();
         match key.key {
             Key::F3 => {
                 self.toggle_two(ui);
-                return true;
-            }
-            Key::Tab | Key::BackTab if two => {
-                self.turn_half(ui);
                 return true;
             }
             _ => {}
@@ -1358,6 +1353,15 @@ impl App for Files {
         let side = ui.rect(self.panes.side);
         if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
             ui.focus(self.pane());
+        }
+        // Tab goes over to the other half from the list or the rings, before it moves the keys
+        // on as it does elsewhere
+        let in_half =
+            [Some(self.pane().into()), self.viewing.map(Into::into)].contains(&ui.focused());
+        if matches!(key.key, Key::Tab | Key::BackTab) && self.tab().other.is_some() && in_half {
+            self.turn_half(ui);
+            self.changed(ui);
+            return true;
         }
         self.rename_key(ui, key)
     }
@@ -2356,6 +2360,135 @@ mod tests {
         }
         key(&mut ui, &mut app, Key::Space);
         assert!(app.shows.big, "the folder's Space, at the first press");
+    }
+
+    fn frames(ui: &mut Ui<Files>, app: &mut Files) {
+        for _ in 0..3 {
+            ui.frame(app, &mut Vec::new());
+        }
+    }
+
+    fn click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(app, &event);
+        }
+        frames(ui, app);
+    }
+
+    /// Two halves, the right one in `box`, which holds `inner`, and in use.
+    fn two_halves(test: &str) -> (Ui<Files>, Files, PathBuf) {
+        let (mut ui, mut app, home) = window(test);
+        std::fs::write(home.join("box/inner"), "y").unwrap();
+        app.settings.ask_trash = false;
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        key(&mut ui, &mut app, Key::F3);
+        key(&mut ui, &mut app, Key::Tab);
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.open(&mut ui, home.join("box"));
+        until(&mut ui, &mut app, |app| app.listing().len() == 1);
+        frames(&mut ui, &mut app);
+        app.listing_mut().pick_all();
+        (ui, app, home)
+    }
+
+    fn other(app: &Files) -> &Tab {
+        app.tabs[app.current].other.as_deref().unwrap()
+    }
+
+    #[test]
+    fn no_key_acts_on_the_half_not_in_use() {
+        let (mut ui, mut app, home) = two_halves("app-two-keys");
+        // the other half has `note` chosen
+        key(&mut ui, &mut app, Key::Tab);
+        app.listing_mut().pick_all();
+        key(&mut ui, &mut app, Key::Tab);
+        assert_eq!(app.tab().folder.path(), home.join("box"));
+        let inner = home.join("box/inner");
+        press(&mut ui, &mut app, 'x', true);
+        assert_eq!(app.held, HashSet::from([inner.clone()]), "cut");
+        press(&mut ui, &mut app, 'r', false);
+        frames(&mut ui, &mut app);
+        typed(&mut ui, &mut app, "2");
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && !inner.exists());
+        assert!(home.join("note").exists() && home.join("box").is_dir(), "rename");
+        until(&mut ui, &mut app, |app| app.listing().len() == 1);
+        frames(&mut ui, &mut app);
+        key(&mut ui, &mut app, Key::Delete);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && app.listing().len() == 0);
+        assert!(home.join("note").exists() && home.join("box").is_dir(), "Del");
+    }
+
+    #[test]
+    fn what_is_chosen_is_copied_and_moved_to_the_other_side() {
+        let (mut ui, mut app, home) = two_halves("app-two-copy");
+        press(&mut ui, &mut app, 'C', false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+        assert!(home.join("box/inner").exists());
+        // what lands shows in the half that was not asked
+        until(&mut ui, &mut app, |app| other(app).listing.len() == 3);
+        std::fs::remove_file(home.join("inner")).unwrap();
+        press(&mut ui, &mut app, 'M', false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+        assert!(!home.join("box/inner").exists());
+    }
+
+    #[test]
+    fn a_click_takes_a_half_into_use_and_each_keeps_its_own() {
+        let (mut ui, mut app, home) = two_halves("app-two-click");
+        let [left, right] = app.panes.folder;
+        let (l, r) = (ui.rect(left), ui.rect(right));
+        assert!(l.w > 20 && r.w > 20 && l.right() < r.x, "{l:?} {r:?}");
+        // a search stays where it was made
+        press(&mut ui, &mut app, 's', false);
+        frames(&mut ui, &mut app);
+        typed(&mut ui, &mut app, "inner");
+        until(&mut ui, &mut app, found);
+        // on the empty ground of the left
+        click(&mut ui, &mut app, l.x + 3, l.bottom() - 2);
+        assert!(app.tab().find.is_none() && app.tab().folder.path() == home);
+        assert_eq!(ui.focused(), Some(left.into()));
+        assert!(other(&app).find.is_some());
+        // disk use is a view of one half
+        press(&mut ui, &mut app, '3', true);
+        frames(&mut ui, &mut app);
+        key(&mut ui, &mut app, Key::Tab);
+        assert!(app.tab().usage.is_none() && app.tab().find.is_some());
+        assert!(other(&app).usage.is_some());
+        assert!(ui.rect(right).w > 20 && ui.rect(left).w == 0, "rings in the left");
+        key(&mut ui, &mut app, Key::Tab);
+        assert!(app.tab().usage.is_some());
+        key(&mut ui, &mut app, Key::Tab);
+        // closing keeps the half in use, here the right one, and F3 gives it a partner again
+        key(&mut ui, &mut app, Key::F3);
+        frames(&mut ui, &mut app);
+        assert!(app.tab().other.is_none() && app.tab().find.is_some());
+        assert!(ui.rect(right).w > 70, "{:?}", ui.rect(right));
+        key(&mut ui, &mut app, Key::F3);
+        frames(&mut ui, &mut app);
+        assert!(ui.rect(left).w > 20 && ui.rect(right).w > 20);
+        // too narrow for two: the half in use alone, and the other comes back with the room
+        ui.resize(66, 30);
+        frames(&mut ui, &mut app);
+        assert!(ui.rect(right).w > 30 && ui.rect(left).w == 0, "{:?}", ui.rect(left));
+        ui.resize(100, 30);
+        frames(&mut ui, &mut app);
+        assert!(ui.rect(left).w > 20 && ui.rect(right).w > 20);
+    }
+
+    #[test]
+    fn new_tabs_start_with_two_when_set() {
+        let (mut ui, mut app, _) = window("app-two-set");
+        let split = settings::OPTIONS.iter().position(|option| option.name == "split").unwrap();
+        app.set(&mut ui, split, "on");
+        assert!(app.tab().other.is_some());
+        press(&mut ui, &mut app, 't', true);
+        frames(&mut ui, &mut app);
+        assert!(app.tabs.len() == 2 && app.tab().other.is_some());
+        app.set(&mut ui, split, "off");
+        assert!(app.tab().other.is_none());
     }
 
     /// The folder's and the preview's rects once all is laid out.
