@@ -1,8 +1,6 @@
 //! The window.
 
-mod details;
 mod format;
-mod grid;
 mod jobs;
 mod kind;
 mod model;
@@ -13,18 +11,19 @@ mod rows;
 mod settings_page;
 mod sidebar;
 mod thumbs;
+mod views;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Arc, OnceLock};
+use std::sync::{Arc, OnceLock, mpsc};
 
 use qxtui::Color;
 use qxtui::Point;
 use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
-use qxtui::core::{App, ContextMenu, Id, MenuItem, Styled, Ui};
+use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
 use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
 use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStrip, TabsEvent};
 
@@ -32,14 +31,13 @@ use crate::desktop::{self, drives, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types};
 use crate::read::{Folder, Look, Shown, Sort, State};
-use crate::settings::{self, Settings};
-use details::Details;
-use grid::Grid;
+use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
 use sidebar::{Item, Sidebar};
 use thumbs::Pictures;
+use views::{Mode, Pane};
 
 const SIDEBAR: i32 = 24;
 const PREVIEW: i32 = 38;
@@ -48,8 +46,6 @@ const PREVIEW: i32 = 38;
 #[derive(Clone, Copy)]
 struct Panes {
     split: Id<Split>,
-    details: Id<Details>,
-    grid: Id<Grid>,
     /// The preview beside the folder, and the one that takes the whole window.
     side: Id<Preview>,
     big: Id<Preview>,
@@ -57,7 +53,6 @@ struct Panes {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 struct Shows {
-    grid: bool,
     side: bool,
     big: bool,
 }
@@ -65,6 +60,8 @@ struct Shows {
 struct Tab {
     folder: Folder,
     listing: Listing,
+    /// How this folder is looked at.
+    view: FolderView,
     back: Vec<PathBuf>,
     forward: Vec<PathBuf>,
 }
@@ -163,6 +160,10 @@ pub struct Files {
     previewing: Option<(PathBuf, Option<(u64, i64)>)>,
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
+    folders: Folders,
+    saver: Saver,
+    /// The folder's width as last drawn.
+    width: std::cell::Cell<i32>,
 }
 
 impl Files {
@@ -192,8 +193,23 @@ impl Files {
         Folder::open(path, look.clone(), move |shown| sender.post(Msg::Rows(shown)))
     }
 
-    fn tab_on(&self, ui: &Ui<Self>, path: PathBuf, look: Look) -> Tab {
+    /// The order and filter `path` is read in, from `look` and how that folder is looked at.
+    fn look_at(&self, path: &Path, look: Look) -> (FolderView, Look) {
+        let view = self.folders.view(path, &self.settings);
+        let look = Look {
+            sort: view.sort,
+            descending: view.descending,
+            folders_first: self.settings.folders_first,
+            hidden: self.hidden,
+            ..look
+        };
+        (view, look)
+    }
+
+    fn tab_on(&self, ui: &Ui<Self>, path: PathBuf) -> Tab {
+        let (view, look) = self.look_at(&path, Look::default());
         Tab {
+            view,
             folder: Files::read(ui, path, &look),
             listing: Listing::new(look),
             back: Vec::new(),
@@ -203,8 +219,10 @@ impl Files {
 
     /// Shows `path` in the current tab.
     fn show(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        let before = Look { filter: String::new(), ..self.listing().look.clone() };
+        let (view, look) = self.look_at(&path, before);
         let tab = &mut self.tabs[self.current];
-        let look = Look { filter: String::new(), hidden: self.hidden, ..tab.listing.look.clone() };
+        tab.view = view;
         let mut listing = Listing::new(look.clone());
         // going up leaves the cursor on the folder that was left
         if let Ok(below) = tab.folder.path().strip_prefix(&path)
@@ -277,21 +295,8 @@ impl Files {
         }
     }
 
-    /// How a folder is shown before anybody has asked otherwise.
-    fn first_look(&self) -> Look {
-        let said = &self.settings;
-        Look {
-            sort: said.sort,
-            descending: said.descending,
-            folders_first: said.folders_first,
-            hidden: self.hidden,
-            filter: String::new(),
-        }
-    }
-
     fn new_tab(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
-        let look = self.first_look();
-        let tab = self.tab_on(ui, path, look);
+        let tab = self.tab_on(ui, path);
         self.tabs.insert(self.current + 1, tab);
         self.current += 1;
         self.titles(ui);
@@ -306,7 +311,72 @@ impl Files {
 
     fn sort_by(&mut self, sort: Sort) {
         let look = self.listing_mut().sort_by(sort);
-        self.tabs[self.current].folder.set_look(look);
+        let tab = &mut self.tabs[self.current];
+        (tab.view.sort, tab.view.descending) = (look.sort, look.descending);
+        tab.folder.set_look(look);
+        self.remember();
+    }
+
+    /// Keeps how the current folder is looked at.
+    fn remember(&mut self) {
+        let tab = &self.tabs[self.current];
+        self.folders.set(tab.folder.path(), tab.view, &mut self.settings);
+        self.save();
+    }
+
+    fn save(&self) {
+        self.saver.save(self.settings.clone(), self.folders.clone());
+    }
+
+    /// Has every tab show by the settings as they are now.
+    fn look_again(&mut self) {
+        for at in 0..self.tabs.len() {
+            let tab = &self.tabs[at];
+            let (view, look) = self.look_at(tab.folder.path(), tab.listing.look.clone());
+            let tab = &mut self.tabs[at];
+            if tab.view.view != view.view {
+                (tab.listing.offset, tab.listing.reveal) = (0, true);
+            }
+            (tab.view, tab.listing.look) = (view, look.clone());
+            tab.folder.set_look(look);
+        }
+    }
+
+    fn is_grid(&self) -> bool {
+        self.tab().view.view == ViewKind::Grid
+    }
+
+    /// How the folder is drawn in a pane this wide.
+    fn mode(&self, width: i32) -> Mode {
+        self.width.set(width);
+        match self.tab().view.view {
+            ViewKind::Grid => Mode::Grid(views::fitting(self.tab().view.grid_size, width)),
+            _ => Mode::Details,
+        }
+    }
+
+    fn set_view(&mut self, view: ViewKind) {
+        if self.tab().view.view == view {
+            return;
+        }
+        let tab = &mut self.tabs[self.current];
+        tab.view.view = view;
+        // the offset counts other rows now
+        (tab.listing.offset, tab.listing.reveal) = (0, true);
+        self.remember();
+    }
+
+    fn toggle_grid(&mut self) {
+        self.set_view(if self.is_grid() { ViewKind::Details } else { ViewKind::Grid });
+    }
+
+    /// One size up or down from the one that shows.
+    fn resize_grid(&mut self, by: isize) {
+        let size = views::fitting(self.tab().view.grid_size, self.width.get());
+        let listing = self.listing_mut();
+        listing.reveal = true;
+        self.tabs[self.current].view.grid_size = views::stepped(size, by);
+        self.remember();
     }
 
     fn filter(&mut self, filter: String) {
@@ -321,6 +391,8 @@ impl Files {
             tab.listing.look.hidden = self.hidden;
             tab.folder.set_look(tab.listing.look.clone());
         }
+        self.settings.hidden = self.hidden;
+        self.save();
     }
 
     fn ask_filter(&mut self, ui: &mut Ui<Self>) {
@@ -452,15 +524,7 @@ impl Files {
         let panes = self.panes;
         ui.set_collapsed(panes.split, shows.big);
         ui.set_collapsed(panes.big, !shows.big);
-        ui.set_collapsed(panes.details, shows.grid);
-        ui.set_collapsed(panes.grid, !shows.grid);
         ui.set_collapsed(panes.side, !shows.side);
-        if was.grid != shows.grid {
-            // the offset counts other rows now
-            for tab in &mut self.tabs {
-                (tab.listing.offset, tab.listing.reveal) = (0, true);
-            }
-        }
         // what is put away must not play or read on
         for (pane, shown, before) in
             [(panes.side, shows.side, was.side), (panes.big, shows.big, was.big)]
@@ -553,10 +617,10 @@ impl Files {
         let ch = if key.key == Key::Char { key.ch } else { '\0' };
         let pending = self.pending.take();
         let page = 20;
-        let (across, grid) = (self.across, self.shows.grid);
+        let (across, grid) = (self.across, self.is_grid());
         let shows = self.shows;
         if key.ctrl && matches!(ch, '1' | '2') {
-            self.set_shows(ui, Shows { grid: ch == '2', ..shows });
+            self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
             self.listing_mut().mark();
         } else if key.key == Key::Space {
@@ -627,8 +691,19 @@ impl Files {
                 Key::Char if !key.ctrl && !key.alt => match ch {
                     'j' => self.listing_mut().step(across, false),
                     'k' => self.listing_mut().step(-across, false),
-                    'v' => self.set_shows(ui, Shows { grid: !grid, ..shows }),
-                    'i' => self.set_shows(ui, Shows { side: !shows.side, ..shows }),
+                    'v' => self.toggle_grid(),
+                    // plain keys: Ctrl with them is the terminal's own size
+                    '+' | '=' if grid => self.resize_grid(1),
+                    '-' if grid => self.resize_grid(-1),
+                    'i' => {
+                        self.set_shows(ui, Shows { side: !shows.side, ..shows });
+                        self.settings.preview = if shows.side {
+                            settings::Preview::Off
+                        } else {
+                            settings::Preview::Right
+                        };
+                        self.save();
+                    }
                     'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),
@@ -873,12 +948,11 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         preview.detail = Some(detail);
         preview
     };
-    let details = ui.add(content, Details::default());
-    let grid = ui.add(content, Grid::default());
+    let folder = ui.add(content, Pane::default());
     let side = ui.add(content, preview());
     let big = ui.add(page, preview());
-    let panes = Panes { split, details, grid, side, big };
-    for id in [details.raw(), grid.raw(), big.raw()] {
+    let panes = Panes { split, side, big };
+    for id in [folder.raw(), big.raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.grow = 1.0;
         }
@@ -889,7 +963,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     for id in [side, big] {
         ui.on(id, |event| Some(Msg::Preview(event)));
     }
-    for id in [grid.raw(), big.raw()] {
+    for id in [side.raw(), big.raw()] {
         ui.set_collapsed(id, true);
     }
     let shows = Shows { side: said.preview != settings::Preview::Off, ..Shows::default() };
@@ -910,6 +984,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         places: first_places(&env),
         drives: Vec::new(),
         cut_off: Vec::new(),
+        saver: Saver::start(env.settings.clone(), ui.sender()),
+        folders: Folders::load(&env.settings),
         env,
         tabs: Vec::new(),
         current: 0,
@@ -923,13 +999,14 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         cut: false,
         hidden: said.hidden,
         settings: said,
+        width: std::cell::Cell::new(0),
         panes,
         shows,
         pictures,
         previewing: None,
         across: 1,
     };
-    let tab = files.tab_on(ui, start, files.first_look());
+    let tab = files.tab_on(ui, start);
     files.tabs.push(tab);
     files.titles(ui);
     files.status(ui);
@@ -951,6 +1028,42 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
         path.canonicalize()
     } else {
         Ok(path.components().collect())
+    }
+}
+
+/// Writes settings on a thread of its own, one after another; the last are written before the
+/// program ends.
+struct Saver {
+    send: Option<mpsc::Sender<(Settings, Folders)>>,
+    thread: Option<std::thread::JoinHandle<()>>,
+}
+
+impl Saver {
+    fn start(config: PathBuf, sender: Sender<Files>) -> Saver {
+        let (send, got) = mpsc::channel::<(Settings, Folders)>();
+        let thread = std::thread::spawn(move || {
+            for (settings, folders) in got {
+                if let Err(error) = settings.save(&config).and_then(|()| folders.save(&config)) {
+                    sender.post(Msg::Say(format!("Settings not kept: {error}")));
+                }
+            }
+        });
+        Saver { send: Some(send), thread: Some(thread) }
+    }
+
+    fn save(&self, settings: Settings, folders: Folders) {
+        if let Some(send) = &self.send {
+            let _ = send.send((settings, folders));
+        }
+    }
+}
+
+impl Drop for Saver {
+    fn drop(&mut self) {
+        self.send = None;
+        if let Some(thread) = self.thread.take() {
+            let _ = thread.join();
+        }
     }
 }
 
@@ -1008,6 +1121,7 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+    use crate::settings::GridSize;
 
     /// The window on a home of the test's own, with no terminal.
     fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
@@ -1094,6 +1208,24 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_keeps_its_grid_and_size() {
+        let (mut ui, mut app, home) = window("app-grid");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'v', false);
+        until(&mut ui, &mut app, |app| app.across > 1);
+        press(&mut ui, &mut app, '+', false);
+        assert_eq!(app.tab().view.grid_size, GridSize::Large);
+        press(&mut ui, &mut app, 'l', false);
+        until(&mut ui, &mut app, |app| app.tab().folder.path().ends_with("box"));
+        assert!(!app.is_grid());
+        drop(app);
+        let config = home.parent().unwrap().join("config/files");
+        let settings = Settings::load(&config).settings;
+        let own = Folders::load(&config).view(&home, &settings);
+        assert_eq!((own.view, own.grid_size), (ViewKind::Grid, GridSize::Large));
+    }
+
+    #[test]
     fn a_typed_path_goes_to_a_file_in_its_folder() {
         let (mut ui, mut app, home) = window("app-path");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
@@ -1121,7 +1253,12 @@ mod tests {
         let at = settings::OPTIONS.iter().position(|option| option.name == "hidden").unwrap();
         app.set(&mut ui, at, "on");
         until(&mut ui, &mut app, |app| app.listing().len() == 3);
-        assert!(Settings::load(&app.env.settings).settings.hidden);
+        let folder = app.env.settings.clone();
+        until(&mut ui, &mut app, |_| Settings::load(&folder).settings.hidden);
+        let at = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+        app.set(&mut ui, at, "grid");
+        app.changed(&mut ui);
+        until(&mut ui, &mut app, |app| app.across > 1);
         press(&mut ui, &mut app, ',', false);
         ui.frame(&mut app, &mut Vec::new());
     }

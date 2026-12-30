@@ -72,24 +72,15 @@ impl Files {
         }
         let now = self.settings.clone();
         format::set_style(now.sizes, now.dates);
-        if (before.hidden, before.sort, before.descending, before.folders_first)
-            != (now.hidden, now.sort, now.descending, now.folders_first)
-        {
-            self.hidden = now.hidden;
-            for tab in &mut self.tabs {
-                let look = &mut tab.listing.look;
-                (look.hidden, look.sort) = (now.hidden, now.sort);
-                (look.descending, look.folders_first) = (now.descending, now.folders_first);
-                tab.folder.set_look(look.clone());
-            }
+        self.hidden = now.hidden;
+        if (before.thumbnails, before.thumbnail_limit) != (now.thumbnails, now.thumbnail_limit) {
+            self.pictures.forget();
         }
+        self.look_again();
         if before.preview != now.preview {
             let side = now.preview != Preview::Off;
             self.set_shows(ui, Shows { side, ..self.shows });
         }
-        let folder = &self.env.settings;
-        if let Err(error) = std::fs::create_dir_all(folder).and_then(|()| now.save(folder)) {
-            ui.toast(format!("The setting could not be saved: {error}"));
-        }
+        self.save();
     }
 }
