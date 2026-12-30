@@ -11,6 +11,7 @@ use qxtui::{Rect, Size};
 
 use super::super::format;
 use super::super::kind::Kind;
+use super::super::model::Listing;
 use super::super::paint::{ink, row_colors};
 use super::super::place_look;
 use super::{Files, Flow, Shape, cut};
@@ -197,6 +198,12 @@ fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartStat
     let marked = PartState { current: lit, ..state };
     canvas.part(Part::Row(bg), area, marked);
     canvas.fill_rect(area, bg);
+}
+
+/// The rows the entry `at` covers: two where a line of its contents stands under its name.
+fn lines(listing: &Listing, at: usize) -> i32 {
+    let found = listing.entry(at).and_then(|entry| listing.shown.as_ref()?.hit(&entry));
+    if found.is_some_and(|hit| !hit.lines.is_empty()) { 2 } else { 1 }
 }
 
 /// What a folder that is known for something is marked with.
@@ -388,13 +395,14 @@ pub fn paint(
             let rows = (at..shown.end).take_while(joined).count();
             let state = PartState { focus: true, ..PartState::default() };
             // picked neighbours are one block, the air between them too
-            band(canvas, y(at), (rows as i32 - 1) * step + 1, true, state);
+            let tall = (rows as i32 - 1) * step + lines(listing, at + rows - 1);
+            band(canvas, y(at), tall, true, state);
             at += rows;
             continue;
         }
         if hover == Some(at) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
-            band(canvas, y(at), 1, false, state);
+            band(canvas, y(at), lines(listing, at), false, state);
         }
         at += 1;
     }

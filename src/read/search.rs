@@ -22,7 +22,7 @@ use super::stat::{lock, look_at};
 use super::tree::{Dir, Part, THREADS, Tree};
 
 /// More hits than this nobody reads: the best of them are shown and the rest counted.
-const LIMIT: usize = 1000;
+pub const LIMIT: usize = 1000;
 /// With fewer names found than this, those come too that only have the letters in this order.
 const FEW: usize = 20;
 /// Between two rounds of news while the disk is read.

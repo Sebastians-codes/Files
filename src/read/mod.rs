@@ -37,7 +37,7 @@ pub use group::{Category, Group};
 pub use lines::Line;
 pub use look::{Filter, Look, Sort};
 pub use results::Results;
-pub use search::{Found, Hit, Query, Search, Within};
+pub use search::{Found, Hit, LIMIT, Query, Search, Within};
 pub(crate) use watch::{Watch, watch as watch_folder};
 
 /// A new empty folder for one test, beside the test program in the build folder.

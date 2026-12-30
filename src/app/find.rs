@@ -13,12 +13,12 @@ use qxtui::widgets::{Container, Label, TextEvent, TextField};
 use super::model::Listing;
 use super::paint::ink;
 use super::{Files, Msg};
-use crate::read::{Found, Look, Results, Search, Sort, Within};
+use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
 
 pub struct Find {
     search: Search,
     /// Tells its news from that of an earlier search.
-    number: u64,
+    pub(super) number: u64,
     pub within: Within,
     /// What is typed.
     pub text: String,
@@ -55,6 +55,9 @@ impl Find {
     }
 }
 
+/// The fewest columns the search field keeps.
+const FIELD: i32 = 18;
+
 /// The row above the folder that a search is typed into.
 #[derive(Clone, Copy)]
 pub struct Bar {
@@ -71,6 +74,9 @@ impl Bar {
         let label = ui.add(row, Label::new(""));
         let field =
             ui.add(row, TextField::new().placeholder("name, part of it or *.jpg").grow(1.0));
+        if let Some(style) = ui.style_mut(field) {
+            style.min_width = Some(FIELD);
+        }
         ui.on(field, |event| match event {
             TextEvent::Changed(text) => Some(Msg::FindText(text.clone())),
             TextEvent::Submitted(_) => Some(Msg::FindEnter),
@@ -109,8 +115,10 @@ impl Widget<Files> for Modes {
         Flags { clickable: true, as_painted: true, ..Flags::default() }
     }
 
-    fn measure(&mut self, _: &View<'_, Files>, _: Size) -> Size {
-        let wide = WORDS.iter().map(|(word, _)| word.len() as i32 + 1).sum();
+    fn measure(&mut self, cx: &View<'_, Files>, _: Size) -> Size {
+        let sorted = cx.app.listing().look.sort != Sort::Found;
+        let shown = WORDS.iter().filter(|(_, choice)| sorted || *choice != Choice::BestFirst);
+        let wide = shown.map(|(word, _)| word.len() as i32 + 1).sum();
         Size::new(wide, 1)
     }
 
@@ -189,6 +197,7 @@ impl Files {
         }
         let tab = &mut self.tabs[self.current];
         if let Some(find) = &mut tab.find {
+            find.stale &= find.within == within;
             find.within = within;
             find.ask();
         }
@@ -218,6 +227,7 @@ impl Files {
     /// Words were typed: the search before them is over.
     pub fn find_text(&mut self, text: String) {
         if let Some(find) = &mut self.tabs[self.current].find {
+            find.stale &= find.text == text;
             find.text = text;
             find.ask();
         }
@@ -322,7 +332,10 @@ impl Files {
         }
         let shown = tab.listing.len();
         let mut said = match find.total {
-            total if total > 1000 => format!(" {shown} of {total} found"),
+            total if find.within == Within::Contents && total >= LIMIT => {
+                format!(" {shown} of the first {total} found")
+            }
+            total if total > LIMIT => format!(" {shown} of {total} found"),
             _ => format!(" {shown} found"),
         };
         if !find.done(&tab.listing) {

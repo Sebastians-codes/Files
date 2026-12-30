@@ -159,6 +159,8 @@ pub enum Msg {
     Preview(PreviewEvent),
     /// The line between the folder and the preview was moved.
     PreviewSized,
+    /// Searches by name below the open folder.
+    Search,
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
     OpenSettings,
@@ -704,6 +706,7 @@ impl Files {
                 item("New file", "a", Msg::NewFile),
                 paste,
                 MenuItem::separator(),
+                item("Search below…", "s", Msg::Search),
                 item("Group by…", "", Msg::GroupMenu(at)),
                 item("Back", "b", Msg::Back),
                 item("Settings…", ",", Msg::OpenSettings),
@@ -1163,6 +1166,7 @@ impl App for Files {
             }
             Msg::Preview(event) => self.previewed(ui, event),
             Msg::PreviewSized => self.keep_preview_size(ui),
+            Msg::Search => self.open_find(ui, Within::Names),
             Msg::Thumb(of, thumb) => {
                 let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
                 self.pictures.made(of, made);
@@ -1659,6 +1663,39 @@ mod tests {
         until(&mut ui, &mut app, |app| app.listing().len() == 1);
         key(&mut ui, &mut app, Key::Down);
         assert_eq!(app.listing().targets(), [home.join("box/late")]);
+    }
+
+    #[test]
+    fn other_words_after_a_change_do_not_keep_the_old_hits() {
+        let (mut ui, mut app, _) = window("app-find-stale");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 's', false);
+        typed(&mut ui, &mut app, "note");
+        until(&mut ui, &mut app, |app| {
+            app.listing().len() == 1 && app.tab().find.as_ref().unwrap().done(app.listing())
+        });
+        app.find_changed(&ui, &[]);
+        app.find_text("zzz".to_owned());
+        let number = app.tab().find.as_ref().unwrap().number;
+        let query = crate::read::Query { text: "zzz".to_owned(), within: Within::Names };
+        let hits = Arc::default();
+        let (total, seen, unreadable, done) = (0, 1, 0, false);
+        app.found(number, crate::read::Found { query, hits, total, seen, unreadable, done });
+        assert_eq!(app.listing().len(), 0, "the first news of the new words is taken");
+    }
+
+    #[test]
+    fn a_narrow_window_and_a_long_folder_name_leave_the_search_field_its_room() {
+        let (mut ui, mut app, home) = window("app-find-narrow");
+        let long = home.join("Quarterly reports and invoices of the whole year 2026");
+        std::fs::create_dir(&long).unwrap();
+        ui.resize(51, 20);
+        app.open(&mut ui, long);
+        app.open_find(&mut ui, Within::Names);
+        for _ in 0..3 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        assert!(ui.rect(app.bar.field).w >= 18, "{:?}", ui.rect(app.bar.field));
     }
 
     #[test]
