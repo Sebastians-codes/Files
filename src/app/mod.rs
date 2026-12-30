@@ -766,7 +766,7 @@ impl Files {
                 MenuItem::separator(),
                 item("Search below…", "s", Msg::Search),
                 item("Group by…", "", Msg::GroupMenu(at)),
-                item("Disk use", "Ctrl+3", Msg::ShowUsage(self.tab().folder.path().to_owned())),
+                item("Disk use", "", Msg::ShowUsage(self.tab().folder.path().to_owned())),
                 item("Back", "b", Msg::Back),
                 item("Settings…", ",", Msg::OpenSettings),
             ],
@@ -980,9 +980,7 @@ impl Files {
         if self.tab().usage.is_some() {
             return self.disk_key(ui, key);
         }
-        if key.ctrl && ch == '3' {
-            self.show_usage(ui, self.tab().folder.path().to_owned());
-        } else if key.ctrl && matches!(ch, '1' | '2') {
+        if key.ctrl && matches!(ch, '1' | '2') {
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
             self.listing_mut().mark();
@@ -2223,7 +2221,8 @@ mod tests {
         until(&mut ui, &mut app, |app| app.listing().len() == 1);
         ui.focus(app.panes.folder);
         q(&mut ui, &mut app, "the hits");
-        press(&mut ui, &mut app, '3', true);
+        let here = app.tab().folder.path().to_owned();
+        app.update(&mut ui, Msg::ShowUsage(here));
         ui.frame(&mut app, &mut Vec::new());
         assert!(app.tab().usage.is_some());
         q(&mut ui, &mut app, "disk use");
@@ -2375,7 +2374,7 @@ mod tests {
         std::fs::write(home.join("box/big"), vec![1; 300_000]).unwrap();
         std::fs::write(home.join("box/small"), vec![1; 5_000]).unwrap();
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        press(&mut ui, &mut app, '3', true);
+        app.update(&mut ui, Msg::ShowUsage(home.clone()));
         until(&mut ui, &mut app, |app| app.viewing.is_some());
         settle(&mut ui, &mut app);
         (ui, app, home)
@@ -2422,7 +2421,7 @@ mod tests {
     #[test]
     fn leaving_disk_use_and_coming_back_counts_once() {
         let (mut ui, mut app, home) = counted("disk_once");
-        press(&mut ui, &mut app, '3', true);
+        key(&mut ui, &mut app, Key::Escape);
         assert!(app.tab().usage.is_none());
         app.open(&mut ui, home.join("box"));
         app.show_usage(&mut ui, home.join("box"));
@@ -2480,11 +2479,11 @@ mod tests {
         let (mut ui, mut app, home) = counted("disk_saved");
         let cache = app.cache.clone();
         until(&mut ui, &mut app, |_| crate::usage::Saved::read(&cache, &home).is_some());
-        press(&mut ui, &mut app, '3', true);
+        key(&mut ui, &mut app, Key::Escape);
         app.counts.forget();
         std::fs::remove_file(home.join("box/big")).unwrap();
         std::fs::write(home.join("box/newer"), vec![1; 600_000]).unwrap();
-        press(&mut ui, &mut app, '3', true);
+        app.update(&mut ui, Msg::ShowUsage(home.clone()));
         // nothing of the new count is taken in before the next frame
         assert!(app.shows_old().is_some());
         app.settings.ask_trash = false;
