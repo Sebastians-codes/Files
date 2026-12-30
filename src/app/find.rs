@@ -7,11 +7,13 @@ use std::path::{Path, PathBuf};
 use qxtui::Size;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{Cx, Flags, Id, Styled, Ui, View, Widget, WidgetId};
+use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::{Container, Label, TextEvent, TextField};
 
 use super::model::Listing;
 use super::paint::ink;
+use super::views::excerpt;
 use super::{Files, Msg, Spot, Tab};
 use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
 
@@ -163,6 +165,38 @@ impl Widget<Files> for Modes {
     }
 
     fn pointer_left(&mut self, _: &mut Cx<'_, Files, ()>, _: WidgetId) {}
+}
+
+/// The widest a hint over a hit gets.
+const HINT: i32 = 60;
+
+/// `text` in `room` columns, losing its end.
+fn start_of(text: &str, room: i32) -> String {
+    if width::of_text(text) <= room {
+        return text.to_owned();
+    }
+    let mut used = 1;
+    let kept = text.chars().take_while(|&c| {
+        used += width::of(c);
+        used <= room
+    });
+    kept.chain(['…']).collect()
+}
+
+pub(super) fn end_of(text: &str, room: i32) -> String {
+    if width::of_text(text) <= room {
+        return text.to_owned();
+    }
+    let mut used = 1;
+    let mut from = text.len();
+    for (at, c) in text.char_indices().rev() {
+        used += width::of(c);
+        if used > room {
+            break;
+        }
+        from = at;
+    }
+    format!("…{}", &text[from..])
 }
 
 impl Files {
@@ -325,6 +359,31 @@ impl Files {
         {
             field.set_text(&text);
         }
+    }
+
+    /// Where the hit on row `at` lives and, of a search in contents, its line: what a tile
+    /// has no room for and a row of the list shows by itself.
+    pub fn hit_hint(&self, at: usize, width: i32) -> Option<String> {
+        let tab = self.tab();
+        if !self.is_grid() || tab.find.is_none() {
+            return None;
+        }
+        let shown = tab.listing.shown.as_ref()?;
+        let hit = shown.hit(&tab.listing.entry(at)?)?;
+        let room = width.clamp(16, HINT);
+        let below = hit.folder_below(shown.path());
+        let folder = if below.as_os_str().is_empty() {
+            shown.path().file_name().map_or_else(|| "/".into(), |name| name.to_string_lossy())
+        } else {
+            below.to_string_lossy()
+        };
+        let mut said = end_of(&folder, room);
+        if let Some(line) = hit.lines.first() {
+            let (head, text, from) = excerpt(line, hit.line_count);
+            said.push('\n');
+            said += &start_of(&(head + &text[from..]), room);
+        }
+        Some(said)
     }
 
     /// Goes to the folder the file under the cursor is in, with the cursor on it.

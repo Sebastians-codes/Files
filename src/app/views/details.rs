@@ -338,16 +338,9 @@ fn mark(
     }
 }
 
-/// The first line with the text, under the name: its number, and the line from a little before
-/// what was found.
-fn content(
-    canvas: &mut Canvas<'_>,
-    y: i32,
-    end: i32,
-    line: &Line,
-    count: usize,
-    (quiet, marked): (TextStyle, TextStyle),
-) {
+/// A matched line as it is shown: what stands before it, the line with no tabs, and where
+/// in it to start so that the first match is in sight.
+pub(crate) fn excerpt(line: &Line, count: usize) -> (String, String, usize) {
     // line 0 is said of the file, and is none of its lines
     let mut head = match line.number {
         0 => String::new(),
@@ -361,6 +354,20 @@ fn content(
     // the blank before the words is of no use, and a far match would be cut off
     let from = text.char_indices().rev().filter(|&(at, _)| at < first).nth(20).map_or(0, |c| c.0);
     let from = from.max(text.len() - text.trim_start().len()).min(first);
+    (head, text, from)
+}
+
+/// The first line with the text, under the name: its number, and the line from a little before
+/// what was found.
+fn content(
+    canvas: &mut Canvas<'_>,
+    y: i32,
+    end: i32,
+    line: &Line,
+    count: usize,
+    (quiet, marked): (TextStyle, TextStyle),
+) {
+    let (head, text, from) = excerpt(line, count);
     let cut = &text[from..];
     let x = 5 + canvas.text_fit(5, y, end - 5, &head, quiet);
     let wrote = canvas.text_fit(x, y, end - x, cut, quiet);

@@ -1845,10 +1845,19 @@ pub(super) mod tests {
 
     /// The window on a home of the test's own, with no terminal.
     pub(super) fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
+        window_with(test, "")
+    }
+
+    /// A window that starts with `settings` in its file.
+    fn window_with(test: &str, settings: &str) -> (Ui<Files>, Files, PathBuf) {
         let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
         let _ = std::fs::remove_dir_all(&at);
         std::fs::create_dir_all(at.join("home/box")).unwrap();
         std::fs::write(at.join("home/note"), "x").unwrap();
+        if !settings.is_empty() {
+            std::fs::create_dir_all(at.join("config/files")).unwrap();
+            std::fs::write(at.join("config/files/settings"), settings).unwrap();
+        }
         let env = Env {
             desktop: desktop::Dirs {
                 home: at.join("home"),
@@ -1987,7 +1996,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_search_in_contents_shows_the_line_and_escape_gives_the_folder_back() {
-        let (mut ui, mut app, home) = window("app-find-in");
+        let (mut ui, mut app, home) = window_with("app-find-in", "view = details\n");
         std::fs::write(home.join("box/a.txt"), "one\nhay and a Pin here\n").unwrap();
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
 
@@ -2007,12 +2016,71 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_hit_in_the_grid_tells_its_folder_and_line_under_the_pointer() {
+        let (mut ui, mut app, home) = window("app-find-hint");
+        std::fs::write(home.join("box/a.txt"), "one\nhay and a Pin here\n").unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'S', false);
+        ui.frame(&mut app, &mut Vec::new());
+        typed(&mut ui, &mut app, "pin");
+        until(&mut ui, &mut app, |app| found(app) && app.listing().len() == 1);
+        ui.frame(&mut app, &mut Vec::new());
+        let said = app.hit_hint(0, 80).unwrap();
+        assert_eq!(said, "box\n2: hay and a Pin here");
+        let pane = ui.rect(app.pane());
+        let at = (0..pane.h)
+            .flat_map(|y| (0..pane.w).map(move |x| (x, y)))
+            .find(|&(x, y)| Pane::index(&app, pane.w, x, y) == Some(0))
+            .unwrap();
+        ui.set_default_tooltip_delay(Duration::from_millis(1));
+        let motion = MouseEvent {
+            x: pane.x + at.0,
+            y: pane.y + at.1,
+            button: 3,
+            kind: MouseKind::Motion,
+            px: -1,
+            py: -1,
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        ui.dispatch_mouse(&mut app, &motion);
+        until(&mut ui, &mut app, |_| true);
+        std::thread::sleep(Duration::from_millis(5));
+        ui.frame(&mut app, &mut Vec::new());
+        ui.invalidate_all();
+        ui.frame(&mut app, &mut Vec::new());
+        let screen: Vec<String> = (0..30).map(|y| ui.screen().row_text(y)).collect();
+        assert!(screen.join("\n").contains("2: hay and a Pin here"), "{screen:#?}");
+    }
+
+    #[test]
+    fn a_long_folder_keeps_its_end_in_a_hint() {
+        assert_eq!(super::find::end_of("abcdefgh/ijkl", 8), "…gh/ijkl");
+        assert_eq!(super::find::end_of("ab/cd", 8), "ab/cd");
+    }
+
+    #[test]
+    fn a_start_without_settings_shows_the_grid_and_the_list_is_kept_where_chosen() {
+        let (mut ui, mut app, _) = window("app-start-grid");
+        // the columns are known once the listing has been laid out
+        until(&mut ui, &mut app, |app| app.tab().across > 1);
+        assert!(app.is_grid());
+        press(&mut ui, &mut app, 'v', false);
+        assert!(!app.is_grid());
+
+        let (mut ui, mut app, _) = window_with("app-start-list", "view = details\n");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(!app.is_grid() && app.tab().across == 1);
+    }
+
+    #[test]
     fn narrow_halves_still_name_their_folders() {
         let (mut ui, mut app, home) = window("app-two-narrow");
         std::fs::create_dir_all(home.join("box/quite-a-folder")).unwrap();
         app.go(&mut ui, "box/quite-a-folder");
         until(&mut ui, &mut app, |app| app.tab().folder.path().ends_with("quite-a-folder"));
-        press(&mut ui, &mut app, 'v', false);
         app.toggle_two(&mut ui);
         app.changed(&mut ui);
         ui.resize(72, 30);
@@ -2071,7 +2139,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_folder_keeps_its_grid_and_size() {
-        let (mut ui, mut app, home) = window("app-grid");
+        let (mut ui, mut app, home) = window_with("app-grid", "view = details\n");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         press(&mut ui, &mut app, 'v', false);
         until(&mut ui, &mut app, |app| app.tab().across > 1);
@@ -2150,7 +2218,7 @@ pub(super) mod tests {
 
     #[test]
     fn a_grouped_folder_heads_its_sections_and_the_keys_step_over_them() {
-        let (mut ui, mut app, home) = window("app-grouped");
+        let (mut ui, mut app, home) = window_with("app-grouped", "view = details\n");
         std::fs::write(home.join("a.png"), "x").unwrap();
         std::fs::write(home.join("b.png"), "x").unwrap();
         app.settings.group = crate::read::Group::Kind;
@@ -2695,7 +2763,7 @@ pub(super) mod tests {
 
     #[test]
     fn roomy_rows_leave_air_and_are_still_clicked() {
-        let (mut ui, mut app, _) = window("app-roomy");
+        let (mut ui, mut app, _) = window_with("app-roomy", "view = details\n");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         ui.frame(&mut app, &mut Vec::new());
         let pane = ui.rect(app.pane());
