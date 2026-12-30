@@ -91,6 +91,8 @@ pub struct Preview {
     /// Counts the jobs: what an earlier one answers is no longer wanted.
     turn: u64,
     busy: bool,
+    /// Whether the file was written while a job read it.
+    stale: bool,
     /// The same for the search, which goes on beside them.
     search: Cancel,
     search_turn: u64,
@@ -174,6 +176,7 @@ impl Preview {
             job: Cancel::default(),
             turn: 0,
             busy: false,
+            stale: false,
             search: Cancel::default(),
             search_turn: 0,
             searching: false,
@@ -198,6 +201,7 @@ impl Preview {
             return;
         }
         self.path = Some(path.to_owned());
+        self.stale = false;
         self.hurried = self.settling.is_some();
         if let Some(timer) = self.settling.take() {
             cx.ui.cancel(timer);
@@ -212,6 +216,19 @@ impl Preview {
         }
         // also what was ready is looked at again: it may have been written since
         self.look(cx);
+    }
+
+    /// For a file that was written since it was shown. What is on the screen stays until the new
+    /// content is there, a text where it was scrolled to, and a video that only got longer plays
+    /// on. It may be called at every write: a look under way is never cut short by the next.
+    pub fn look_again<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        self.stale = self.busy;
+        if !self.busy {
+            self.look(cx);
+        }
     }
 
     fn look<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
@@ -279,7 +296,7 @@ impl Preview {
     {
         self.job.cancel();
         self.turn += 1;
-        self.busy = false;
+        (self.busy, self.stale) = (false, false);
         self.leave_off_preparing();
         self.likely.clear();
         self.near.clear();
@@ -376,12 +393,70 @@ impl Preview {
                     width: thumb.size.w.into(),
                     height: thumb.size.h.into(),
                     rate: None,
+                    tiles: None,
                 });
                 let picture = small.map(|thumb| cx.ui.picture(thumb.still()));
                 Content::Media(Stage::new(format, look, picture))
             }
         };
         self.set_content(cx, content);
+        self.told(cx);
+    }
+
+    /// Puts what is new of the file in the place of what is on the screen of it.
+    fn renew<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked)
+    where
+        A::Msg: Send,
+    {
+        let before = self.facts.as_ref().map_or(0, |facts| facts.size);
+        let Looked { facts, body } = looked;
+        match (&mut self.content, body) {
+            (Content::Code(code), Body::Text { text, whole, .. }) => {
+                // a long one is there to its end already: that stays until the new end is read
+                let cut = code.whole && !whole;
+                self.facts = Some(facts);
+                if cut {
+                    code.whole = false;
+                } else {
+                    self.grown(cx, text, whole);
+                }
+            }
+            (Content::Prose(prose), Body::Prose(document)) => {
+                prose.replace(document);
+                self.facts = Some(facts);
+                self.told(cx);
+            }
+            (Content::Media(stage), Body::Media { format, small }) if stage.format == format => {
+                let plays = stage.run().map(Run::standing).is_some_and(|now| !now.over);
+                if plays && facts.size > before {
+                    let content = self.facts.take().map(|facts| facts.content);
+                    self.facts = Some(Facts { content: content.unwrap_or_default(), ..facts });
+                    return self.told(cx);
+                }
+                let old = (stage.look, stage.picture.take(), stage.fit);
+                self.place(cx, Looked { facts, body: Body::Media { format, small } });
+                if let Content::Media(stage) = &mut self.content
+                    && stage.picture.is_none()
+                {
+                    (stage.look, stage.picture, stage.fit) = old;
+                }
+            }
+            (_, body) => self.place(cx, Looked { facts, body }),
+        }
+    }
+
+    /// Takes in more of the text on the screen.
+    fn grown<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, text: Arc<Text>, whole: bool)
+    where
+        A::Msg: Send,
+    {
+        if let Content::Code(code) = &mut self.content {
+            code.grow(text);
+            code.whole = whole;
+        }
+        if self.find.is_some() {
+            self.look_for(cx);
+        }
         self.told(cx);
     }
 
@@ -394,7 +469,11 @@ impl Preview {
             (&facts.path, facts.size, facts.modified) == (&new.path, new.size, new.modified)
         };
         if !self.facts.as_ref().is_some_and(same) {
-            self.place(cx, looked);
+            if self.is_shown() {
+                self.renew(cx, looked);
+            } else {
+                self.place(cx, looked);
+            }
         }
         match &self.content {
             Content::Code(code) if !code.whole => {
@@ -979,15 +1058,10 @@ where
                 None
             }
             Answer::Rest(Ok((text, content))) => {
-                if let (Content::Code(code), Some(facts)) = (&mut self.content, &mut self.facts) {
-                    code.grow(Arc::new(text));
-                    code.whole = true;
+                if let Some(facts) = &mut self.facts {
                     facts.content = content;
                 }
-                if self.find.is_some() {
-                    self.look_for(cx);
-                }
-                self.told(cx);
+                self.grown(cx, Arc::new(text), true);
                 None
             }
             Answer::Opened(Ok(opened)) => {
@@ -1006,6 +1080,9 @@ where
         };
         if let Some(failed) = failed.filter(|failed| *failed != Failed::Cancelled) {
             self.set_content(cx, Content::Words(failed.to_string()));
+        }
+        if self.stale && !self.busy {
+            self.look_again(cx);
         }
         self.prepare(cx);
     }

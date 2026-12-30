@@ -74,8 +74,13 @@ impl Code {
         }
     }
 
-    /// The same text with more after it: what is shown and selected stays.
+    /// The text as it is by now, with more after it or changed: the lines shown stay. What is
+    /// selected and found stays only when it is still where it was.
     pub fn grow(&mut self, text: Arc<Text>) {
+        if !text.all().as_bytes().starts_with(self.text.all().as_bytes()) {
+            (self.selection, self.selecting) = (None, false);
+            self.matches.clear();
+        }
         let language = self.syntax.language().cloned();
         self.syntax = SyntaxLines::new(language, text.len());
         self.text = text;
@@ -382,6 +387,16 @@ impl Code {
     }
 }
 
+/// What stands for a control character.
+fn sign_of(control: char) -> char {
+    match control {
+        '\0'..=' ' => char::from_u32(0x2400 + u32::from(control)).unwrap_or('␦'),
+        '\x7f' => '␡',
+        // those above ASCII have no signs of their own
+        _ => '␦',
+    }
+}
+
 /// Every place `what` stands in `text`, at most `most`. Small letters stand for large ones too,
 /// as long as all of `what` is small.
 pub fn find(text: &Text, what: &str, most: usize, stop: impl Fn() -> bool) -> Vec<Match> {
@@ -514,8 +529,7 @@ impl Row<'_> {
                         if text == "\t" {
                             sign.extend(std::iter::repeat_n(' ', cluster.width as usize));
                         } else {
-                            let c = text.bytes().next().unwrap_or(0);
-                            sign.push(char::from_u32(0x2400 + u32::from(c)).unwrap_or(' '));
+                            sign.extend(text.chars().next().map(sign_of));
                         }
                         let style = self.style(canvas, look, tokens).0;
                         canvas.text(x + cluster.column - self.left, y, &sign, style);

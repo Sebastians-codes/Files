@@ -298,11 +298,15 @@ impl Run {
         self.with(|state| state.go(to.max(0.0)));
     }
 
-    /// Makes the frames anew from now on, for another room.
+    /// Makes the frames anew from now on, for another room; once it is over, when it is played
+    /// again.
     pub fn refit(&self, fit: Fit) {
         self.with(|state| {
-            if state.fit.is_some_and(|old| old != fit) && !state.over {
-                state.fit = Some(fit);
+            if state.fit.is_none_or(|old| old == fit) {
+                return;
+            }
+            state.fit = Some(fit);
+            if !state.over {
                 state.parts[VIDEO].leg = state.parts[VIDEO].leg.wrapping_add(1);
                 kill(&mut state.parts[VIDEO].decoder);
             }
@@ -445,7 +449,7 @@ impl Run {
             .spawn()
             .map_err(|error| match error.kind() {
                 io::ErrorKind::NotFound => Failed::Missing("ffmpeg"),
-                _ => Failed::Because(format!("ffmpeg: {error}")),
+                _ => Failed::Hindered(format!("ffmpeg: {error}")),
             })?;
         let out = child.stdout.take().expect("asked for a pipe");
         let (old, wanted) = {

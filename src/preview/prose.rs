@@ -74,6 +74,12 @@ impl Prose {
         }
     }
 
+    /// Another text in its place, which begins as this one did: the lines shown stay.
+    pub fn replace(&mut self, document: Document) {
+        self.document = document;
+        self.layout = None;
+    }
+
     /// Marks every place `words` stand at and goes to the first from here on; none for no
     /// words.
     pub fn find(&mut self, words: &str) {
@@ -123,12 +129,14 @@ impl Prose {
         let columns = (area.w - 4).clamp(4, WIDEST);
         self.area = area;
         if self.layout.as_ref().is_none_or(|layout| layout.width() != columns) {
-            // the same part of the text stays, as nearly as a share of it says
             let share = self.rows.percent().unwrap_or(0);
             let layout = self.document.layout(columns);
             let total = i32::try_from(layout.lines().len()).unwrap_or(i32::MAX);
             self.rows.fit(area.h, total);
-            self.rows.go((i64::from(total - area.h) * i64::from(share) / 100) as i32);
+            if self.layout.is_some() {
+                // the same part of the text stays, as nearly as a share of it says
+                self.rows.go((i64::from(total - area.h) * i64::from(share) / 100) as i32);
+            }
             self.layout = Some(layout);
             self.look();
         }

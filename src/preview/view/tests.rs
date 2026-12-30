@@ -48,7 +48,13 @@ impl Rig {
         fs::create_dir_all(&folder).unwrap();
         let types: Types = Arc::new(|path| {
             let end = path.extension().and_then(|end| end.to_str()).unwrap_or_default();
-            let types = [("md", "text/markdown"), ("png", "image/png"), ("wav", "audio/x-wav")];
+            let types = [
+                ("md", "text/markdown"),
+                ("png", "image/png"),
+                ("jpg", "image/jpeg"),
+                ("svg", "image/svg+xml"),
+                ("wav", "audio/x-wav"),
+            ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
         });
@@ -125,6 +131,11 @@ impl Rig {
         self.ui.screen().row_text(y).trim().to_owned()
     }
 
+    /// A row without the bar beside it.
+    fn words(&self, y: i32) -> String {
+        self.row(y).chars().take(50).collect::<String>().trim_end().to_owned()
+    }
+
     fn all(&self) -> String {
         (0..self.ui.size().h).map(|y| self.row(y) + "\n").collect()
     }
@@ -192,6 +203,151 @@ fn a_file_that_cannot_be_read_says_why_and_the_next_one_is_shown() {
     rig.show(&here);
     rig.settle();
     assert!(rig.all().contains("I am here"));
+}
+
+#[test]
+fn a_broken_picture_says_so() {
+    let mut rig = Rig::new("view-broken");
+    let good = rig.ffmpeg("good.png", &["color=red:s=32x20", "-frames:v", "1"]);
+    let begun = fs::read(good).unwrap()[..20].to_vec();
+    let broken: [(&str, Vec<u8>); 3] = [
+        ("cut.png", begun),
+        ("junk.jpg", [&b"\xff\xd8\xff"[..], &[0xff; 5000]].concat()),
+        ("open.svg", b"<svg xmlns='http://www.w3.org/2000/svg'><rect".to_vec()),
+    ];
+    for (name, bytes) in broken {
+        let path = rig.folder.join(name);
+        fs::write(&path, bytes).unwrap();
+        rig.show(&path);
+        rig.pass(SETTLE);
+        rig.settle();
+        assert!(rig.row(0).starts_with(name) && rig.all().contains("ffmpeg"), "{}", rig.all());
+    }
+}
+
+#[test]
+fn what_is_selected_outlives_the_rest_of_a_text_in_another_encoding() {
+    let mut rig = Rig::new("view-encoding");
+    let mut bytes = "éabcdef\n".repeat(20).into_bytes();
+    bytes.extend("plain words here\n".repeat(80_000).into_bytes());
+    bytes.extend([0xfc; 4000]);
+    let path = rig.folder.join("mixed.txt");
+    fs::write(&path, bytes).unwrap();
+    rig.show(&path);
+    rig.ui.run_held_jobs();
+    rig.frame();
+    rig.mouse(MouseKind::Press, 9, 2);
+    rig.mouse(MouseKind::Motion, 10, 3);
+    rig.mouse(MouseKind::Release, 10, 3);
+    let selected = |rig: &Rig| match &rig.widget().content {
+        Content::Code(code) => code.selected_text().map(Cow::into_owned),
+        _ => None,
+    };
+    assert!(selected(&rig).is_some_and(|text| text.contains('é')));
+    rig.settle();
+    assert!(rig.widget().facts().unwrap().content.contains(&"Windows-1252".to_owned()));
+    assert_eq!(selected(&rig), None);
+}
+
+#[test]
+fn a_file_written_again_is_shown_anew_where_one_was() {
+    let mut rig = Rig::new("view-again");
+    let lines = |to: usize| (1..=to).map(|line| format!("line {line}\n")).collect::<String>();
+    let again = |rig: &mut Rig| rig.with(|preview, cx| preview.look_again(cx));
+    let log = rig.file("log", &lines(100));
+    rig.show(&log);
+    rig.settle();
+    for _ in 0..40 {
+        rig.write("j");
+    }
+    rig.pass(Duration::from_secs(1));
+    let top = rig.words(2);
+    assert!(top.ends_with("line 41"), "{top}");
+    rig.file("log", &lines(300));
+    again(&mut rig);
+    // written once more before it was read
+    rig.ui.run_held_jobs();
+    rig.file("log", &lines(500));
+    let turn = rig.widget().turn;
+    again(&mut rig);
+    again(&mut rig);
+    assert_eq!(rig.widget().turn, turn, "a look under way is not begun anew");
+    rig.settle();
+    assert_eq!(rig.widget().facts().unwrap().content, ["500 lines"]);
+    assert_eq!(rig.words(2), top);
+    // shorter than where one was
+    rig.file("log", &lines(20));
+    again(&mut rig);
+    rig.settle();
+    rig.pass(Duration::from_secs(1));
+    assert!(rig.words(13).ends_with("line 20"), "{}", rig.all());
+
+    let prose = rig.file("prose.md", &lines(100).replace('\n', "\n\n"));
+    rig.show(&prose);
+    rig.settle();
+    for _ in 0..40 {
+        rig.write("j");
+    }
+    rig.pass(Duration::from_secs(1));
+    let top = rig.words(2);
+    assert_eq!(top, "line 21");
+    rig.file("prose.md", &lines(900).replace('\n', "\n\n"));
+    again(&mut rig);
+    rig.settle();
+    assert_eq!(rig.words(2), top);
+    assert_eq!(rig.widget().facts().unwrap().content, ["1800 lines"]);
+
+    rig.show(&log);
+    rig.settle();
+    fs::remove_file(&log).unwrap();
+    again(&mut rig);
+    rig.settle();
+    assert!(rig.all().contains("No such file"), "{}", rig.all());
+}
+
+#[test]
+fn a_long_text_written_again_keeps_its_place_until_all_of_it_is_read() {
+    let mut rig = Rig::new("view-again-long");
+    let text = "some words that make a line\n".repeat(100_000);
+    let log = rig.file("log", &text);
+    rig.show(&log);
+    rig.settle();
+    rig.write("G");
+    rig.pass(Duration::from_secs(1));
+    let bottom = rig.words(13);
+    assert!(bottom.starts_with("100000"), "{bottom}");
+    rig.file("log", &(text + "the end\n"));
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.ui.run_held_jobs();
+    rig.frame();
+    assert_eq!(rig.words(13), bottom);
+    rig.settle();
+    assert_eq!(rig.words(13), bottom);
+    assert_eq!(rig.widget().facts().unwrap().content, ["100001 lines"]);
+}
+
+#[test]
+fn a_picture_written_again_stays_until_the_new_one_is_ready() {
+    let mut rig = Rig::new("view-again-picture");
+    let picture = rig.ffmpeg("a.png", &["color=red:s=320x200", "-frames:v", "1"]);
+    let standing = |rig: &Rig| match &rig.widget().content {
+        Content::Media(stage) => {
+            (stage.picture.as_ref().map(|picture| picture.id()), stage.look.unwrap().width)
+        }
+        _ => (None, 0.0),
+    };
+    rig.show(&picture);
+    rig.settle();
+    let (old, wide) = standing(&rig);
+    assert!(old.is_some() && wide == 320.0);
+    rig.ffmpeg("a.png", &["color=blue:s=100x200", "-frames:v", "1"]);
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.ui.run_held_jobs();
+    rig.frame();
+    assert_eq!(standing(&rig), (old, 320.0));
+    rig.settle();
+    let (new, wide) = standing(&rig);
+    assert!(new.is_some() && new != old && wide == 100.0);
 }
 
 #[test]

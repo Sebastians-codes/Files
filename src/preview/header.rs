@@ -20,7 +20,12 @@ pub fn look(path: &Path, format: Format) -> Option<Look> {
     };
     let (width, height) = read(&mut BufReader::new(File::open(path).ok()?))?;
     let whole = width > 0 && height > 0;
-    whole.then(|| Look { width: f64::from(width), height: f64::from(height), rate: None })
+    whole.then(|| Look {
+        width: f64::from(width),
+        height: f64::from(height),
+        rate: None,
+        tiles: None,
+    })
 }
 
 fn take<const N: usize>(file: &mut impl Read) -> Option<[u8; N]> {

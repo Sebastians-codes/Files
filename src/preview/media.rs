@@ -14,7 +14,7 @@ use super::header;
 use super::kind::Format;
 use super::tool::{self, Failed, Limits};
 
-pub(super) const UNREADABLE: &str = "no picture in it that ffmpeg can read";
+pub(super) const UNREADABLE: &str = "ffmpeg finds nothing in it that it can show";
 
 /// What ffmpeg calls the reader of a format.
 fn demuxer(format: Format) -> &'static str {
@@ -79,6 +79,8 @@ pub struct Look {
     pub height: f64,
     /// Frames a second; `None` when it doesn't move.
     pub rate: Option<f64>,
+    /// ffmpeg's number for the tiles it is put together from, as phones store their photos.
+    pub tiles: Option<u32>,
 }
 
 fn ratio(text: &str, between: char) -> Option<f64> {
@@ -88,10 +90,15 @@ fn ratio(text: &str, between: char) -> Option<f64> {
 }
 
 pub fn probe(path: &Path, format: Format, cancel: &Cancel) -> Result<Info, Failed> {
-    match header::look(path, format) {
-        Some(look) => Ok(Info { picture: Some(look), ..Info::default() }),
-        None => ask_ffprobe(path, format, cancel),
+    if let Some(look) = header::look(path, format) {
+        return Ok(Info { picture: Some(look), ..Info::default() });
     }
+    let info = ask_ffprobe(path, format, cancel)?;
+    // it names a stream also where it can't make out what is in it
+    if info.picture.is_none() && !info.sound {
+        return Err(Failed::Because(UNREADABLE.into()));
+    }
+    Ok(info)
 }
 
 pub(super) fn ask_ffprobe(path: &Path, format: Format, cancel: &Cancel) -> Result<Info, Failed> {
@@ -101,10 +108,17 @@ pub(super) fn ask_ffprobe(path: &Path, format: Format, cancel: &Cancel) -> Resul
                    :frame_side_data=rotation\
                    :stream_tags=title,artist,album,track,date,genre\
                    :format=duration,bit_rate:format_tags=title,artist,album,track,date,genre";
+    // an older ffprobe has no groups, and refuses to answer when asked for them
+    let groups = if matches!(format, Format::Avif | Format::Heif) {
+        ":stream_group=index,type:stream_group_component=width,height\
+         :stream_group_disposition=default:stream_group_side_data=rotation"
+    } else {
+        ""
+    };
     let arguments = |command: &mut Command| {
         // a photo's turn is on its frame, not on its stream
         command.args(["-v", "error", "-read_intervals", "%+#1"]);
-        command.args(["-show_entries", entries, "-of", "default"]);
+        command.args(["-show_entries", &format!("{entries}{groups}"), "-of", "default"]);
         input(command, format, path);
     };
     let limits = Limits { bytes: 1 << 20, ..Limits::default() };
@@ -112,9 +126,38 @@ pub(super) fn ask_ffprobe(path: &Path, format: Format, cancel: &Cancel) -> Resul
     Ok(read_probe(&String::from_utf8_lossy(&said), format))
 }
 
+/// Reads the parts ffprobe writes for groups of streams: the picture that one of them is the
+/// tiles of. The streams are named in there too, and once more after them.
+fn read_tiles(groups: &str) -> Option<Look> {
+    groups.split("[STREAM_GROUP]").skip(1).find_map(|group| {
+        let group = group.split("[STREAM]").next()?;
+        let value = |key: &str| {
+            let mut values = group.lines().filter_map(|l| l.strip_prefix(key)?.strip_prefix('='));
+            values.next().map(str::trim)
+        };
+        let number = |key| value(key).and_then(|v| v.parse::<f64>().ok());
+        // the others are what belongs to the picture: how far away things are, how bright
+        if value("type") != Some("Tile Grid") || value("DISPOSITION:default") != Some("1") {
+            return None;
+        }
+        let size = (number("width")?, number("height")?);
+        let (width, height) = turned(size, number("rotation"));
+        let tiles = value("index")?.parse().ok();
+        (width >= 1.0 && height >= 1.0).then_some(Look { width, height, rate: None, tiles })
+    })
+}
+
+/// The size of a picture that is to be turned by so many degrees.
+fn turned((width, height): (f64, f64), rotation: Option<f64>) -> (f64, f64) {
+    let lies = rotation.is_some_and(|turn| (turn.abs() % 180.0 - 90.0).abs() < 1.0);
+    if lies { (height, width) } else { (width, height) }
+}
+
 /// ffprobe writes a part per stream and one for the whole file, a `key=value` a line.
 fn read_probe(said: &str, format: Format) -> Info {
-    let mut info = Info::default();
+    let (groups, said) = said.rsplit_once("[/STREAM_GROUP]").unwrap_or(("", said));
+    let mut info = Info { picture: read_tiles(groups), ..Info::default() };
+    let tiled = info.picture.is_some();
     let (mut made, mut heard) = (Vec::new(), Vec::new());
     let mut tags = Tags::default();
     for part in said.split("[/STREAM]") {
@@ -131,23 +174,21 @@ fn read_probe(said: &str, format: Format) -> Info {
                 // Ogg has them on the stream
                 tags.read(value);
             }
+            Some("video") if tiled => {}
             Some("video") => {
                 let cover = value("DISPOSITION:attached_pic") == Some("1");
                 let moves = info.picture.is_some_and(|picture| picture.rate.is_some());
-                let (Some(mut width), Some(mut height)) = (number("width"), number("height"))
-                else {
+                let (Some(mut width), Some(height)) = (number("width"), number("height")) else {
                     continue;
                 };
                 if moves || (cover && info.picture.is_some()) || width < 1.0 || height < 1.0 {
                     continue;
                 }
                 width *= value("sample_aspect_ratio").and_then(|v| ratio(v, ':')).unwrap_or(1.0);
-                if number("rotation").is_some_and(|t| (t.abs() % 180.0 - 90.0).abs() < 1.0) {
-                    std::mem::swap(&mut width, &mut height);
-                }
+                let (width, height) = turned((width, height), number("rotation"));
                 let rate = value("avg_frame_rate").and_then(|v| ratio(v, '/')).unwrap_or(25.0);
                 let rate = (!cover && moving(format)).then_some(rate);
-                info.picture = Some(Look { width, height, rate });
+                info.picture = Some(Look { width, height, rate, tiles: None });
             }
             _ => {
                 info.length = number("duration").filter(|_| moving(format) || info.sound);
@@ -255,6 +296,19 @@ pub fn fit(look: &Look, room: Size, cell: Size, limit: Option<Size>) -> Fit {
     }
 }
 
+/// The file to read and what is to be done with its picture.
+fn picture(command: &mut Command, format: Format, path: &Path, look: Option<&Look>, filter: &str) {
+    let Some(tiles) = look.and_then(|look| look.tiles) else {
+        input(command, format, path);
+        command.args(["-map", "0:v:0", "-vf", filter]);
+        return;
+    };
+    // it would turn each tile where it is; the whole picture is turned in any case
+    command.arg("-noautorotate");
+    input(command, format, path);
+    command.args(["-filter_complex", &format!("[0:g:{tiles}]{filter}")]);
+}
+
 /// ffmpeg writing frames of `fit.pixels`, four bytes a pixel, the picture in their middle: from
 /// `from` seconds on so many a second, or only one.
 pub(super) fn decoder(
@@ -280,13 +334,12 @@ pub(super) fn decoder(
         let least = (f64::from(fit.image.w), f64::from(fit.image.h));
         lighter(&mut command, format, look, least);
     }
-    input(&mut command, format, path);
     let steady = rate.map_or_else(String::new, |rate| format!("fps={rate:.4}:start_time=0,"));
     let filter = format!(
         "{steady}scale={}:{},format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black@0",
         fit.image.w, fit.image.h, fit.pixels.w, fit.pixels.h
     );
-    command.args(["-map", "0:v:0", "-vf", &filter]);
+    picture(&mut command, format, path, look, &filter);
     if rate.is_none() {
         command.args(["-frames:v", "1"]);
     }
@@ -321,7 +374,10 @@ pub fn small(
     let filter = format!(
         "scale='min(iw,{side})':'min(ih,{side})':force_original_aspect_ratio=decrease,format=rgba"
     );
-    let look = header::look(path, format);
+    let look = match format {
+        Format::Avif | Format::Heif => probe(path, format, cancel)?.picture,
+        _ => header::look(path, format),
+    };
     let shot = |from: Option<&str>| {
         let arguments = |command: &mut Command| {
             command.args(["-nostdin", "-v", "error"]);
@@ -332,8 +388,8 @@ pub fn small(
                 let shrink = (f64::from(side) / look.width.max(look.height)).min(1.0);
                 lighter(command, format, look, (look.width * shrink, look.height * shrink));
             }
-            input(command, format, path);
-            command.args(["-map", "0:v:0", "-vf", &filter, "-frames:v", "1"]);
+            picture(command, format, path, look.as_ref(), &filter);
+            command.args(["-frames:v", "1"]);
             command.args(["-f", "image2pipe", "-c:v", "png", "pipe:1"]);
         };
         let png = tool::output("ffmpeg", arguments, limits, cancel)?;
@@ -371,7 +427,59 @@ pub fn still(
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
+    use super::super::kind::Kind;
+    use super::super::thumbs::{Edge, Thumbs};
     use super::*;
+
+    /// Two tiles beside each other, red over green and blue over white, the whole to be turned
+    /// to the left.
+    const TILES: &[u8] = include_bytes!("media/tiles.avif");
+
+    #[test]
+    fn a_photo_in_tiles_is_seen_whole_and_turned() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/media-tiles");
+        _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("tiles.avif");
+        fs::write(&path, TILES).unwrap();
+        assert_eq!(Kind::of("image/avif", TILES), Kind::Picture(Format::Avif));
+
+        let never = Cancel::default();
+        let look = probe(&path, Format::Avif, &never).unwrap().picture.unwrap();
+        assert_eq!((look.width, look.height), (64.0, 128.0));
+        let fit = fit(&look, Size::new(8, 8), Size::new(8, 16), None);
+        assert_eq!(fit.pixels, Size::new(64, 128));
+        let pixels = still(&path, Format::Avif, &look, fit, 0.0, &never).unwrap();
+        // which of red, green and blue are bright there
+        let at = |x: usize, y: usize| [0, 1, 2].map(|part| pixels[(y * 64 + x) * 4 + part] > 127);
+        let quarters = [at(16, 32), at(48, 32), at(16, 96), at(48, 96)];
+        let (red, green, blue) = ([true, false, false], [false, true, false], [false, false, true]);
+        assert_eq!(quarters, [blue, [true; 3], red, green]);
+
+        let thumbs = Thumbs::new(&folder.join("cache"));
+        let small = thumbs.get(&path, "image/avif", Edge::Normal, &never).unwrap();
+        assert_eq!(small.size, Size::new(64, 128));
+    }
+
+    #[test]
+    fn tiles_that_only_belong_to_a_picture_are_not_it() {
+        let group = |index, main, size: (i32, i32)| {
+            format!(
+                "[STREAM_GROUP]\nindex={index}\ntype=Tile Grid\n[COMPONENT]\nwidth={}\n\
+                 height={}\n[/COMPONENT]\nDISPOSITION:default={main}\n[STREAM]\n\
+                 codec_type=video\nwidth=512\nheight=512\n[/STREAM]\n[/STREAM_GROUP]\n",
+                size.0, size.1
+            )
+        };
+        let tile = "[STREAM]\ncodec_type=video\nwidth=512\nheight=512\n[/STREAM]\n";
+        let look = |said: String| read_probe(&said, Format::Heif).picture.unwrap();
+        let both = look(group(0, 0, (900, 600)) + &group(1, 1, (4032, 3024)) + tile);
+        assert_eq!((both.width, both.height, both.tiles), (4032.0, 3024.0, Some(1)));
+        let whole = look(group(0, 0, (900, 600)) + tile);
+        assert_eq!((whole.width, whole.height, whole.tiles), (512.0, 512.0, None));
+    }
 
     #[test]
     fn a_video_is_seen_as_it_is_turned() {
@@ -396,7 +504,10 @@ mod tests {
                     DISPOSITION:attached_pic=1\n[/STREAM]\n\
                     [FORMAT]\nduration=200.1\nbit_rate=912345\nTAG:ARTIST=Her\n[/FORMAT]\n";
         let info = read_probe(said, Format::Flac);
-        assert_eq!(info.picture, Some(Look { width: 600.0, height: 600.0, rate: None }));
+        assert_eq!(
+            info.picture,
+            Some(Look { width: 600.0, height: 600.0, rate: None, tiles: None })
+        );
         assert_eq!((info.length, info.artist.as_deref()), (Some(200.1), Some("Her")));
         let made = ("Format", "FLAC · 912 kb/s".to_owned());
         let heard = ("Sound", "44.1 kHz · 24 bit · stereo".to_owned());
@@ -406,13 +517,13 @@ mod tests {
         let said = "[STREAM]\ncodec_type=video\nwidth=40\nheight=30\navg_frame_rate=25/1\n\
                     [/STREAM]\n[FORMAT]\nduration=0.040000\n[/FORMAT]\n";
         let info = read_probe(said, Format::Png);
-        assert_eq!(info.picture, Some(Look { width: 40.0, height: 30.0, rate: None }));
+        assert_eq!(info.picture, Some(Look { width: 40.0, height: 30.0, rate: None, tiles: None }));
         assert_eq!(info.length, None);
     }
 
     #[test]
     fn a_picture_fills_the_room_one_way_and_keeps_its_shape() {
-        let look = Look { width: 200.0, height: 100.0, rate: None };
+        let look = Look { width: 200.0, height: 100.0, rate: None, tiles: None };
         let fit = fit(&look, Size::new(40, 40), Size::new(10, 20), None);
         assert_eq!(fit.cells, Size::new(40, 10));
         assert_eq!((fit.pixels, fit.image), (Size::new(400, 200), Size::new(400, 200)));

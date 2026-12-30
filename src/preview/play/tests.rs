@@ -261,6 +261,21 @@ fn a_new_room_keeps_the_place() {
 }
 
 #[test]
+fn a_new_room_at_the_end_is_for_playing_it_again() {
+    let folder = folder("play-refit-over");
+    let source = dawn(&folder, false);
+    let run = Run::new(Some(FIT), false, 9.5, false);
+    watch(&run, &source, &folder, |shown| {
+        wait_for("the end", || run.standing().over);
+        run.refit(Fit { image: Size::new(2, 2), ..FIT });
+        // nothing is started for a picture that stands still
+        assert!(run.standing().over && run.state().parts[VIDEO].decoder.is_none());
+        run.seek(4.0);
+        wait_for("the speck", || shown() == 0.0);
+    });
+}
+
+#[test]
 fn what_is_no_video_is_said_to_be_none() {
     let folder = folder("play-broken");
     let path = folder.join("broken.mkv");
