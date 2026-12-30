@@ -16,6 +16,8 @@ pub enum Item {
         name: String,
         path: std::path::PathBuf,
         sign: Sign,
+        /// Shown where the cell is too small for the sign.
+        letter: &'static str,
         tint: Color,
         /// How full the drive is, of 100.
         full: Option<u8>,
@@ -46,7 +48,7 @@ impl Widget<Files> for Sidebar {
                 Item::Head(title) => {
                     canvas.text(1, y, title, ink(theme.dim, theme.panel_bg));
                 }
-                Item::Place { name, path, sign, tint, full } => {
+                Item::Place { name, path, sign, letter, tint, full } => {
                     let current = *path == cx.app.tab().folder.path();
                     let hover = cx.hovered() && self.hover == Some(at);
                     let colors = canvas.row_colors(current, theme.text);
@@ -60,7 +62,7 @@ impl Widget<Files> for Sidebar {
                     let tint = if current { colors.fg } else { *tint };
                     let mark = Part::Mark { sign: *sign, ink: tint, ground: colors.bg };
                     canvas.part(mark, Rect::new(2, y, 2, 1), PartState::default());
-                    canvas.text(2, y, "·", ink(tint, colors.bg));
+                    canvas.text(2, y, letter, ink(tint, colors.bg));
                     canvas.text_fit(5, y, width - 6, name, ink(colors.fg, colors.bg));
                     if let Some(full) = *full {
                         y += 1;
@@ -124,8 +126,11 @@ pub fn set_drives(items: &mut Vec<Item>, drives: Vec<(Volume, Option<Usage>)>) {
             (used.saturating_mul(100) / u.total) as u8
         });
         let name = if path.as_os_str() == "/" { "System".to_owned() } else { volume.name };
-        let sign = if volume.kind == DriveKind::Internal { Sign::Save } else { Sign::ArrowUp };
-        Some(Item::Place { name, path, sign, tint: theme.dim, full })
+        let (sign, letter) = match volume.kind {
+            DriveKind::Internal => (Sign::Save, "▤"),
+            _ => (Sign::ArrowUp, "↑"),
+        };
+        Some(Item::Place { name, path, sign, letter, tint: theme.dim, full })
     });
     let mounted: Vec<Item> = mounted.collect();
     if !mounted.is_empty() {

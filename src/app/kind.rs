@@ -91,12 +91,12 @@ impl Kind {
     /// Where the cell is too small for the sign: a character of its own for each.
     pub fn letter(self) -> &'static str {
         match self {
-            Kind::Folder => "▸",
+            Kind::Folder => "■",
             Kind::Picture => "▨",
             Kind::Video => "▶",
             Kind::Sound => "♪",
             Kind::Archive => "▣",
-            Kind::Code => "‹",
+            Kind::Code => "λ",
             Kind::Pdf => "¶",
             Kind::Text => "≡",
             Kind::Settings => "*",

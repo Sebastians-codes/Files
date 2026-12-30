@@ -543,26 +543,29 @@ impl App for Files {
 
 fn places(env: &Env) -> Vec<Item> {
     let theme = Theme::default();
-    let place = |name: String, path: PathBuf, sign: Sign, tint: Color| Item::Place {
+    type Look = (Sign, &'static str, Color);
+    let place = |name: String, path: PathBuf, (sign, letter, tint): Look| Item::Place {
         name,
         path,
         sign,
+        letter,
         tint,
         full: None,
     };
+    let folder = (Sign::Folder, "■", theme.dim);
     let mut items = vec![Item::Head("PLACES")];
     for found in desktop::places::places(&env.desktop) {
-        let (sign, tint) = match found.kind {
-            PlaceKind::Home => (Sign::Folder, theme.accent),
-            PlaceKind::Documents => (Sign::File, theme.text),
-            PlaceKind::Downloads => (Sign::ArrowDown, theme.success),
-            PlaceKind::Pictures => (Sign::Folder, theme.success),
-            PlaceKind::Music => (Sign::Bell, theme.warning),
-            PlaceKind::Videos => (Sign::Play, theme.danger),
-            _ => (Sign::Folder, theme.dim),
+        let look = match found.kind {
+            PlaceKind::Home => (Sign::Folder, "⌂", theme.accent),
+            PlaceKind::Documents => (Sign::File, "≡", theme.text),
+            PlaceKind::Downloads => (Sign::ArrowDown, "↓", theme.success),
+            PlaceKind::Pictures => (Sign::Folder, "▨", theme.success),
+            PlaceKind::Music => (Sign::Bell, "♪", theme.warning),
+            PlaceKind::Videos => (Sign::Play, "▶", theme.danger),
+            _ => folder,
         };
         let name = found.name.to_string_lossy().into_owned();
-        items.push(place(name, found.path, sign, tint));
+        items.push(place(name, found.path, look));
     }
     let bookmarks = desktop::bookmarks::load(&env.desktop).unwrap_or_default();
     for mark in bookmarks {
@@ -570,10 +573,10 @@ fn places(env: &Env) -> Vec<Item> {
         let name = mark
             .label
             .unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
-        items.push(place(name, path, Sign::Folder, theme.dim));
+        items.push(place(name, path, folder));
     }
     let trash = env.ops.data.join("Trash/files");
-    items.push(place("Trash".to_owned(), trash, Sign::Delete, theme.dim));
+    items.push(place("Trash".to_owned(), trash, (Sign::Delete, "×", theme.dim)));
     items
 }
 
