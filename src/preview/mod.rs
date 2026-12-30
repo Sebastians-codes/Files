@@ -5,8 +5,11 @@
 //! nothing here waits on a disk. [`Thumbs`] makes the small pictures of a list or a grid, for
 //! jobs of the app's; they are shared with the desktop's other programs.
 
+pub mod code;
 pub mod kind;
 pub mod media;
+pub mod scroll;
+pub mod text;
 pub mod thumbs;
 pub mod tool;
 mod view;
