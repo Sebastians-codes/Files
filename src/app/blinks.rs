@@ -1,6 +1,7 @@
 //! Films the window frame by frame while folders and files are gone through, and counts what
 //! blinks: a cell that goes empty, or back to what it was, before it is what it stays.
 
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::time::{Duration, Instant};
@@ -11,19 +12,26 @@ use qxtui::render::cell::Cell;
 use qxtui::terminal::{HeadlessHandle, HeadlessTerminal};
 
 use super::*;
+use crate::testing::{Keeper, number, pictured};
 
 const SCREEN: Size = Size::new(150, 40);
-/// The time from one frame to the next. It only goes by with the frames, so that a slow machine
-/// runs out of no limit.
-const BEAT: Duration = Duration::from_millis(4);
+/// The time from one frame to the next, less than a frame takes: pictures are made in real time,
+/// and on a slow machine too they are to be there before a limit has passed.
+const BEAT: Duration = Duration::from_millis(1);
 /// The frames without a change after which nothing more comes.
-const REST: usize = 20;
+const REST: usize = 80;
 
 struct Film {
     ui: Ui<Files>,
     app: Files,
     terminal: HeadlessHandle,
     home: PathBuf,
+    /// Where the terminal keeps pictures.
+    keeper: Option<Keeper>,
+    /// Cells and signs of folders seen so far whose picture it didn't have, each frame's counted.
+    missing: usize,
+    /// The pictures folders had for signs.
+    signs: HashSet<u32>,
 }
 
 /// The cells that blinked in one piece of film.
@@ -58,8 +66,9 @@ fn blinks(frames: &[Vec<Cell>]) -> Blinks {
 }
 
 impl Film {
-    /// A home with a folder of photos, one of folders with photos in them, and an empty one.
-    fn new(test: &str) -> Self {
+    /// A home with a folder of photos, one of folders with photos in them, and an empty one, in a
+    /// terminal that shows pictures as blocks of colour, or keeps them.
+    fn new(test: &str, keeps: bool) -> Self {
         let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
         _ = std::fs::remove_dir_all(&at);
         let home = at.join("home");
@@ -91,11 +100,14 @@ impl Film {
         let app = build(&mut ui, env, home.clone());
         let screen = HeadlessTerminal::new(SCREEN).unwrap();
         let terminal = screen.handle();
-        // one that shows pictures as blocks of colour, wherever the test runs
-        terminal.input(b"\x1bP>|foot(1.2)\x1b\\");
+        // it says who it is, so that the tests don't depend on where they run
+        let keeper = keeps.then(|| Keeper::new(screen.handle()));
+        if !keeps {
+            terminal.input(b"\x1bP>|foot(1.2)\x1b\\");
+        }
         ui.connect(screen).unwrap();
         ui.set_clock(Clock::Virtual(Duration::ZERO));
-        Self { ui, app, terminal, home }
+        Self { ui, app, terminal, home, keeper, missing: 0, signs: HashSet::new() }
     }
 
     /// What is seen from now until `done`, and until nothing changes any more after that.
@@ -106,7 +118,8 @@ impl Film {
             assert!(begun.elapsed() < Duration::from_secs(20), "no {what}:\n{}", self.words());
             self.ui.clock_mut().advance(BEAT);
             self.ui.turn(&mut self.app);
-            self.terminal.take_output();
+            self.ui.drain();
+            self.look_for_pictures();
             let now = self.ui.screen().cells();
             let same = now == frames[frames.len() - 1];
             if !same {
@@ -116,6 +129,26 @@ impl Film {
             std::thread::sleep(Duration::from_millis(1));
         }
         frames
+    }
+
+    /// Counts what the terminal can't show of this frame.
+    fn look_for_pictures(&mut self) {
+        let Some(keeper) = &mut self.keeper else {
+            self.terminal.take_output();
+            return;
+        };
+        let had = keeper.there.clone();
+        keeper.hear();
+        // what came with this frame may take the terminal until after it
+        let lacks = |id: &u32| !had.contains(id) || !keeper.there.contains(id);
+        let cells = self.ui.screen().cells();
+        self.missing += cells.iter().filter_map(pictured).filter(lacks).count();
+        // as pictures they are painted only where shapes are drawn
+        for sign in views::signs(&self.app, &self.ui) {
+            let sign = sign.map(number);
+            self.missing += usize::from(sign.is_none_or(|id| lacks(&id)));
+            self.signs.extend(sign);
+        }
     }
 
     /// Presses a key and films what comes of it, `words` at the end.
@@ -133,8 +166,13 @@ impl Film {
     /// Waits until this many small pictures are made and these folders show theirs.
     fn made(&mut self, count: usize, folders: &[&str]) {
         self.watch("small pictures", |film| {
-            let cache = film.home.with_file_name("cache/thumbnails/normal");
-            let made = std::fs::read_dir(cache).map_or(0, |all| all.flatten().count());
+            let cache = film.home.with_file_name("cache/thumbnails");
+            // of whatever size the cells ask for
+            let sizes = std::fs::read_dir(cache).into_iter().flatten().flatten();
+            let made: usize = sizes
+                .filter_map(|size| std::fs::read_dir(size.path()).ok())
+                .map(|all| all.flatten().count())
+                .sum();
             let risen = |name: &&str| {
                 film.app.peeks.held.get(&film.home.join(name)).is_some_and(|held| {
                     held.made.is_some() && held.rise == 1.0 && !held.photos.is_empty()
@@ -151,7 +189,7 @@ fn of(key: Key) -> KeyEvent {
 
 #[test]
 fn a_folder_seen_before_comes_in_one_frame() {
-    let mut film = Film::new("blinks-folders");
+    let mut film = Film::new("blinks-folders", false);
     film.app.set_shows(&mut film.ui, Shows::default());
     let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
     film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
@@ -184,7 +222,7 @@ fn a_folder_seen_before_comes_in_one_frame() {
 
 #[test]
 fn a_preview_stays_until_the_next_one_is_there() {
-    let mut film = Film::new("blinks-preview");
+    let mut film = Film::new("blinks-preview", false);
     film.app.set_shows(&mut film.ui, Shows { side: true, big: false });
     film.watch("folder", |film| film.words().contains("4 items"));
     // the size is known once the whole picture is there
@@ -205,4 +243,26 @@ fn a_preview_stays_until_the_next_one_is_there() {
     // the whole picture takes the place of the small one, and what is known of it comes then
     all.retain(|(_, blinks)| (blinks.emptied, blinks.back) != (0, 0));
     assert!(all.is_empty(), "{all:#?}");
+}
+
+#[test]
+fn a_folders_sign_stays_until_the_next_one_is_there() {
+    let mut film = Film::new("blinks-signs", true);
+    film.app.set_shows(&mut film.ui, Shows::default());
+    let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+    film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
+    film.made(4, &["a photos"]);
+    film.press(of(Key::Right), "4 items");
+    film.ui.dispatch_key(&mut film.app, &of(Key::Enter));
+    let folders = ["b trips/one", "b trips/two"];
+    // the first signs of all have none to stand in for them
+    (film.missing, film.signs) = (0, HashSet::new());
+    film.made(6, &folders);
+    // each step of the photos' way up is a picture of its own
+    assert!(film.signs.len() > 2 * folders.len(), "{} signs", film.signs.len());
+    let small = settings::OPTIONS.iter().position(|option| option.name == "grid-size").unwrap();
+    film.app.update(&mut film.ui, Msg::Set(small, "small".to_owned()));
+    film.watch("smaller signs", |_| true);
+    film.press(of(Key::Backspace), "4 items");
+    assert_eq!(film.missing, 0);
 }

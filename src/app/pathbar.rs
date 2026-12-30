@@ -10,6 +10,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
 use super::paint::ink;
+use crate::read::Within;
 use crate::settings::View as ViewKind;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -20,6 +21,7 @@ enum Act {
     Go(PathBuf),
     Grid,
     Size(isize),
+    Search,
 }
 
 #[derive(Default)]
@@ -95,9 +97,13 @@ impl Widget<Files> for PathBar {
         x = self.chip(canvas, x, "↑", Act::Up, seen.path.parent().is_some());
         x += 2;
         // how the folder shows, at the right
-        let grid = seen.view.view == ViewKind::Grid;
+        let usage = seen.usage.is_some();
+        let grid = !usage && seen.view.view == ViewKind::Grid;
         let mut right = canvas.width() - 4;
-        self.chip(canvas, right, if grid { "≡" } else { "▦" }, Act::Grid, true);
+        // from disk use the one way that is not there already is back to the folder
+        self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
+        right -= 4;
+        self.chip(canvas, right, "⌕", Act::Search, true);
         if grid {
             right -= 7;
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
@@ -139,8 +145,10 @@ impl Widget<Files> for PathBar {
             Act::Forward => cx.app.forward(&mut cx.ui),
             Act::Up => cx.app.up(&mut cx.ui),
             Act::Go(path) => cx.app.open(&mut cx.ui, path),
+            Act::Grid if cx.app.tab().usage.is_some() => cx.app.leave_usage(&mut cx.ui),
             Act::Grid => cx.app.toggle_grid(),
             Act::Size(by) => cx.app.resize_grid(by),
+            Act::Search => cx.app.open_find(&mut cx.ui, Within::Names),
         }
         cx.app.changed(&mut cx.ui);
     }

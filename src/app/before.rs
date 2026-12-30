@@ -7,13 +7,14 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::anim::AnimId;
-use qxtui::core::Ui;
+use qxtui::core::{Id, Ui};
 
 use super::model::Listing;
 use super::views::{self, Mode};
 use super::{Files, Msg};
 use crate::read::State;
 use crate::settings::FolderView;
+use crate::usage::UsageView;
 
 /// How long what was left may stay. After this the new one shows as far as it has come.
 const LONGEST: Duration = Duration::from_millis(200);
@@ -23,8 +24,13 @@ pub struct Before {
     path: PathBuf,
     listing: Listing,
     view: FolderView,
+    step: i32,
+    note: Option<String>,
     back: bool,
     forward: bool,
+    /// Its disk use, where that showed, and whether the view goes with this.
+    usage: Option<Id<UsageView>>,
+    dropped: bool,
     /// Runs since the last thing done; not yet where that is new.
     limit: Option<AnimId>,
     new: bool,
@@ -36,6 +42,10 @@ pub struct Seen<'a> {
     pub path: &'a Path,
     pub listing: &'a Listing,
     pub view: FolderView,
+    /// The rows from one line of the list to the next.
+    pub step: i32,
+    /// Its disk use, which is then painted in place of the listing.
+    pub usage: Option<Id<UsageView>>,
     /// Whether there is a folder to go back to, and one to go forward to.
     pub back: bool,
     pub forward: bool,
@@ -44,16 +54,33 @@ pub struct Seen<'a> {
 impl Files {
     pub fn seen(&self) -> Seen<'_> {
         if let Some(before) = &self.before {
-            let Before { path, listing, view, back, forward, .. } = before;
-            return Seen { path, listing, view: *view, back: *back, forward: *forward };
+            return Seen {
+                path: &before.path,
+                listing: &before.listing,
+                view: before.view,
+                step: before.step,
+                usage: before.usage,
+                back: before.back,
+                forward: before.forward,
+            };
         }
         let tab = self.tab();
         Seen {
             path: tab.folder.path(),
             listing: &tab.listing,
             view: tab.view,
+            step: self.step(),
+            usage: self.usage_view(),
             back: !tab.back.is_empty(),
             forward: !tab.forward.is_empty(),
+        }
+    }
+
+    /// What is said where there are no rows.
+    pub fn note(&self) -> Option<String> {
+        match &self.before {
+            Some(before) => before.note.clone(),
+            None => views::note(self.tab()),
         }
     }
 
@@ -63,13 +90,30 @@ impl Files {
             before.new = true;
             return;
         }
-        let Seen { path, listing, view, back, forward } = self.seen();
+        let Seen { path, listing, view, step, usage, back, forward } = self.seen();
         // nothing has shown yet
-        if listing.shown.is_none() {
+        if listing.shown.is_none() && usage.is_none() {
             return;
         }
-        let (path, listing) = (path.to_owned(), listing.clone());
-        self.before = Some(Before { path, listing, view, back, forward, limit: None, new: true });
+        self.before = Some(Before {
+            path: path.to_owned(),
+            listing: listing.clone(),
+            view,
+            step,
+            note: self.note(),
+            back,
+            forward,
+            usage,
+            dropped: false,
+            limit: None,
+            new: true,
+        });
+    }
+
+    /// Whether a view of disk use that its tab has no more use for still shows, and goes later.
+    pub fn keeps(&mut self, view: Id<UsageView>) -> bool {
+        let before = self.before.as_mut().filter(|before| before.usage == Some(view));
+        before.map(|before| before.dropped = true).is_some()
     }
 
     /// Goes over to what is to show if that is ready, else sees to what it needs.
@@ -81,8 +125,13 @@ impl Files {
                 ui.cancel(old);
             }
         }
-        // without room for it there is nothing to wait for
-        if self.arrange(ui).is_none_or(|rows| self.is_ready(rows)) {
+        // disk use and the results of a search come as they are found, and without room for the
+        // rows there is nothing to wait for
+        let tab = self.tab();
+        if tab.usage.is_some()
+            || tab.find.is_some()
+            || self.arrange(ui).is_none_or(|rows| self.is_ready(rows))
+        {
             self.go_over(ui);
         }
     }
@@ -92,6 +141,13 @@ impl Files {
             if let Some(limit) = before.limit {
                 ui.cancel(limit);
             }
+            if let Some(view) = before.usage {
+                if before.dropped {
+                    ui.remove(view);
+                }
+                // it had more room than the rows get beside the preview
+                self.listing_mut().reveal = true;
+            }
             self.titles(ui);
         }
     }
@@ -99,7 +155,9 @@ impl Files {
     /// Scrolls the current tab's folder to where it is to be, and asks for what is missing of
     /// the rows then in view. `None` while the pane has no room.
     pub fn arrange(&mut self, ui: &mut Ui<Self>) -> Option<Range<usize>> {
-        let room = ui.rect(self.panes.folder);
+        // the pane has no room of its own while disk use has it
+        let kept = self.before.as_ref().and_then(|before| before.usage);
+        let room = kept.map_or_else(|| ui.rect(self.panes.folder), |view| ui.rect(view));
         let mode = self.mode(self.tab().view, room.w);
         let flow = views::flow(self.listing(), mode, self.step(), room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
@@ -114,7 +172,10 @@ impl Files {
         }
         listing.scroll_to(&flow, room.h, offset);
         let shown = flow.shown(listing.offset, room.h);
-        self.tab().folder.in_view(shown.clone());
+        // the rows of a search are not the folder's
+        if self.tab().find.is_none() {
+            self.tab().folder.in_view(shown.clone());
+        }
         if let Mode::Grid(size) = mode {
             let cell = ui.cell_pixels();
             views::want(self, size, cell, shown.clone());

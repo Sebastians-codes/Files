@@ -4,7 +4,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{Ui, View};
+use qxtui::core::{Picture, Ui, View};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::{Color, Rect, Size};
@@ -226,6 +226,31 @@ pub fn has_pictures(app: &Files, shown: Range<usize>) -> bool {
         && shown.filter_map(|at| folder_at(app, at)).all(|(path, _)| drawn(&path))
 }
 
+/// The picture there is of a folder: its own, else that of all its kind.
+fn sign<'a>(app: &'a Files, path: &Path, size: Size, tones: Tones) -> Option<&'a Picture> {
+    let own = app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
+    if let Some((_, picture)) = own.and_then(|held| held.made.as_ref()) {
+        return Some(picture);
+    }
+    let known = app.known.get(path).copied();
+    let plain = &app.peeks.plain;
+    // until the right one is there, one of another size or in other colours
+    let like = || plain.iter().find_map(|(one, p)| p.as_ref().filter(|_| one.known == known));
+    plain.get(&Look { known, size, tones, step: 0 }).and_then(Option::as_ref).or_else(like)
+}
+
+/// The picture that each folder of the listing on the screen has for a sign.
+#[cfg(test)]
+pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
+    let seen = app.seen();
+    let super::Mode::Grid(size) = app.mode(seen.view, app.width.get()) else { return Vec::new() };
+    let (size, tones) = (pixels(size, ui.cell_pixels()), Tones::of(ui.theme()));
+    let Some(shown) = &seen.listing.shown else { return Vec::new() };
+    let entries = (0..seen.listing.len()).filter_map(|at| seen.listing.entry(at));
+    let folders = entries.filter(|entry| Kind::of(entry.kind, entry.name) == Kind::Folder);
+    folders.map(|entry| sign(app, &shown.path_of(&entry), size, tones)).collect()
+}
+
 /// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
 fn folder(
     cx: &View<'_, Files>,
@@ -235,21 +260,15 @@ fn folder(
     path: &Path,
     ground: Color,
 ) {
-    let known = cx.app.known.get(path).copied();
-    let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     if canvas.has_shapes() && cx.graphics().colors != Colors::None {
         let pixels = pixels(size, cx.graphics().cell);
-        let look = Look { known, size: pixels, tones: Tones::of(canvas.theme()), step: 0 };
-        let own = held.and_then(|held| held.made.as_ref()).map(|made| &made.1);
-        let plain = &cx.app.peeks.plain;
-        // until the right one is there, one of another size or in other colours
-        let like = || plain.iter().find_map(|(one, p)| p.as_ref().filter(|_| one.known == known));
-        let made = own.or_else(|| plain.get(&look)?.as_ref()).or_else(like);
-        if let Some(picture) = made {
+        if let Some(picture) = sign(cx.app, path, pixels, Tones::of(canvas.theme())) {
             canvas.picture(area, picture.id(), canvas.bounds(), ground);
             return;
         }
     }
+    let known = cx.app.known.get(path).copied();
+    let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     let photos = held.map_or(&[][..], |held| &held.photos[..]);
     let rise = held.map_or(1.0, |held| held.rise);
     folder_art::blocks(canvas, area, known, photos, rise, ground);

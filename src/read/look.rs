@@ -14,6 +14,8 @@ use super::key::{Keys, fold, fold_char};
 pub enum Sort {
     #[default]
     Name,
+    /// As a search gave them, the best first. A folder, which has no such order, goes by name.
+    Found,
     Extension,
     Size,
     Modified,
@@ -271,7 +273,7 @@ impl Order<'_> {
             Sort::Created => time(facts.created?),
             Sort::Owner => u64::from(facts.uid) << 32 | u64::from(facts.gid),
             Sort::Mode => facts.mode.into(),
-            Sort::Name | Sort::Extension => 0,
+            Sort::Name | Sort::Extension | Sort::Found => 0,
         })
     }
 

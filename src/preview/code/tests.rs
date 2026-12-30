@@ -63,6 +63,43 @@ fn a_long_line_is_slid_or_wrapped() {
 }
 
 #[test]
+fn what_is_wrapped_stays_under_its_beginning() {
+    let mut code = plain("    let one = two;\n -x  says a word or two\nno  gap\nplain words here");
+    code.set_wrap(true);
+    let rows = shown(&mut code, 17, 9);
+    let wanted = ["     let one =", "     two;", "  -x  says a", "      word or", "      two"];
+    assert_eq!(rows[..5], wanted);
+    assert_eq!(rows[5..], [" no  gap", " plain words", " here", ""]);
+    // the pointer finds what it is on
+    code.select_word(Point::new(6, 1));
+    assert_eq!(code.selected_text().as_deref(), Some("two"));
+    // where little room would be left it isn't kept
+    assert_eq!((hang("        deep", 14), hang("        deep", 16)), (0, 8));
+    assert_eq!(hang("", 10), 0);
+}
+
+#[test]
+fn a_text_that_several_threads_wrap_is_wrapped_as_by_one() {
+    let line = |i: usize| format!("{i} {}", "words and ".repeat(i % 40));
+    let all: String = (0..30_000).map(|i| line(i) + "\n").collect();
+    assert!(all.len() > 5 * SHARE);
+    let text = Text::new(all);
+    let starts = starts(&text, 50);
+    assert_eq!((starts.len(), starts[0]), (30_001, 0));
+    for i in 0..30_000 {
+        assert_eq!(starts[i + 1] - starts[i], 1 + breaks(text.line(i), 50).len() as u32, "{i}");
+    }
+    assert_eq!(super::starts(&Text::new(String::new()), 50), [0]);
+
+    // but not one with a line that is as long as others are whole
+    for (long, is_wrapped) in [(LONGEST as usize, true), (LONGEST as usize + 1, false)] {
+        let mut code = plain(&"x".repeat(long));
+        code.set_wrap(true);
+        assert_eq!(shown(&mut code, 23, 3)[2].is_empty(), !is_wrapped);
+    }
+}
+
+#[test]
 fn the_same_line_stays_when_the_width_changes() {
     let text: String = (0..50).map(|i| format!("{i} and some more words\n")).collect();
     let mut code = plain(&text);

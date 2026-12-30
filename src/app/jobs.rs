@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use qxtui::core::{Id, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
-use super::{Files, Msg, format, model};
+use super::{Files, Msg, disk, format, model};
 use crate::ops::{self, Answer, Conflict, Control, Event, New, Op, Progress, Side, Step, Summary};
 
 pub struct Job {
@@ -21,6 +21,8 @@ pub struct Job {
     for_all: bool,
     /// The folder whose new names are picked once it is done.
     into: Option<PathBuf>,
+    /// The folders it takes from or puts into.
+    touched: Vec<PathBuf>,
     /// A tab touched after this keeps its cursor and marks.
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
@@ -95,7 +97,9 @@ impl Files {
         self.last_job += 1;
         let id = self.last_job;
         let control = Control::default();
+        let touched = disk::touched_by(&op);
         self.jobs.push(Job {
+            touched,
             id,
             control: control.clone(),
             progress: Progress::default(),
@@ -228,21 +232,34 @@ impl Files {
         if job.permitting {
             self.permitted(ui, summary.cancelled);
         }
+        let mut touched = job.touched;
+        touched.extend(disk::touched_in(summary.record.steps()));
+        self.recount(&touched);
         let made = job.into.map(|folder| {
             let names = put_in(&folder, summary.record.steps());
             (folder, names)
         });
+        let moved: Vec<(PathBuf, PathBuf)> = summary
+            .record
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                Step::Moved { from, to } => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
         self.history.add(summary.record);
+        self.find_changed(ui, &moved);
         for tab in &mut self.tabs {
             if let Some((folder, names)) = &made
                 && tab.folder.path() == folder
                 && !names.is_empty()
-                && tab.listing.touched() < job.since
+                && tab.folder_listing().touched() < job.since
             {
-                tab.listing.seek(names.clone());
+                tab.folder_listing().seek_made(names.clone());
             }
             // where the disk doesn't tell of changes itself
-            if tab.listing.shown.as_ref().is_some_and(|shown| !shown.live) {
+            if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {
                 tab.folder.refresh();
             }
         }
@@ -347,6 +364,10 @@ impl Files {
     }
 
     pub fn paste(&mut self, ui: &mut Ui<Self>) {
+        if self.tab().find.is_some() {
+            ui.toast("Paste into a folder, not among search results");
+            return;
+        }
         if self.held.is_empty() {
             ui.toast("Nothing to paste");
             return;
@@ -364,10 +385,15 @@ impl Files {
 
     pub fn trash(&mut self, ui: &mut Ui<Self>) {
         let paths = self.listing().targets();
+        self.trash_these(ui, paths, self.settings.ask_trash);
+    }
+
+    /// Moves these to the trash, after asking if `ask` says so.
+    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, ask: bool) {
         if paths.is_empty() {
             return;
         }
-        if !self.settings.ask_trash {
+        if !ask {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
             return;
@@ -428,6 +454,10 @@ impl Files {
     }
 
     pub fn make(&mut self, ui: &mut Ui<Self>, folder: bool) {
+        if self.tab().find.is_some() {
+            ui.toast("Make it in a folder, not among search results");
+            return;
+        }
         let into = self.tab().folder.path().to_owned();
         let title = if folder { "New folder" } else { "New file (end with / for a folder)" };
         let prompt = ui.open(Prompt::new(title, "name"));

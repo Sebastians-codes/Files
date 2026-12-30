@@ -102,9 +102,11 @@ impl Files {
     }
 
     pub fn extract_here(&mut self, ui: &mut Ui<Self>) {
-        let into = self.tab().folder.path().to_owned();
+        let open = self.tab().folder.path().to_owned();
         for archive in self.archives() {
-            self.extract(ui, archive, into.clone(), None);
+            // a hit is unpacked where it lies
+            let into = archive.parent().map_or_else(|| open.clone(), Path::to_owned);
+            self.extract(ui, archive, into, None);
         }
     }
 
@@ -142,7 +144,10 @@ impl Files {
 
     pub fn ask_compress(&mut self, ui: &mut Ui<Self>) {
         let sources = self.listing().targets();
-        let folder = self.tab().folder.path().to_owned();
+        let folder = match sources.first().and_then(|first| first.parent()) {
+            Some(folder) if self.tab().find.is_some() => folder.to_owned(),
+            _ => self.tab().folder.path().to_owned(),
+        };
         let name = match sources.as_slice() {
             [] => return,
             // a folder's dot is part of its name, not an ending

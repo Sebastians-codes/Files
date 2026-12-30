@@ -8,6 +8,8 @@ pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
 
 pub use grid::STEPS;
+#[cfg(test)]
+pub use grid::signs;
 
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, PartState};
@@ -20,7 +22,7 @@ pub use grid::{draw_folders, fitting, has_pictures, resized, want};
 
 use super::model::Listing;
 use super::paint::ink;
-use super::{Files, rows};
+use super::{Files, Tab, rows};
 use crate::read::{Entry, State};
 use crate::settings::GridSize;
 
@@ -68,6 +70,28 @@ fn headings(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, flow: &Flow, offset: 
             canvas.text(wide + 3, y, &count, ink(theme.dim, theme.panel_bg));
         }
     }
+}
+
+/// What is said in place of rows, where a tab has none to show.
+pub(super) fn note(tab: &Tab) -> Option<String> {
+    if let Some(find) = &tab.find {
+        let note = match () {
+            () if tab.listing.len() > 0 => return None,
+            () if find.text.is_empty() => "Type to search below this folder",
+            () if !find.done(&tab.listing) => "Searching…",
+            () => "Nothing found",
+        };
+        return Some(note.to_owned());
+    }
+    let shown = tab.listing.shown.as_ref()?;
+    let note = match &shown.state {
+        State::Failed(error) => return Some(format!("This folder cannot be read: {error}")),
+        State::Gone => "This folder is gone",
+        State::Ready if shown.is_empty() && shown.filtered > 0 => "Nothing here has that name",
+        State::Ready if shown.is_empty() => "Empty folder",
+        _ => return None,
+    };
+    Some(note.to_owned())
 }
 
 fn cut(app: &Files, entry: &Entry<'_>) -> bool {
@@ -130,19 +154,10 @@ impl Widget<Files> for Pane {
         canvas.fill(theme.panel_bg);
         let seen = cx.app.seen();
         let (listing, mode) = (seen.listing, cx.app.mode(seen.view, canvas.width()));
-        let flow = flow(listing, mode, cx.app.step(), canvas.width());
+        let flow = flow(listing, mode, seen.step, canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
-        let said = listing.shown.as_ref().and_then(|shown| match &shown.state {
-            State::Failed(error) => Some(format!("This folder cannot be read: {error}")),
-            State::Gone => Some("This folder is gone".to_owned()),
-            State::Ready if shown.is_empty() && shown.filtered > 0 => {
-                Some("Nothing here has that name".to_owned())
-            }
-            State::Ready if shown.is_empty() => Some("Empty folder".to_owned()),
-            _ => None,
-        });
-        if let Some(said) = said {
-            canvas.text_centered(canvas.height() / 2, &said, ink(theme.dim, theme.panel_bg));
+        if let Some(note) = cx.app.note() {
+            canvas.text_centered(canvas.height() / 2, &note, ink(theme.dim, theme.panel_bg));
         }
         let head = flow.shape.head;
         let height = (canvas.height() - head).max(0);
