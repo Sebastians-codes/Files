@@ -2247,6 +2247,7 @@ pub(super) mod tests {
         app.go_to_tab(0);
         app.titles(&mut ui);
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        drawn_tab(&mut ui, &mut app, "box");
         assert_eq!(cell_of(&mut ui, &mut app, "box").1, 0, "the tab is what the pointer is on");
         paste_on(&mut ui, &mut app, &input, "box", &from.join("c"));
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
@@ -2887,6 +2888,17 @@ pub(super) mod tests {
         }
     }
 
+    /// Draws until the tab strip names `title`, which follows the folder's opening.
+    fn drawn_tab(ui: &mut Ui<Files>, app: &mut Files, title: &str) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !ui.screen().row_text(0).contains(title) {
+            assert!(Instant::now() < limit, "no tab {title}: {}", ui.screen().row_text(0));
+            ui.turn(app);
+            ui.frame(app, &mut Vec::new());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
     fn click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
         for kind in [MouseKind::Press, MouseKind::Release] {
             let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
@@ -3513,6 +3525,7 @@ pub(super) mod tests {
         app.titles(&mut ui);
         until(&mut ui, &mut app, |app| app.current == 0 && app.listing().len() == 3);
         frames(&mut ui, &mut app);
+        drawn_tab(&mut ui, &mut app, "box");
         let onto = {
             let row = ui.screen().row_text(0);
             (row[..row.rfind("box").unwrap()].chars().count() as i32, 0)
