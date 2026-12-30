@@ -22,10 +22,10 @@ use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 pub use grid::{fitting, resized};
 
 use super::model::Listing;
-use super::peek::Wish;
-use super::thumbs::Edge;
 use super::paint::ink;
+use super::peek::Wish;
 use super::{Files, rows};
+use crate::preview::Edge;
 use crate::read::{Entry, State};
 use crate::settings::GridSize;
 
@@ -157,7 +157,7 @@ impl Widget<Files> for Pane {
     }
 
     fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
-        cx.app.fit_halves_in(cx);
+        cx.app.fit_halves(&mut cx.ui);
         cx.app.look_at_side(self.right);
         self.lay(cx);
         cx.app.aside.set(false);

@@ -4,8 +4,8 @@ mod actions;
 mod disk;
 mod find;
 mod folder_art;
-mod halves;
 mod format;
+mod halves;
 mod jobs;
 mod kind;
 mod lanes;
@@ -35,7 +35,7 @@ use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
 use qxtui::terminal::pictures::{Format, Still};
-use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
+use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PosixTerminal};
 use qxtui::widgets::{
     Container, Label, Modal, Prompt, PromptEvent, Split, SplitEvent, TabStrip, TabsEvent,
 };
@@ -1357,7 +1357,7 @@ impl App for Files {
         // a window made small folds the preview away, and what is not to be seen keeps no keys
         let side = ui.rect(self.panes.side);
         if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
-            ui.focus(self.panes.folder);
+            ui.focus(self.pane());
         }
         self.rename_key(ui, key)
     }
@@ -1982,7 +1982,7 @@ mod tests {
         let (mut ui, mut app, home) = window("app-grid");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         press(&mut ui, &mut app, 'v', false);
-        until(&mut ui, &mut app, |app| app.across > 1);
+        until(&mut ui, &mut app, |app| app.tab().across > 1);
         press(&mut ui, &mut app, '+', false);
         assert_eq!(app.tab().view.grid_size, GridSize::Large);
         press(&mut ui, &mut app, 'l', false);
@@ -2028,7 +2028,7 @@ mod tests {
         let at = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
         app.set(&mut ui, at, "grid");
         app.changed(&mut ui);
-        until(&mut ui, &mut app, |app| app.across > 1);
+        until(&mut ui, &mut app, |app| app.tab().across > 1);
         press(&mut ui, &mut app, ',', false);
         ui.frame(&mut app, &mut Vec::new());
     }
@@ -2254,7 +2254,7 @@ mod tests {
         app.set(&mut ui, at, "below");
         for _ in 0..2 {
             ui.frame(&mut app, &mut Vec::new());
-            let (folder, side) = (ui.rect(app.panes.folder), ui.rect(app.panes.side));
+            let (folder, side) = (ui.rect(app.pane()), ui.rect(app.panes.side));
             assert!(side.y >= folder.y + folder.h && side.w == folder.w, "{folder:?} {side:?}");
             press(&mut ui, &mut app, 'i', false);
             ui.frame(&mut app, &mut Vec::new());
@@ -2288,7 +2288,7 @@ mod tests {
         app.set_view(ViewKind::Details);
         // an empty row of each
         click(&mut ui, &mut app, 2, 18);
-        assert_ne!(ui.focused(), Some(app.panes.folder.into()));
+        assert_ne!(ui.focused(), Some(app.pane().into()));
         q(&mut ui, &mut app, "the sidebar");
         click(&mut ui, &mut app, 49, 1);
         q(&mut ui, &mut app, "the path");
@@ -2305,11 +2305,11 @@ mod tests {
             q(&mut ui, &mut app, place);
             assert!(app.shows.side, "q leaves it standing");
             key(&mut ui, &mut app, Key::Escape);
-            assert!(app.shows.side && ui.focused() == Some(app.panes.folder.into()), "{place}");
+            assert!(app.shows.side && ui.focused() == Some(app.pane().into()), "{place}");
             ui.focus(app.panes.side);
             press(&mut ui, &mut app, 'i', false);
             ui.frame(&mut app, &mut Vec::new());
-            assert!(!app.shows.side && ui.focused() == Some(app.panes.folder.into()), "{place}");
+            assert!(!app.shows.side && ui.focused() == Some(app.pane().into()), "{place}");
         }
         for close in [Key::Char, Key::Escape] {
             key(&mut ui, &mut app, Key::Space);
@@ -2334,7 +2334,7 @@ mod tests {
         assert_eq!(app.asked_to_quit, before, "a letter where one types");
         key(&mut ui, &mut app, Key::Backspace);
         until(&mut ui, &mut app, |app| app.listing().len() == 1);
-        ui.focus(app.panes.folder);
+        ui.focus(app.pane());
         q(&mut ui, &mut app, "the hits");
         press(&mut ui, &mut app, '3', true);
         ui.frame(&mut app, &mut Vec::new());
@@ -2363,7 +2363,7 @@ mod tests {
         for _ in 0..3 {
             ui.frame(app, &mut Vec::new());
         }
-        (ui.rect(app.panes.folder), ui.rect(app.panes.side))
+        (ui.rect(app.pane()), ui.rect(app.panes.side))
     }
 
     fn drag(ui: &mut Ui<Files>, app: &mut Files, from: (i32, i32), to: (i32, i32)) {
@@ -2437,7 +2437,7 @@ mod tests {
         let (mut ui, mut app, home) = window("app-clicks");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         ui.frame(&mut app, &mut Vec::new());
-        let pane = ui.rect(app.panes.folder);
+        let pane = ui.rect(app.pane());
         // the folder "box" is the first row under the head
         let row = (pane.y..pane.y + pane.h)
             .find(|&y| Pane::index(&app, pane.w, 4, y - pane.y) == Some(0))
@@ -2470,7 +2470,7 @@ mod tests {
         let (mut ui, mut app, _) = window("app-roomy");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         ui.frame(&mut app, &mut Vec::new());
-        let pane = ui.rect(app.panes.folder);
+        let pane = ui.rect(app.pane());
         let rows = |app: &Files, at| {
             (0..pane.h).filter(|&y| Pane::index(app, pane.w, 4, y) == Some(at)).count()
         };

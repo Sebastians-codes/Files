@@ -287,8 +287,7 @@ impl Files {
     /// for the search anew.
     pub fn find_changed(&mut self, ui: &Ui<Self>, moved: &[(PathBuf, PathBuf)]) {
         self.each_half(|app, at| {
-            let Some(root) = app.tabs[at].find.as_ref().map(|_| app.tabs[at].folder.path())
-            else {
+            let Some(root) = app.tabs[at].find.as_ref().map(|_| app.tabs[at].folder.path()) else {
                 return;
             };
             let root = root.to_owned();

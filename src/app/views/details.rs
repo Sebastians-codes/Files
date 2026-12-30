@@ -12,7 +12,7 @@ use qxtui::{Rect, Size};
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::model::Listing;
-use super::super::paint::{ink, calm_colors, row_colors};
+use super::super::paint::{calm_colors, ink, row_colors};
 use super::super::place_look;
 use super::{Files, Flow, Shape, cut};
 use crate::desktop::places::PlaceKind;

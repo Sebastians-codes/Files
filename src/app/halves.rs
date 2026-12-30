@@ -4,7 +4,7 @@
 
 use std::path::PathBuf;
 
-use qxtui::core::{Cx, Id, Ui, WidgetId};
+use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::Split;
 
 use super::{Files, LEAST_BESIDE, Msg, Spot, Tab, views::Pane};
@@ -117,18 +117,6 @@ impl Files {
             ui.set_collapsed(self.panes.path[at], !both);
         }
         ui.set_collapsed(self.panes.page_path, both);
-    }
-
-    /// The same from within a pane's frame.
-    pub(super) fn fit_halves_in(&self, cx: &mut Cx<'_, Self, ()>) {
-        let tab = &self.tabs[self.current];
-        let both = tab.other.is_some() && self.both_fit(cx.ui.rect_of(self.panes.halves).w);
-        for right in [false, true] {
-            let at = usize::from(right);
-            cx.ui.set_collapsed(self.panes.column[at], !both && tab.right != right);
-            cx.ui.set_collapsed(self.panes.path[at], !both);
-        }
-        cx.ui.set_collapsed(self.panes.page_path, both);
     }
 
     /// Gives the current tab a second half on `path`, beside the one in use.

@@ -4,7 +4,7 @@ use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{Cx, Flags, Node, Styled, View, Widget};
+use qxtui::core::{Cx, Flags, Styled, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 
@@ -55,8 +55,8 @@ fn parts(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
 impl Styled for PathBar {}
 
 impl PathBar {
-    pub fn of(right: bool) -> Node<PathBar> {
-        PathBar { side: Some(right), ..PathBar::default() }.into()
+    pub fn of(right: bool) -> PathBar {
+        PathBar { side: Some(right), ..PathBar::default() }
     }
 
     fn spot(&self, x: i32) -> Option<&(i32, i32, Act)> {

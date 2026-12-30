@@ -269,7 +269,7 @@ pub fn paint(
             bg = base.mix(theme.accent, if lit { 0.22 } else { 0.1 });
         }
         if calm && lit {
-            bg = calm_colors(canvas).1;
+            bg = crate::app::paint::calm_colors(canvas).1;
         }
         // the cursor alone is a line under the name: a ground would read as selected
         let marked = lit || hovered;
