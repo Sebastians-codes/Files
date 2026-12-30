@@ -241,6 +241,7 @@ impl Files {
 
     pub fn go_over(&mut self, ui: &mut Ui<Self>) {
         let Some(before) = self.before.take() else { return };
+        self.peeks.left();
         if let Some(limit) = before.limit {
             ui.cancel(limit);
         }
