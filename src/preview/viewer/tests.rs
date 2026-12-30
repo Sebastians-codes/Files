@@ -133,19 +133,23 @@ fn a_click_stops_a_video_and_two_give_it_the_window() {
     rig.click(MIDDLE);
     assert!(!standing(&rig).unwrap().paused && rig.viewer().whole);
     rig.wait_for("all of the window", |rig| rig.stage().unwrap().placed().picture.w == 100);
-    // the first time only back into the smaller view
+    let cells = |rig: &Rig, does| {
+        let placed = rig.stage().unwrap().placed();
+        let own = rig.ui.rect(rig.viewer().preview.unwrap());
+        let cells = placed.plan.cells(does, placed.bar).unwrap();
+        Rect { x: own.x + cells.x, y: own.y + cells.y, ..cells }
+    };
+    let sign = cells(&rig, Does::Whole);
+    rig.mouse(MouseKind::Motion, 3, Point::new(sign.x + 1, sign.y));
+    rig.wait_for("what the sign is for", |rig| rig.stage().unwrap().tip.is_some());
+    // the first time only back into the smaller view, where that sign is elsewhere
     let escape = KeyEvent::of(Key::Escape);
     rig.ui.dispatch_key(&mut Window, &escape);
     rig.wait_for("the smaller view", |rig| !rig.viewer().whole);
-
-    let line = |rig: &Rig| {
-        let placed = rig.stage().unwrap().placed();
-        let own = rig.ui.rect(rig.viewer().preview.unwrap());
-        let line = placed.plan.cells(Does::Line, placed.bar).unwrap();
-        Rect { x: own.x + line.x, y: own.y + line.y, ..line }
-    };
     rig.wait_for("the bar", |rig| rig.stage().unwrap().placed().picture == small);
-    let line = line(&rig);
+    assert!(rig.stage().unwrap().tip.is_none());
+
+    let line = cells(&rig, Does::Line);
     rig.drag_to_strip(Point::new(line.x + line.w / 2, line.y));
     assert!(!standing(&rig).unwrap().paused);
     let before = at(&rig);

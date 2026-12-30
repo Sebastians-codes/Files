@@ -10,6 +10,7 @@ use qxtui::core::theme::Theme;
 
 use super::super::bar::Does;
 use super::super::blend::Laid;
+use super::super::glass::Glass;
 use super::super::loupe::{self, Level, Loupe};
 use super::super::media;
 use super::super::stage::{self, Setting, pill};
@@ -230,7 +231,7 @@ impl Preview {
         let (me, sender, part) = (cx.ui.me(), cx.ui.sender(), self.part);
         // it draws for as long as the picture is looked at
         _ = thread::Builder::new().name("loupe".into()).spawn(move || {
-            loupe.show(frames, || sender.to(me, Said::Drawn(part)));
+            loupe.show(Glass::new(frames), || sender.to(me, Said::Drawn(part)));
         });
     }
 
@@ -316,7 +317,8 @@ impl Preview {
             if let Some(fit) = stage.framed(room.area, &room.set, Some(can.video)) {
                 let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
                 stage.coming = Some((picture, fit));
-                screen = Some(Screen { frames, rate: rate.min(f64::from(can.rate.max(1))) });
+                let rate = rate.min(f64::from(can.rate.max(1)));
+                screen = Some(Screen { glass: Glass::new(frames), rate });
             }
         }
         if screen.is_none() && !has_sound {

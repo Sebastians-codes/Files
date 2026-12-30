@@ -5,14 +5,13 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 use qxtui::Size;
-use qxtui::terminal::pictures::{Frames, Wait};
+use qxtui::terminal::pictures::Wait;
 
 use super::blend::{Area, Laid, Pixels};
+use super::glass::Glass;
 
 /// How long it takes from one zoom to the next.
 const EASE: Duration = Duration::from_millis(160);
-/// How often it looks after the frame it left on the screen.
-const REST: Duration = Duration::from_millis(500);
 /// Each step makes it larger by this.
 const STEP: f32 = 1.25;
 /// Four screen pixels for one of the picture's: beyond that there is nothing more to see.
@@ -259,10 +258,9 @@ impl Loupe {
     }
 
     /// Draws it into `frames` until [`Loupe::stop`]. `seen` is called once there is something.
-    pub fn show(&self, mut frames: Frames, seen: impl FnOnce()) {
+    pub fn show(&self, mut glass: Glass, seen: impl FnOnce()) {
         let mut seen = Some(seen);
         let mut frame: Vec<u8> = Vec::new();
-        let mut made = None;
         let mut shown: Option<(Eye, Laid, Room, usize)> = None;
         loop {
             let (eye, laid, room, levels, moves) = {
@@ -274,11 +272,9 @@ impl Loupe {
                 (eye, state.laid, state.room, state.levels.clone(), eye != state.want)
             };
             let new = (eye, laid, room, levels.len());
-            if shown != Some(new) {
+            if shown != Some(new) || glass.is_outgrown() {
                 let size = room.size;
-                if made.replace(size) != Some(size) {
-                    frames.resize(size);
-                }
+                glass.resize(size);
                 frame.clear();
                 frame.resize(size.w as usize * 4 * size.h as usize, 0);
                 let mut pixels = Pixels { bytes: &mut frame, size };
@@ -288,16 +284,16 @@ impl Loupe {
                     let radius = if eye.turn.fract() == 0.0 { laid.radius } else { 0.0 };
                     Laid { picture, radius, ..laid }.paint(&mut pixels);
                 }
-                if frames.put(&frame, size.w as usize * 4) {
+                if glass.put(&frame, size.w as usize * 4) {
                     shown = Some(new);
                     if let Some(seen) = seen.take() {
                         seen();
                     }
                 }
             }
-            if shown != Some(new) || moves {
+            if shown != Some(new) || moves || glass.is_outgrown() {
                 // about as often as a screen shows something new
-                let rest = match frames.wait(Duration::from_millis(8)) {
+                let rest = match glass.wait(Duration::from_millis(8)) {
                     Wait::Over => return,
                     Wait::Hidden => 50,
                     _ => 8,
@@ -306,13 +302,13 @@ impl Loupe {
                 continue;
             }
             // here it is noticed when the terminal lost the frame it had
-            if frames.wait(Duration::ZERO) == Wait::Over {
+            if glass.wait(Duration::ZERO) == Wait::Over {
                 return;
             }
             let state = self.state();
             let same = (state.want, state.laid, state.room, state.levels.len()) == new;
-            if same && !state.over {
-                drop(self.changed.wait_timeout(state, REST));
+            if same && !state.over && !glass.is_outgrown() {
+                drop(self.changed.wait_timeout(state, glass.rest()));
             }
         }
     }

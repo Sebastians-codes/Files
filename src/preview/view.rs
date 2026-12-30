@@ -1079,6 +1079,10 @@ where
         if matches!(self.content, Content::Media(_) | Content::Pages(_)) {
             self.refit = Some(cx.ui.after(RESIZED, REFIT));
         }
+        // the signs have moved away from under a pointer that stands still
+        if let Content::Media(stage) = &mut self.content {
+            stage.left();
+        }
     }
 
     fn received(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, what: Box<dyn Any + Send>) {
