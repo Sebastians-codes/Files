@@ -150,3 +150,22 @@ fn a_picture_in_a_page_shows_also_where_the_terminal_keeps_none() {
     assert!(all.contains("████"), "{all}");
     assert!(rig.ui.pictures_can().colors == Colors::Blocks);
 }
+
+#[test]
+fn a_picture_drawn_while_the_source_shows_is_there_on_the_page() {
+    let mut rig = Rig::new("view-page-picture-aside");
+    rig.ffmpeg("red.png", &["color=c=red:s=96x96", "-frames:v", "1"]);
+    let path = put(&rig, "page.html", b"<img src=red.png alt='a red square'>");
+    rig.show(&path);
+    rig.pass(SETTLE);
+    while !matches!(rig.widget().content, Content::Book(_)) {
+        rig.ui.run_held_jobs();
+        rig.frame();
+    }
+    assert!(!rig.all().contains("████"), "drawn too early:\n{}", rig.all());
+    rig.write("s");
+    rig.settle();
+    rig.write("s");
+    rig.settle();
+    assert!(rig.all().contains("████"), "{}", rig.all());
+}

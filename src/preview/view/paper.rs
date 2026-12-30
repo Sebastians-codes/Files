@@ -291,11 +291,17 @@ impl Preview {
     where
         A::Msg: Send,
     {
-        match (read, &mut self.content) {
-            (Read::Illustration(name, picture), Content::Book(book)) => {
-                book.drawn(&name, Some(picture));
-                cx.ui.repaint();
+        let read = match read {
+            Read::Illustration(name, picture) => {
+                if let Some(book) = self.book_mut() {
+                    book.drawn(&name, Some(picture));
+                    cx.ui.repaint();
+                }
+                return;
             }
+            read => read,
+        };
+        match (read, &mut self.content) {
             (Read::Chapters(chapters), _) => {
                 if let Some(reading) = &mut self.reading {
                     reading.unread = false;

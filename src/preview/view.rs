@@ -129,6 +129,8 @@ pub struct Preview {
     content: Content,
     /// The other view of a web page: its source, or the page while that shows.
     aside: Option<Content>,
+    /// The pictures of a text that are being drawn.
+    illustrating: Vec<Cancel>,
     /// Reading the rest of a book.
     whole_read: Cancel,
     /// The file before, which is painted while there is nothing to see of this one.
@@ -272,6 +274,7 @@ impl Preview {
             facts: None,
             content: Content::None,
             aside: None,
+            illustrating: Vec::new(),
             whole_read: Cancel::default(),
             left: None,
             pictures: 0,
@@ -532,6 +535,7 @@ impl Preview {
         self.part += 1;
         self.whole_read.cancel();
         self.aside = None;
+        self.illustrating.drain(..).for_each(|drawing| drawing.cancel());
         let timers = [
             self.clock.take(),
             self.refit.take(),
@@ -816,6 +820,15 @@ impl Preview {
         });
     }
 
+    /// The book or page, also while its source shows in its place.
+    fn book_mut(&mut self) -> Option<&mut Book> {
+        let both = [Some(&mut self.content), self.aside.as_mut()];
+        both.into_iter().flatten().find_map(|content| match content {
+            Content::Book(book) => Some(&mut **book),
+            _ => None,
+        })
+    }
+
     /// Has the pictures drawn that a book shows.
     fn illustrate<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
     where
@@ -832,11 +845,14 @@ impl Preview {
         book.fit(area, cell);
         for wanted in book.wants() {
             let (source, part) = (Arc::clone(book.source()), self.part);
-            cx.ui.spawn(move |cancel| {
-                let bytes = source.picture(&wanted.name);
+            let thumbs = self.thumbs.clone();
+            self.illustrating.push(cx.ui.spawn(move |cancel| {
+                // a screen of pictures is a screen of ffmpegs: they take turns as thumbnails do
+                let turn = thumbs.turn(cancel);
+                let bytes = turn.as_ref().and_then(|_| source.picture(&wanted.name));
                 let pixels = bytes.and_then(|bytes| doc::pixels(bytes, wanted.size, cancel).ok());
                 Box::new(Said::Illustration(part, wanted.name, wanted.size, pixels))
-            });
+            }));
         }
     }
 
@@ -1461,7 +1477,7 @@ where
                         });
                     }
                     None => {
-                        if let Content::Book(book) = &mut self.content {
+                        if let Some(book) = self.book_mut() {
                             book.drawn(&name, None);
                         }
                     }

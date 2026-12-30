@@ -1,6 +1,7 @@
 //! A book or a web page, read into the blocks of text it shows: all of it, or as much as fills
 //! the first screen.
 
+use std::cell::RefCell;
 use std::collections::HashMap;
 use std::fs::{self, File};
 use std::io::Read;
@@ -24,6 +25,12 @@ const HTML: usize = 8 << 20;
 const FIRST: usize = 24 << 10;
 /// The beginning of a picture that says how large it is.
 const HEAD: usize = 256 << 10;
+/// More of its chapters' markup than any book has: one that names the same long chapter over and
+/// over is cut there.
+const MARKUP: usize = 64 << 20;
+/// Named places of a whole book, and pictures whose size is looked up.
+const NAMES: usize = 200_000;
+const PICTURES: usize = 2_000;
 /// The largest picture file that is shown.
 pub const PICTURE: usize = 32 << 20;
 
@@ -32,6 +39,26 @@ pub enum Source {
     Book(Package),
     /// A web page, and the folder it is in.
     Page(PathBuf),
+}
+
+/// The sizes of the pictures looked up so far: a text may name one a great many times, and each
+/// look reads the file.
+#[derive(Default)]
+struct Sizes(RefCell<HashMap<String, Option<Size>>>);
+
+impl Sizes {
+    fn of(&self, name: &str, look: impl FnOnce() -> Option<Size>) -> Option<Size> {
+        let mut known = self.0.borrow_mut();
+        if let Some(&size) = known.get(name) {
+            return size;
+        }
+        if known.len() == PICTURES {
+            return None;
+        }
+        let size = look();
+        known.insert(name.to_owned(), size);
+        size
+    }
 }
 
 /// A place in the text that means the same however much of it is read.
@@ -88,7 +115,9 @@ impl Doc {
         self.ids.insert(format!("{chapter}#"), Place { chapter, ..Place::default() });
         for (name, block, byte) in page.ids {
             let place = Place { chapter, block: block as u32, byte };
-            self.ids.entry(format!("{chapter}#{name}")).or_insert(place);
+            if self.ids.len() < NAMES {
+                self.ids.entry(format!("{chapter}#{name}")).or_insert(place);
+            }
         }
         self.blocks.extend(page.blocks);
         // a chapter without anything in it still has its place
@@ -111,7 +140,7 @@ impl Source {
         let Source::Book(book) = self else { return Vec::new() };
         let chapter = |(title, depth, target): &(String, usize, String)| {
             let (name, fragment) = target.split_once('#').unwrap_or((target, ""));
-            let at = book.spine.iter().position(|one| one == name)? as u32;
+            let at = book.number(name)? as u32;
             let known = doc.ids.get(&format!("{at}#{fragment}"));
             let place = known.copied().unwrap_or(Place { chapter: at, ..Place::default() });
             Some(Chapter { title: title.clone(), depth: *depth, target: place.target() })
@@ -122,45 +151,59 @@ impl Source {
     /// All the text, or from the chapter `from` on only as much as fills a screen.
     pub fn read(&self, from: u32, whole: bool, cancel: &Cancel) -> Result<Doc, Failed> {
         let mut doc = Doc { is_whole: true, ..Doc::default() };
+        let sizes = Sizes::default();
         match self {
             Source::Page(path) => {
                 let mut bytes = Vec::new();
                 File::open(path)?.take(HTML as u64).read_to_end(&mut bytes)?;
-                let page = self.page(&decoded(bytes, cancel)?, path);
+                let page = self.page(&decoded(bytes, cancel)?, path, &sizes, cancel);
                 doc.title = page.title.clone();
                 doc.add(0, page);
             }
             Source::Book(book) => {
                 let from = (from as usize).min(book.spine.len() - 1);
                 let from = if whole { 0 } else { from };
-                let mut read = 0;
+                let (mut read, mut markup) = (0, 0);
                 for at in from..book.spine.len() {
                     if cancel.is_cancelled() {
                         return Err(Failed::Cancelled);
                     }
                     let page = match book.chapter(at) {
-                        Ok(text) => self.chapter(&text, at),
+                        Ok(text) => {
+                            markup += text.len();
+                            self.chapter(&text, at, &sizes, cancel)
+                        }
                         // the rest of the book is still worth reading
                         Err(why) => {
                             let text = format!("<p><i>This chapter can't be read: {why}</i></p>");
-                            self.chapter(&text, at)
+                            self.chapter(&text, at, &sizes, cancel)
                         }
                     };
-                    read += page.blocks.iter().map(|block| block.text.len()).sum::<usize>();
+                    // one of nothing but rules fills a screen too, with no text at all
+                    read += page.blocks.iter().map(|block| block.text.len() + 1).sum::<usize>();
                     doc.add(at as u32, page);
                     if !whole && read >= FIRST {
                         doc.is_whole = from == 0 && at + 1 == book.spine.len();
                         break;
                     }
                     doc.is_whole = from == 0;
+                    if doc.blocks.len() >= html::MOST || markup >= MARKUP {
+                        let cut = "… and more, which is left out here.";
+                        doc.blocks.push(Block::new(super::flow::Kind::Words, cut));
+                        break;
+                    }
                 }
                 doc.title = book.title.clone();
             }
         }
+        // what was given up in the middle of a page is not the page
+        if cancel.is_cancelled() {
+            return Err(Failed::Cancelled);
+        }
         Ok(doc)
     }
 
-    fn chapter(&self, text: &str, at: usize) -> Page {
+    fn chapter(&self, text: &str, at: usize, sizes: &Sizes, cancel: &Cancel) -> Page {
         let Source::Book(book) = self else { return Page::default() };
         let name = &book.spine[at];
         let folder = epub::folder(name);
@@ -172,7 +215,7 @@ impl Source {
             if href.starts_with('#') {
                 to.clone_from(name);
             }
-            let number = book.spine.iter().position(|one| *one == to)?;
+            let number = book.number(&to)?;
             Some(format!("#{number}#{fragment}").into())
         };
         let picture = |source: &str| {
@@ -180,13 +223,13 @@ impl Source {
             if !book.has(&to) {
                 return None;
             }
-            let size = size(&book.bytes(&to, HEAD)?)?;
+            let size = sizes.of(&to, || size(&book.bytes(&to, HEAD)?))?;
             Some(Picture { source: to.into(), size })
         };
-        html::read(text, Around { link: &link, picture: &picture })
+        html::read(text, Around { link: &link, picture: &picture, cancel })
     }
 
-    fn page(&self, text: &str, path: &Path) -> Page {
+    fn page(&self, text: &str, path: &Path, sizes: &Sizes, cancel: &Cancel) -> Page {
         let folder = path.parent().unwrap_or(Path::new("."));
         let link = |href: &str| -> Option<Arc<str>> {
             match href.strip_prefix('#') {
@@ -196,10 +239,10 @@ impl Source {
         };
         let picture = |source: &str| {
             let name = beside(source)?;
-            let size = size(&start(&folder.join(&name), HEAD)?)?;
+            let size = sizes.of(&name, || size(&start(&folder.join(&name), HEAD)?))?;
             Some(Picture { source: name.into(), size })
         };
-        html::read(text, Around { link: &link, picture: &picture })
+        html::read(text, Around { link: &link, picture: &picture, cancel })
     }
 
     /// The bytes of a picture named by [`Picture::source`].
@@ -360,6 +403,30 @@ pub fn pixels(bytes: Vec<u8>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Fa
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::zip::tests::zipped;
+
+    #[test]
+    fn a_book_that_names_one_chapter_over_and_over_is_cut() {
+        let container = br#"<container><rootfile full-path="book.opf"/></container>"#;
+        let spine = r#"<itemref idref="c"/>"#.repeat(40);
+        let opf = format!(
+            r#"<package><manifest><item id="c" href="c.xhtml"/></manifest>
+            <spine>{spine}</spine></package>"#
+        );
+        let chapter = "<p>x</p>".repeat(100_000);
+        let bytes = zipped(&[
+            ("META-INF/container.xml", container),
+            ("book.opf", opf.as_bytes()),
+            ("c.xhtml", chapter.as_bytes()),
+        ]);
+        let path = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/repeated.epub");
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, bytes).unwrap();
+        let source = Source::open(&path, true).unwrap();
+        let doc = source.read(0, true, &Cancel::default()).unwrap();
+        assert_eq!(doc.blocks.len(), html::MOST + 1);
+        assert!(doc.blocks.last().unwrap().text.contains("left out"));
+    }
 
     #[test]
     fn only_a_picture_beside_the_page_is_its_picture() {

@@ -3,6 +3,7 @@
 
 use std::sync::Arc;
 
+use qxtui::core::Cancel;
 use qxtui::render::width;
 use qxtui::text::markdown::Attr;
 use qxtui::text::syntax::{Highlighter, TokenKind, for_name};
@@ -14,7 +15,11 @@ use super::tags::{Attributes, Tags, Token};
 
 /// A text of more blocks than this is cut there, so that one of nothing but tags doesn't fill
 /// the memory.
-const MOST: usize = 300_000;
+pub const MOST: usize = 300_000;
+/// Named places of one page or chapter.
+const NAMES: usize = 50_000;
+/// No table is shown with more columns than this, and none needs to be counted further.
+const WIDE: usize = 128;
 /// How deep lists, quotes and tables are followed into one another.
 const DEEP: usize = 64;
 /// Lists and quotes that go deeper don't move further to the right.
@@ -29,6 +34,8 @@ pub struct Around<'a> {
     pub link: &'a dyn Fn(&str) -> Option<Arc<str>>,
     /// The picture meant, if it is there.
     pub picture: &'a dyn Fn(&str) -> Option<Picture>,
+    /// Reading stops when this says so.
+    pub cancel: &'a Cancel,
 }
 
 #[derive(Debug, Default)]
@@ -47,6 +54,7 @@ pub fn read(text: &str, around: Around<'_>) -> Page {
         tags: Tags::new(text),
         is_xml,
         page: Page::default(),
+        settled: 0,
         line: Line::default(),
         open: Vec::new(),
         within: Within { lead: Arc::default(), under: Under::Text },
@@ -73,6 +81,9 @@ pub fn read(text: &str, around: Around<'_>) -> Page {
             }
             Token::Close(name) => reader.close(&name),
         }
+        if around.cancel.is_cancelled() {
+            break;
+        }
         if reader.page.blocks.len() >= MOST {
             reader.end_block();
             reader.text("… and more, which is left out here.");
@@ -92,6 +103,22 @@ struct Line {
     links: Vec<(std::ops::Range<u32>, Arc<str>)>,
     /// A blank that shows if something follows, and how it looks.
     blank: Option<Attr>,
+    /// The bytes of `text` that `column` has counted.
+    counted: usize,
+    column: usize,
+}
+
+impl Line {
+    /// The characters of the last line so far; each is counted once.
+    fn column(&mut self) -> usize {
+        let new = &self.text[self.counted..];
+        match new.rfind('\n') {
+            Some(at) => self.column = new[at + 1..].chars().count(),
+            None => self.column += new.chars().count(),
+        }
+        self.counted = self.text.len();
+        self.column
+    }
 }
 
 /// What text is in.
@@ -179,6 +206,8 @@ struct Reader<'a> {
     /// In XML `<a/>` is a whole element.
     is_xml: bool,
     page: Page,
+    /// The names of places that need no second look when nothing came of a block.
+    settled: usize,
     line: Line,
     open: Vec<Open>,
     within: Within,
@@ -302,7 +331,7 @@ impl Reader<'_> {
             _ => {}
         }
         let of = Of::new(attributes);
-        if let Some(id) = of.id {
+        if let Some(id) = of.id.filter(|_| self.page.ids.len() < NAMES) {
             let id = unescape(id).into_owned();
             self.page.ids.push((id, self.page.blocks.len(), self.line.text.len() as u32));
         }
@@ -599,8 +628,7 @@ impl Reader<'_> {
                 }
                 for (at, part) in line.split('\t').enumerate() {
                     if at > 0 {
-                        let from = self.line.text.rfind('\n').map_or(0, |at| at + 1);
-                        let column = self.line.text[from..].chars().count();
+                        let column = self.line.column();
                         self.line.text.push_str(&"    "[column % 4..]);
                     }
                     self.line.text.extend(part.chars().filter(|c| !is_unseen(*c)));
@@ -718,9 +746,11 @@ impl Reader<'_> {
             self.line = Line::default();
             // names of places in what was nothing are those of what comes next
             let next = self.page.blocks.len();
-            for id in self.page.ids.iter_mut().rev().take_while(|id| id.1 == next) {
+            let fresh = &mut self.page.ids[self.settled..];
+            for id in fresh.iter_mut().rev().take_while(|id| id.1 == next) {
                 id.2 = 0;
             }
+            self.settled = self.page.ids.len();
             return;
         }
         if kept == 0 {
@@ -825,7 +855,7 @@ impl Reader<'_> {
         {
             let column =
                 frame.taken.iter().position(|&rows| rows == 0).unwrap_or(frame.taken.len());
-            let columns = of.columns.min(100) as usize;
+            let columns = (of.columns as usize).min(WIDE.saturating_sub(column));
             if frame.taken.len() < column + columns {
                 frame.taken.resize(column + columns, 0);
             }
@@ -1046,4 +1076,33 @@ fn roman(number: i64, large: bool) -> String {
         }
     }
     if large { out.to_uppercase() } else { out }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_hostile_page_takes_no_longer_than_its_length() {
+        let cancel = Cancel::default();
+        let around = Around { link: &|_| None, picture: &|_| None, cancel: &cancel };
+        let cells = "<td colspan=100 rowspan=1000>x";
+        let begun = std::time::Instant::now();
+        for text in [
+            "<p id=a></p>".repeat(200_000),
+            format!("<pre>{}</pre>", "<b>\t</b>".repeat(200_000)),
+            format!("<table><tr>{}</table>", cells.repeat(100_000)),
+        ] {
+            read(&text, around);
+        }
+        assert!(begun.elapsed() < std::time::Duration::from_secs(20), "{:?}", begun.elapsed());
+    }
+
+    #[test]
+    fn a_tab_in_code_goes_to_the_next_stop_of_its_line() {
+        let cancel = Cancel::default();
+        let around = Around { link: &|_| None, picture: &|_| None, cancel: &cancel };
+        let page = read("<pre>a\tb<b>cd</b>\te<br>\tf\n12345\tg</pre>", around);
+        assert_eq!(page.blocks[0].text, "a   bcd e\n    f\n12345   g");
+    }
 }

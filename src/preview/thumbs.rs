@@ -97,6 +97,11 @@ impl Thumbs {
         self.turns.all
     }
 
+    /// A turn at making a picture, to be kept while one is made; none when given up meanwhile.
+    pub fn turn(&self, cancel: &Cancel) -> Option<impl Sized + '_> {
+        self.turns.take(1, cancel).ok()
+    }
+
     /// The picture of `file` if there is one that is not older than it, of `edge` or larger.
     /// Reads a small file or two: fast, but not for the frame thread.
     pub fn cached(&self, file: &Path, edge: Edge) -> Option<Thumb> {

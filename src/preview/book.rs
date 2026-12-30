@@ -702,7 +702,9 @@ impl Painter<'_> {
                     end = edge;
                 }
             };
-            for (range, _) in &block.links {
+            // only the next link's edges can end this piece
+            let next = block.links.partition_point(|(range, _)| range.end <= at);
+            if let Some((range, _)) = block.links.get(next) {
                 cut(range.start);
                 cut(range.end);
             }

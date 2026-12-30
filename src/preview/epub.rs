@@ -15,6 +15,9 @@ const CHAPTERS: usize = 5_000;
 /// Entries of the list of contents.
 const LISTED: usize = 5_000;
 const DEEP: usize = 16;
+/// The bytes of an entry's title, and of a path inside a book: longer ones are none.
+const LABEL: usize = 500;
+const PATH: usize = 4096;
 
 pub struct Package {
     zip: Zip,
@@ -22,6 +25,8 @@ pub struct Package {
     pub author: String,
     /// The entries of the chapters, in reading order.
     pub spine: Vec<String>,
+    /// Where each entry first stands in `spine`: a book may have a great many links.
+    numbers: HashMap<String, usize>,
     /// The list of contents: title, how deep, and where to as `entry#fragment`.
     pub toc: Vec<(String, usize, String)>,
 }
@@ -34,6 +39,12 @@ fn attribute(attributes: Attributes<'_>, wanted: &str) -> Option<String> {
 /// The words of the text, with single blanks.
 fn words(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Adds to a title as far as one goes: it is copied for every entry that has it.
+fn add(title: &mut String, said: &str) {
+    let room = LABEL.saturating_sub(title.len());
+    title.push_str(&said[..said.floor_char_boundary(room)]);
 }
 
 /// The folder of an entry, with its `/`.
@@ -67,7 +78,8 @@ pub fn unpercent(text: &str) -> String {
 pub fn resolve(base: &str, href: &str) -> Option<(String, String)> {
     let (path, fragment) = href.split_once('#').unwrap_or((href, ""));
     let scheme = path.split('/').next().is_some_and(|first| first.contains(':'));
-    if scheme || path.starts_with("//") {
+    // every entry of a book may be seen from the same folder, so that one is no longer either
+    if scheme || path.starts_with("//") || base.len() + path.len() > PATH {
         return None;
     }
     let path = unpercent(path.split('?').next().unwrap_or(path));
@@ -149,7 +161,11 @@ impl Package {
         if spine.is_empty() {
             return Err(Wrong::Damaged);
         }
-        if locked(&zip, &spine) {
+        let mut numbers = HashMap::new();
+        for (at, name) in spine.iter().enumerate() {
+            numbers.entry(name.clone()).or_insert(at);
+        }
+        if locked(&zip, &numbers) {
             return Err(Wrong::Locked);
         }
         let mut toc = Vec::new();
@@ -164,7 +180,12 @@ impl Package {
         {
             toc = read_ncx(&said, &ncx.name);
         }
-        Ok(Self { zip, title, author, spine, toc })
+        Ok(Self { zip, title, author, spine, numbers, toc })
+    }
+
+    /// The number of the chapter that is this entry.
+    pub fn number(&self, name: &str) -> Option<usize> {
+        self.numbers.get(name).copied()
     }
 
     /// The text of the chapter with this number.
@@ -193,14 +214,14 @@ fn text(zip: &Zip, name: &str) -> Result<String, Wrong> {
 }
 
 /// Whether chapters are encrypted: fonts alone often are, and the book is still readable.
-fn locked(zip: &Zip, spine: &[String]) -> bool {
+fn locked(zip: &Zip, chapters: &HashMap<String, usize>) -> bool {
     let Ok(said) = text(zip, "META-INF/encryption.xml") else { return false };
     let tags = Tags::new(&said);
     for token in tags {
         if let Token::Open { name, attributes, .. } = token
             && name == "cipherreference"
             && let Some(uri) = attribute(attributes, "URI")
-            && resolve("", &uri).is_some_and(|(name, _)| spine.contains(&name))
+            && resolve("", &uri).is_some_and(|(name, _)| chapters.contains_key(&name))
         {
             return true;
         }
@@ -236,7 +257,7 @@ fn read_nav(said: &str, from: &str) -> Vec<(String, usize, String)> {
             },
             Token::Text(said) => {
                 if let Some((_, title)) = &mut link {
-                    title.push_str(&said);
+                    add(title, &said);
                 }
             }
             Token::Close(name) => match name.as_ref() {
@@ -278,7 +299,7 @@ fn read_ncx(said: &str, from: &str) -> Vec<(String, usize, String)> {
                 }
                 _ => {}
             },
-            Token::Text(said) if in_label => label.push_str(&said),
+            Token::Text(said) if in_label => add(&mut label, &said),
             Token::Close(name) => match name.as_ref() {
                 "navpoint" => depth = depth.saturating_sub(1),
                 "navlabel" => in_label = false,
@@ -301,6 +322,16 @@ mod tests {
         assert_eq!(to("../img/a.png").unwrap().0, "OEBPS/img/a.png");
         assert_eq!(to("../../../../etc/passwd").unwrap().0, "etc/passwd");
         assert_eq!((to("http://example.org/a"), to("//host/a")), (None, None));
+    }
+
+    #[test]
+    fn a_title_is_no_longer_than_one_is() {
+        let label = "é ".repeat(10_000);
+        let said = format!(
+            "<navPoint><navLabel><text>{label}</text></navLabel><content src=\"a\"/></navPoint>"
+        );
+        assert!(read_ncx(&said, "toc.ncx")[0].0.len() <= LABEL);
+        assert_eq!(resolve(&"d/".repeat(PATH), "a"), None);
     }
 
     #[test]
