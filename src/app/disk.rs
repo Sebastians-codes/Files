@@ -150,7 +150,7 @@ impl Files {
             let counting = self.counts.kept.iter().find(|c| c.id == count);
             view.refresh(counting.map_or(0, |c| c.count.look().progress().left));
         }
-        let view = ui.add(self.panes.holder, view);
+        let view = ui.add(self.panes.holder[usize::from(self.tab().right)], view);
         if let Some(style) = ui.style_mut(view) {
             (style.grow, style.basis) = (1.0, Some(0.0));
         }
@@ -200,25 +200,26 @@ impl Files {
         let Some(counting) = self.counts.kept.iter_mut().find(|c| c.id == id) else { return };
         counting.old = None;
         let scan = counting.scan.clone();
-        for at in 0..self.tabs.len() {
-            let Some(usage) = self.tabs[at].usage.as_mut().filter(|u| u.count == id) else {
-                continue;
+        self.each_half(|app, at| {
+            let Some(usage) = app.tabs[at].usage.as_mut().filter(|u| u.count == id) else {
+                return;
             };
-            let Shown::Old(old) = usage.shown.clone() else { continue };
-            let Some(view) = ui.get_mut(usage.view) else { continue };
-            let Some(folder) = old.path(&view.way()) else { continue };
+            let Shown::Old(old) = usage.shown.clone() else { return };
+            let Some(view) = ui.get_mut(usage.view) else { return };
+            let Some(folder) = old.path(&view.way()) else { return };
             // one that has gone since leads to the nearest above it
             let found = folder.ancestors().find_map(|p| Some((p, scan.way(p)?)));
-            let Some((path, way)) = found else { continue };
+            let Some((path, way)) = found else { return };
             usage.shown = Shown::Live(scan.clone());
             let new = scan.clone();
             view.take_over(usage.shown.source(), way, 0, move |was, is| {
                 old.path(was).is_some_and(|path| new.path(is) == Some(path))
             });
             if path != folder {
-                self.reread(ui, at, path.to_owned());
+                app.reread(ui, at, path.to_owned());
             }
-        }
+        });
+        self.titles(ui);
         let cache = self.cache.clone();
         // the window does not wait for the disk
         std::thread::spawn(move || {
@@ -229,8 +230,7 @@ impl Files {
 
     fn forget_counts(&mut self) {
         while self.counts.kept.len() > KEPT {
-            let shown =
-                |id| self.tabs.iter().any(|t| t.usage.as_ref().is_some_and(|u| u.count == id));
+            let shown = |id| self.halves().any(|t| t.usage.as_ref().is_some_and(|u| u.count == id));
             let Some(at) = self.counts.kept.iter().position(|c| !shown(c.id)) else { return };
             self.counts.kept.remove(at);
         }
@@ -245,10 +245,14 @@ impl Files {
     /// Has the current tab's view show, or the folder's pane where it has none, and the keys go
     /// to whichever it is.
     pub(super) fn sync_usage(&mut self, ui: &mut Ui<Self>) {
-        let current = self.tab().usage.as_ref().map(|usage| usage.view);
-        for tab in &self.tabs {
+        let tab = &self.tabs[self.current];
+        let current = tab.usage.as_ref().map(|usage| usage.view);
+        let beside = tab.other.as_ref().and_then(|other| Some(other.usage.as_ref()?.view));
+        let right = usize::from(tab.right);
+        for tab in self.halves() {
             if let Some(usage) = &tab.usage {
-                ui.set_collapsed(usage.view, Some(usage.view) != current);
+                let shows = [current, beside].contains(&Some(usage.view));
+                ui.set_collapsed(usage.view, !shows);
             }
         }
         let panes = self.panes;
@@ -257,13 +261,14 @@ impl Files {
             ui.with(self, panes.side, |preview, cx| preview.clear(cx));
             self.previewing = None;
         }
-        ui.set_collapsed(panes.folder, current.is_some());
+        ui.set_collapsed(panes.folder[right], current.is_some());
+        ui.set_collapsed(panes.folder[1 - right], beside.is_some());
         let side = self.side && current.is_none();
         ui.set_collapsed(panes.side, !side);
         if std::mem::replace(&mut self.viewing, current) != current && self.open.is_none() {
             match current {
                 Some(view) => ui.focus(view),
-                None => ui.focus(panes.folder),
+                None => ui.focus(self.pane()),
             }
         }
     }
@@ -273,15 +278,15 @@ impl Files {
         if left == 0 {
             self.count_done(ui, id);
         }
-        for at in 0..self.tabs.len() {
-            let Some(usage) = self.tabs[at].usage.as_ref().filter(|u| u.count == id) else {
-                continue;
+        self.each_half(|app, at| {
+            let Some(usage) = app.tabs[at].usage.as_ref().filter(|u| u.count == id) else {
+                return;
             };
             // an old count stays as it is until the new one takes its place
             if matches!(usage.shown, Shown::Old(_)) {
-                continue;
+                return;
             }
-            let Some(view) = ui.get_mut(usage.view) else { continue };
+            let Some(view) = ui.get_mut(usage.view) else { return };
             let was = view.way();
             view.refresh(left);
             let now = view.way();
@@ -289,9 +294,10 @@ impl Files {
             if now != was
                 && let Some(path) = usage.shown.path(&now)
             {
-                self.reread(ui, at, path);
+                app.reread(ui, at, path);
             }
-        }
+        });
+        self.titles(ui);
     }
 
     /// What was done in the view of one of the tabs.

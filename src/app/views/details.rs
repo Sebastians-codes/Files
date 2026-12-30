@@ -12,7 +12,7 @@ use qxtui::{Rect, Size};
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::model::Listing;
-use super::super::paint::{ink, row_colors};
+use super::super::paint::{calm_colors, ink, row_colors};
 use super::super::place_look;
 use super::{Files, Flow, Shape, cut};
 use crate::desktop::places::PlaceKind;
@@ -193,7 +193,8 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
 
 /// One run of rows that lie together: the selection reads as one block.
 fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartState) {
-    let (_, bg) = row_colors(canvas, lit);
+    let calm = lit && !state.focus;
+    let (_, bg) = if calm { calm_colors(canvas) } else { row_colors(canvas, lit) };
     let area = Rect::new(0, top, canvas.width() - 1, rows);
     let marked = PartState { current: lit, ..state };
     canvas.part(Part::Row(bg), area, marked);
@@ -218,13 +219,13 @@ fn row(
     canvas: &mut Canvas<'_>,
     y: i32,
     entry: &Entry<'_>,
-    (lit, cursor, hover, cut): (bool, bool, bool, bool),
+    (lit, cursor, hover, cut, calm): (bool, bool, bool, bool, bool),
     c: &Columns,
     known: Option<PlaceKind>,
     found: Option<(&Hit, &Path)>,
 ) {
     let theme = canvas.theme();
-    let (fg, bg) = row_colors(canvas, lit);
+    let (fg, bg) = if calm && lit { calm_colors(canvas) } else { row_colors(canvas, lit) };
     let ground = match lit || hover {
         true => bg,
         false => theme.panel_bg,
@@ -244,7 +245,7 @@ fn row(
     };
     canvas.part(Part::Mark { sign, ink: tint, ground }, at, PartState::default());
     canvas.text(2, y, letter, ink(tint, ground));
-    if lit && !canvas.has_shapes() {
+    if lit && !calm && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
     let name = entry.name.to_string_lossy();
@@ -268,7 +269,7 @@ fn row(
         }
     }
     // where the cursor's row is not selected, a line under its name and no ground
-    if cursor {
+    if cursor && !calm {
         let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
         canvas.style(5, y, wrote, mark);
     }
@@ -386,6 +387,7 @@ pub fn paint(
     let listing = cx.app.listing();
     let lit = |at: usize| listing.is_selected(at);
     let step = cx.app.step();
+    let calm = cx.app.aside.get();
     let y = |at: usize| flow.rect(at, listing.offset).y;
     let mut at = shown.start;
     while at < shown.end {
@@ -393,7 +395,7 @@ pub fn paint(
             // a heading in between ends the block
             let joined = |&next: &usize| lit(next) && y(next) == y(at) + (next - at) as i32 * step;
             let rows = (at..shown.end).take_while(joined).count();
-            let state = PartState { focus: true, ..PartState::default() };
+            let state = PartState { focus: !calm, ..PartState::default() };
             // picked neighbours are one block, the air between them too
             let tall = (rows as i32 - 1) * step + lines(listing, at + rows - 1);
             band(canvas, y(at), tall, true, state);
@@ -409,8 +411,8 @@ pub fn paint(
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let found = listing.shown.as_ref().and_then(|s| Some((s.hit(&entry)?, s.path())));
-        let state =
-            (lit(at), listing.cursor_row() == Some(at), hover == Some(at), cut(cx.app, &entry));
+        let cursor = listing.cursor_row() == Some(at);
+        let state = (lit(at), cursor, hover == Some(at), cut(cx.app, &entry), calm);
         let known = known(cx, &entry);
         row(canvas, y(at), &entry, state, &columns, known, found);
     }
