@@ -4,6 +4,7 @@
 use std::ffi::OsStr;
 use std::sync::Arc;
 
+use qxtui::core::canvas::Sign;
 use qxtui::text::syntax::{self, Language};
 
 /// How many of a file's first bytes [`Kind::of`] wants to see: a tar's mark is the furthest in.
@@ -90,18 +91,18 @@ impl Kind {
         )
     }
 
-    /// The character it is told apart by, whose sign is drawn where one can be. Text in a
+    /// The sign it is told apart by, and the character where that is not drawn. Text in a
     /// language of its own `is_code`.
-    pub fn mark(self, is_code: bool) -> &'static str {
+    pub fn mark(self, is_code: bool) -> (Sign, &'static str) {
         match self {
-            Kind::Picture(_) => "▨",
-            Kind::Video(_) => "▥",
-            Kind::Sound(_) => "♪",
-            Kind::Archive => "▦",
-            Kind::Pdf => "¶",
-            Kind::Text if is_code => "λ",
-            Kind::Text | Kind::Markdown | Kind::Html | Kind::Epub => "≡",
-            Kind::Empty | Kind::Font | Kind::Binary => "▯",
+            Kind::Picture(_) => (Sign::Picture, "▨"),
+            Kind::Video(_) => (Sign::Film, "▥"),
+            Kind::Sound(_) => (Sign::Music, "♪"),
+            Kind::Archive => (Sign::Archive, "▦"),
+            Kind::Pdf => (Sign::Pdf, "¶"),
+            Kind::Text if is_code => (Sign::Code, "λ"),
+            Kind::Text | Kind::Markdown | Kind::Html | Kind::Epub => (Sign::Text, "≡"),
+            Kind::Empty | Kind::Font | Kind::Binary => (Sign::File, "▯"),
         }
     }
 

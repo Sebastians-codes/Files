@@ -173,30 +173,54 @@ pub fn text(path: &Path, cancel: &Cancel) -> Result<(String, Vec<usize>), Failed
 fn paged(text: &str) -> (String, Vec<usize>) {
     let (mut all, mut starts) = (Vec::new(), Vec::new());
     // each page ends with a form feed, also the last one
-    let pages = text.strip_suffix('\u{c}').unwrap_or(text).split('\u{c}');
-    for (number, page) in pages.enumerate() {
+    let pages: Vec<&str> = text.strip_suffix('\u{c}').unwrap_or(text).split('\u{c}').collect();
+    let mut widths: Vec<usize> = pages.iter().map(|page| widest(page)).collect();
+    widths.sort_unstable();
+    let usual = widths[widths.len() / 2].max(50);
+    for (number, page) in pages.into_iter().enumerate() {
         if number > 0 {
             all.push(String::new());
         }
         starts.push(all.len());
         all.push(format!("── {} ──", number + 1));
-        flow(page, &mut all);
+        flow(page, usual, &mut all);
     }
     (all.join("\n"), starts)
 }
 
-/// Lines this much shorter than the widest of their page end where they do on purpose.
+/// Lines this much shorter than the widest of their page, or of most pages where theirs has only
+/// short ones, end where they do on purpose.
 const FULL: f32 = 0.86;
 /// How far in a paragraph may stand; one at the right edge has nothing of that at another width.
 const INDENT: usize = 12;
 
+/// What a table of contents has between a title and its page.
+const DOTS: [&str; 2] = ["....", ". . . ."];
+
+fn columns(line: &str) -> usize {
+    line.chars().count()
+}
+
+/// What is before a table of contents' dots, and what behind the first of them.
+fn dots(line: &str) -> Option<(&str, &str)> {
+    DOTS.iter().find_map(|dots| line.split_once(dots))
+}
+
+/// Whether a line has gaps or dots in it, and so is no part of a paragraph.
+fn is_table(line: &str) -> bool {
+    line[under(line).0..].contains("   ") || dots(line).is_some()
+}
+
+/// The columns of a page's longest line, tables aside.
+fn widest(page: &str) -> usize {
+    let lines = page.lines().map(str::trim_end).filter(|line| !is_table(line));
+    lines.map(columns).max().unwrap_or(0)
+}
+
 /// Puts the lines of a page together to the paragraphs they were before it was printed. Tables
-/// and what else has gaps keep their lines.
-fn flow(page: &str, out: &mut Vec<String>) {
-    let columns = |line: &str| line.chars().count();
-    let is_table = |line: &str| line[under(line).0..].contains("   ");
-    let ends = page.lines().filter(|line| !is_table(line)).map(|line| columns(line.trim_end()));
-    let full = (ends.max().unwrap_or(0).max(50) as f32 * FULL) as usize;
+/// and what else has gaps keep their lines. Most pages are `usual` columns wide.
+fn flow(page: &str, usual: usize, out: &mut Vec<String>) {
+    let full = (widest(page).max(usual) as f32 * FULL) as usize;
     for block in page.split("\n\n") {
         let lines: Vec<&str> =
             block.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
@@ -229,11 +253,19 @@ fn flow(page: &str, out: &mut Vec<String>) {
                     }
                     paragraph.push_str(words);
                 }
-                None => out.push(line[off..].to_owned()),
+                None => out.push(without_dots(&line[off..])),
             }
             before = Some(line);
         }
     }
+}
+
+/// A line of a table of contents with its page right behind the title: the dots only lead the eye
+/// over a page's width.
+fn without_dots(line: &str) -> String {
+    let Some((title, rest)) = dots(line) else { return line.to_owned() };
+    let page = rest.trim_start_matches(['.', ' ']);
+    if page.is_empty() { line.to_owned() } else { format!("{} … {page}", title.trim_end()) }
 }
 
 /// Where the second word of a line stands, which may be what the first is the label of: its byte
@@ -509,6 +541,24 @@ mod tests {
     }
 
     #[test]
+    fn a_table_of_contents_and_short_lines_stay_lines() {
+        let full = "This page has a paragraph as wide as those of a whole book are,\nand more.";
+        let short = "The first part ........... iv\nThe second . . . . . . . . 12\n\nBy somebody\n\
+                     who wrote in lines of some forty-eight columns,\nand far more than one of them ....";
+        let (text, starts) = paged(&format!("{full}\u{c}{short}\u{c}{full}\u{c}"));
+        let lines: Vec<&str> = text.lines().skip(starts[1] + 2).take(6).collect();
+        let expected = [
+            "The first part … iv",
+            "The second … 12",
+            "",
+            "By somebody",
+            "who wrote in lines of some forty-eight columns,",
+            "and far more than one of them ....",
+        ];
+        assert_eq!(lines, expected);
+    }
+
+    #[test]
     fn printed_lines_become_paragraphs_again() {
         let page = "
                                                                   A running head
@@ -527,7 +577,7 @@ other       12        but they stay where they are, each one for its own
 short lines
 of a poem";
         let mut lines = Vec::new();
-        flow(page, &mut lines);
+        flow(page, 50, &mut lines);
         let expected = [
             "",
             "            A running head",

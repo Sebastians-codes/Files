@@ -102,7 +102,7 @@ fn a_paper_shows_its_pages_and_goes_to_the_one_that_is_typed() {
     rig.show(&book);
     rig.settle();
     assert!(
-        rig.row(0).starts_with("¶ book.pdf") && rig.row(0).contains("5 pages"),
+        rig.row(0).starts_with("¶  book.pdf") && rig.row(0).contains("5 pages"),
         "{}",
         rig.all()
     );
@@ -235,7 +235,7 @@ fn the_first_page_of_the_next_paper_is_there_at_once() {
     rig.show(&two);
     assert!(rig.pages().has(0), "without a job being run");
     rig.frame();
-    assert!(rig.row(0).starts_with("¶ two.pdf"));
+    assert!(rig.row(0).starts_with("¶  two.pdf"));
     rig.settle();
     assert!(rig.pages().has(0) && rig.pages().has(1));
 }

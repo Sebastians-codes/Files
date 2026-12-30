@@ -107,9 +107,7 @@ pub fn look(
             let chapters = chapters.ok().and_then(Result::ok).unwrap_or_default();
             Body::Paper { paper, contents: Contents::new(chapters), small: small(path, thumbs) }
         }
-        Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => {
-            Body::Nothing("No preview for this kind of file")
-        }
+        Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => Body::Nothing("No preview"),
     };
     Ok(Looked { facts, body })
 }

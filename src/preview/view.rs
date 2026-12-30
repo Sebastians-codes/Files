@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use qxtui::anim::AnimId;
-use qxtui::core::canvas::Canvas;
+use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::theme::ThemeRole;
 use qxtui::core::{App, Cancel, Cx, Flags, View, Widget, WidgetId};
 use qxtui::render::{TextStyle, width};
@@ -18,7 +18,7 @@ use qxtui::{Point, Rect, Size};
 
 use super::code::{self, Code, Match};
 use super::find::{self, Find, Typed};
-use super::foot::{Foot, paint_mark};
+use super::foot::Foot;
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
 use super::media::{self, Fit, Info, Look};
@@ -81,6 +81,9 @@ pub enum PreviewEvent {
 pub struct Preview {
     /// Whether the first row says the file's name and what it is.
     pub caption: bool,
+    /// A second line under the name, where the app has something to say of the file. A picture
+    /// then stands right under it.
+    pub detail: Option<fn(&Facts) -> String>,
     /// Whether a video or a sound begins by itself.
     pub plays: bool,
     /// Whether the arrows ask for the next file; else they go through a long one.
@@ -194,6 +197,7 @@ impl Preview {
     pub fn new(types: Types, thumbs: Thumbs) -> Self {
         Self {
             caption: true,
+            detail: None,
             plays: true,
             steps: true,
             types,
@@ -859,13 +863,16 @@ impl Preview {
         }
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         let style = TextStyle { fg: canvas.color(ThemeRole::Text), bold: true, ..dim };
-        let mut x = 1;
+        let mut left = 1;
         if let Some(facts) = self.facts.as_ref().filter(|_| right > 12) {
             let is_code = matches!(&self.content, Content::Code(code) if code.is_code());
-            paint_mark(canvas, Point::new(x, 0), facts.kind.mark(is_code), dim);
-            x += 2;
+            let (sign, letter) = facts.kind.mark(is_code);
+            let mark = Part::Mark { sign, ink: dim.fg, ground: bg };
+            canvas.part(mark, Rect::new(left, 0, 2, 1), PartState::default());
+            canvas.text(left, 0, letter, dim);
+            left += 3;
         }
-        x += canvas.text_fit(x, 0, (right - x).max(0), &name, style) + 2;
+        let x = left + canvas.text_fit(left, 0, (right - left).max(0), &name, style) + 2;
         // a song has all of it written beside its cover
         let is_song = matches!(&self.content, Content::Media(stage) if stage.is_song());
         let facts = self.facts.as_ref().filter(|_| !is_song);
@@ -873,15 +880,26 @@ impl Preview {
         if x + width::of_text(&content).min(8) <= right {
             canvas.text_fit(x, 0, right - x, &content, dim);
         }
+        if canvas.height() >= SPACIOUS
+            && let (Some(detail), Some(facts)) = (self.detail, &self.facts)
+        {
+            canvas.text_fit(left, 1, canvas.width() - left - 1, &detail(facts), dim);
+        }
+    }
+
+    /// The rows of the caption and the gap under it.
+    fn top(&self, size: Size) -> i32 {
+        let spacious = size.h >= SPACIOUS;
+        let detailed = spacious && self.detail.is_some();
+        if self.caption { 1 + i32::from(spacious) + i32::from(detailed) } else { 0 }
     }
 
     /// Where the content goes in a preview of this size, and the row of what is under it.
     fn areas(&self, size: Size) -> Areas {
-        let spacious = size.h >= 12;
-        let top = if self.caption { 1 + i32::from(spacious) } else { 0 };
         if let Some(reading) = &self.reading {
             return self.paper_areas(size, reading.columns(size.w));
         }
+        let (spacious, top) = (size.h >= SPACIOUS, self.top(size));
         let bar = matches!(&self.content, Content::Media(stage) if stage.has_bar());
         let foot = (self.find.is_some() || bar) && size.h > top + 2;
         // what plays keeps a free row over its bar, as it has one under the caption
@@ -895,7 +913,7 @@ impl Preview {
 
     /// The same for a paper, with `columns` for the list of its chapters.
     fn paper_areas(&self, size: Size, columns: i32) -> Areas {
-        let top = if self.caption { 1 + i32::from(size.h >= 12) } else { 0 };
+        let top = self.top(size);
         let foot = size.h > top + 2;
         let high = (size.h - top - i32::from(foot)).max(0);
         Areas {
@@ -905,6 +923,9 @@ impl Preview {
         }
     }
 }
+
+/// From this height on the caption has a gap under it, and its second line.
+const SPACIOUS: i32 = 12;
 
 struct Areas {
     /// Of the chapters, beside the content.
@@ -983,6 +1004,7 @@ where
             Content::Prose(prose) => prose.paint(canvas, area, bg),
             Content::Media(stage) => {
                 let graphics = cx.graphics();
+                stage.top = self.caption && self.detail.is_some();
                 stage.paint(canvas, area, graphics.colors, graphics.cell);
                 if let Some(y) = foot {
                     stage.paint_bar(canvas, y, self.volume, self.muted);

@@ -88,7 +88,7 @@ impl Foot {
 }
 
 /// Writes a character that stands for something, as a drawn sign where the terminal shows one.
-pub fn paint_mark(canvas: &mut Canvas<'_>, at: Point, mark: &str, style: TextStyle) {
+fn paint_mark(canvas: &mut Canvas<'_>, at: Point, mark: &str, style: TextStyle) {
     if let Some(sign) = Sign::of(mark) {
         let part = Part::Mark { sign, ink: style.fg, ground: style.bg };
         canvas.part(part, Rect::new(at.x, at.y, 1, 1), PartState::default());
