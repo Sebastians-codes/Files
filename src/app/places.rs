@@ -329,6 +329,7 @@ impl Files {
                 MenuItem::separator(),
                 hinted("Copy", "Ctrl+C", Msg::Copy),
                 hinted("Delete for good", "Del", Msg::Trash),
+                hinted("Properties…", "Alt+Enter", Msg::AskProperties(None)),
             ]),
             (ShelfKind::Recent, true) => items.extend([
                 hinted("Open", "Enter", Msg::Enter),
@@ -338,6 +339,7 @@ impl Files {
                 hinted("Copy", "Ctrl+C", Msg::Copy),
                 hinted("Copy path", "yp", Msg::CopyPath),
                 hinted("Remove from this list", "Del", Msg::Trash),
+                hinted("Properties…", "Alt+Enter", Msg::AskProperties(None)),
             ]),
             (ShelfKind::Trash, false) => {
                 let mut empty = item("Empty the trash", Act::AskEmpty);

@@ -16,6 +16,7 @@ mod paint;
 mod pathbar;
 mod peek;
 mod places;
+mod props;
 mod rename_many;
 mod rows;
 mod settings_page;
@@ -227,6 +228,12 @@ pub enum Msg {
     Permissions,
     Permit(u16, bool),
     Deep(bool),
+    /// The window of what a file is: the marked ones, or this folder.
+    AskProperties(Option<PathBuf>),
+    Properties(u64, props::News),
+    /// One of that window's buttons.
+    PropertiesDone(Id<Modal<Files>>, usize),
+    PropertiesGone,
     /// The permissions files have after a change.
     Modes(Vec<(PathBuf, u16)>),
     RenameRule(rename_many::Field, String),
@@ -294,6 +301,9 @@ pub struct Files {
     /// The user's folders that carry a sign, by where they are.
     known: HashMap<PathBuf, PlaceKind>,
     permissions: actions::Permissions,
+    properties: Option<props::Properties>,
+    /// Counts the windows, so news of one is not shown in the next.
+    properties_opened: u64,
     /// Changes of permissions asked for while one was still being made, of whatever files.
     mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
@@ -828,6 +838,7 @@ impl Files {
                     item("Rename", "F2", Msg::Rename),
                     item("Compress…", "", Msg::AskCompress),
                     item("Permissions…", "", Msg::Permissions),
+                    item("Properties…", "Alt+Enter", Msg::AskProperties(None)),
                     item("Move to trash", "Del", Msg::Trash),
                     item("Delete for good", "Shift+Del", Msg::DeleteAsk),
                 ];
@@ -867,6 +878,11 @@ impl Files {
                     two
                 },
                 item("Disk use", "", Msg::ShowUsage(self.tab().folder.path().to_owned())),
+                item(
+                    "Properties…",
+                    "",
+                    Msg::AskProperties(Some(self.tab().folder.path().to_owned())),
+                ),
                 item(
                     "Add this folder to the sidebar",
                     "Ctrl+D",
@@ -1155,6 +1171,7 @@ impl Files {
                     self.back(ui);
                 }
                 Key::Left | Key::Backspace => self.up(ui),
+                Key::Enter if key.alt => self.open_properties(ui, None),
                 Key::Enter if self.settings.enter == settings::Enter::Rename => self.rename(ui),
                 Key::Right | Key::Enter => self.enter(ui),
                 Key::Delete if key.shift => self.delete(ui),
@@ -1362,6 +1379,10 @@ impl App for Files {
             Msg::AskCompress => self.ask_compress(ui),
             Msg::Compress(sources, folder, name) => self.compress(ui, sources, &folder, &name),
             Msg::Permissions => self.open_permissions(ui),
+            Msg::AskProperties(folder) => self.open_properties(ui, folder),
+            Msg::Properties(number, news) => self.properties_news(ui, number, news),
+            Msg::PropertiesDone(window, chip) => self.properties_done(ui, window, chip),
+            Msg::PropertiesGone => self.properties = None,
             Msg::Permit(bit, on) => self.permit(ui, bit, on),
             Msg::Deep(deep) => self.set_deep(deep),
             Msg::Modes(modes) => self.modes_are(modes),
@@ -1693,6 +1714,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         types,
         thumbs,
         permissions: Default::default(),
+        properties: None,
+        properties_opened: 0,
         mode_changes: VecDeque::new(),
         renaming: None,
         aside: Default::default(),
