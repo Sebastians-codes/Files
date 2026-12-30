@@ -7,16 +7,8 @@ use qxtui::core::theme::Theme;
 use qxtui::render::TextStyle;
 use qxtui::{Color, Rect, Size};
 
+use super::image::{Image, Point, Rgb, circle, rgb, rounded};
 use crate::desktop::places::PlaceKind;
-
-pub type Rgb = [u8; 3];
-
-/// A picture, four bytes a pixel.
-pub struct Image {
-    pub w: usize,
-    pub h: usize,
-    pub rgba: Vec<u8>,
-}
 
 /// Those of the user's folders that carry a sign.
 pub fn signed(kind: PlaceKind) -> bool {
@@ -29,11 +21,6 @@ fn accent_ground(theme: &Theme) -> Color {
         true => theme.panel_bg,
         false => theme.overlay_ground(),
     }
-}
-
-fn rgb(c: Color) -> Rgb {
-    let c = c.to_rgb();
-    [c.r(), c.g(), c.b()]
 }
 
 /// The folder's colours: the accent, held back over the theme's ground.
@@ -61,113 +48,6 @@ impl Tones {
     fn sign(self) -> Color {
         self.front.mix(self.back, 0.4).mix(Color::rgb(0, 0, 0), 0.3)
     }
-}
-
-type Point = (f32, f32);
-
-/// Rows of the picture each row of pixels is sampled at.
-const SUBROWS: usize = 4;
-
-impl Image {
-    pub fn new(w: usize, h: usize) -> Self {
-        Self { w, h, rgba: vec![0; w * h * 4] }
-    }
-
-    /// Lays `colour` where the outlines hold the picture, an outline inside another a hole in it,
-    /// and nothing at or below the row `floor`.
-    fn fill(&mut self, outlines: &[&[Point]], floor: f32, colour: impl Fn(f32, f32) -> Rgb) {
-        let mut cover = vec![0f32; self.w];
-        let mut cuts = Vec::new();
-        let points = || outlines.iter().flat_map(|outline| outline.iter());
-        let top = points().map(|p| p.1).fold(f32::MAX, f32::min).max(0.0) as usize;
-        let low = points().map(|p| p.1).fold(0.0, f32::max).min(floor).ceil() as usize;
-        for y in top..low.min(self.h) {
-            cover.fill(0.0);
-            let (mut left, mut right) = (self.w, 0);
-            for sub in 0..SUBROWS {
-                let at = y as f32 + (sub as f32 + 0.5) / SUBROWS as f32;
-                if at >= floor {
-                    continue;
-                }
-                cuts.clear();
-                for outline in outlines {
-                    let mut last = outline[outline.len() - 1];
-                    for &p in *outline {
-                        if (p.1 > at) != (last.1 > at) {
-                            cuts.push(p.0 + (at - p.1) / (last.1 - p.1) * (last.0 - p.0));
-                        }
-                        last = p;
-                    }
-                }
-                cuts.sort_by(f32::total_cmp);
-                for pair in cuts.as_chunks::<2>().0 {
-                    let (from, to) = (pair[0].max(0.0), pair[1].min(self.w as f32));
-                    if to <= from {
-                        continue;
-                    }
-                    let (first, end) = (from as usize, (to.ceil() as usize).min(self.w));
-                    (left, right) = (left.min(first), right.max(end));
-                    for (x, share) in (first..end).zip(&mut cover[first..end]) {
-                        let held = to.min(x as f32 + 1.0) - from.max(x as f32);
-                        *share += held / SUBROWS as f32;
-                    }
-                }
-            }
-            for (x, share) in (left..).zip(cover.get(left..right).unwrap_or_default()) {
-                let a = share.min(1.0);
-                if a <= 0.0 {
-                    continue;
-                }
-                let c = colour(x as f32 + 0.5, y as f32 + 0.5);
-                let at = (y * self.w + x) * 4;
-                let pixel = &mut self.rgba[at..at + 4];
-                let under = f32::from(pixel[3]) / 255.0;
-                let out = a + under * (1.0 - a);
-                for k in 0..3 {
-                    let now = f32::from(c[k]) * a + f32::from(pixel[k]) * under * (1.0 - a);
-                    pixel[k] = (now / out).round() as u8;
-                }
-                pixel[3] = (out * 255.0).round() as u8;
-            }
-        }
-    }
-
-    fn lay(&mut self, outline: &[Point], colour: Rgb) {
-        self.fill(&[outline], f32::MAX, |_, _| colour);
-    }
-}
-
-/// The outline through `corners`, each with its corner rounded by its radius.
-fn rounded(corners: &[(f32, f32, f32)]) -> Vec<Point> {
-    let n = corners.len();
-    let mut out = Vec::new();
-    for i in 0..n {
-        let (x, y, r) = corners[i];
-        let toward = |(px, py, _): (f32, f32, f32)| {
-            let long = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
-            let cut = r.min(long / 2.0) / long.max(1e-3);
-            (x + (px - x) * cut, y + (py - y) * cut)
-        };
-        let (from, to) = (toward(corners[(i + n - 1) % n]), toward(corners[(i + 1) % n]));
-        for k in 0..=8 {
-            let t = k as f32 / 8.0;
-            let u = 1.0 - t;
-            out.push((
-                u * u * from.0 + 2.0 * u * t * x + t * t * to.0,
-                u * u * from.1 + 2.0 * u * t * y + t * t * to.1,
-            ));
-        }
-    }
-    out
-}
-
-fn circle(x: f32, y: f32, r: f32) -> Vec<Point> {
-    (0..24)
-        .map(|i| {
-            let a = i as f32 / 24.0 * std::f32::consts::TAU;
-            (x + r * a.cos(), y + r * a.sin())
-        })
-        .collect()
 }
 
 /// Where the folder lies in its picture, in whole pixels so its straight edges are sharp.

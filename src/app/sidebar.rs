@@ -199,8 +199,9 @@ impl Widget<Files> for Sidebar {
             _ => None,
         });
         let effect =
-            over.as_ref().map_or(DropEffect::None, |(_, path)| cx.app.drop_effect(drag, path));
+            over.as_ref().map_or(DropEffect::None, |(_, path)| cx.app.drop_answer(drag, path));
         let over = over.filter(|_| effect != DropEffect::None);
+        drag.makes_way |= over.is_some();
         if let Some((_, into)) = &over {
             let spot = carry::Spot { into: into.clone(), opens: None };
             *cx.app.spot.borrow_mut() = Some(spot);

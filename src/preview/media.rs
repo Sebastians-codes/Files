@@ -519,7 +519,7 @@ pub fn letters(
 }
 
 /// Any text as the value of a filter's option: read once as that, and once as a filter.
-fn quoted(line: &str) -> String {
+pub fn quoted(line: &str) -> String {
     let guard = |line: &str, special: &str| {
         let mut out = String::with_capacity(line.len() + 8);
         for char in line.chars() {

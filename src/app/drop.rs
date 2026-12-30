@@ -21,6 +21,15 @@ impl Files {
         if files && self.tab().find.is_none() { DropEffect::Copy } else { DropEffect::None }
     }
 
+    /// The same, and has the drag say so where `into` can't have what is dragged.
+    pub fn drop_answer(&self, drag: &mut Drag, into: &Path) -> DropEffect {
+        let effect = self.drop_effect(drag, into);
+        let carried = drag.payload().downcast_ref::<Carried>();
+        let refuses = |carried: &Carried| into == self.recent_file() || carried.holds(into);
+        drag.refused |= effect == DropEffect::None && carried.is_some_and(refuses);
+        effect
+    }
+
     pub fn take_drop(&mut self, ui: &mut Ui<Self>, drag: &Drag, into: PathBuf) {
         if let Some(carried) = drag.payload().downcast_ref::<Carried>() {
             return self.put_carried(ui, carried, drag, into);

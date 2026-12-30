@@ -13,7 +13,8 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use qxtui::Size;
 use qxtui::core::{Cancel, Picture};
 
-use super::folder_art::{self, Image, Tones};
+use super::folder_art::{self, Tones};
+use super::image::Image;
 use super::kept::{Most, trim};
 use super::lanes::{Lanes, Work};
 use crate::desktop::places::PlaceKind;

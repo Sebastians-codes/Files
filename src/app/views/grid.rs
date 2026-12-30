@@ -73,7 +73,7 @@ pub fn resized(kept: GridSize, by: isize, width: i32) -> Option<GridSize> {
 
 /// `name` in `room` columns: cut in the middle, the longer half its end, where the names of a
 /// series differ.
-fn middle(name: &str, room: i32) -> String {
+pub fn middle(name: &str, room: i32) -> String {
     if width::of_text(name) <= room {
         return name.to_owned();
     }

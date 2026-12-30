@@ -22,7 +22,9 @@ use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
-pub use grid::{draw_folders, file_covers, fitting, folder_covers, has_pictures, resized, want};
+pub use grid::{
+    draw_folders, file_covers, fitting, folder_covers, has_pictures, middle, resized, want,
+};
 
 use super::carry;
 use super::model::Listing;
@@ -306,9 +308,10 @@ impl Widget<Files> for Pane {
         let beside_results = under.is_none() && cx.app.tab().find.is_some();
         let effect = match beside_results && drag.offer().is_none() {
             true => DropEffect::None,
-            false => cx.app.drop_effect(drag, &into),
+            false => cx.app.drop_answer(drag, &into),
         };
         let takes = effect != DropEffect::None;
+        drag.makes_way |= takes && under.is_some();
         let over = under.as_ref().filter(|_| takes).map(|under| under.0);
         let whole = placed && takes && under.is_none();
         if takes {
@@ -452,6 +455,9 @@ impl Pane {
             MouseKind::Press => {
                 let at = Pane::index(cx.app, rect.w, x, y);
                 self.press = cx.app.may_carry(event, at);
+                if self.press.is_some() {
+                    cx.app.expect_drag(&mut cx.ui);
+                }
                 if self.press.as_ref().is_some_and(carry::Press::holds_back) {
                 } else if !rows::press(cx, event, at) {
                     return false;

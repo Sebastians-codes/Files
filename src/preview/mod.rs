@@ -10,7 +10,7 @@ mod bar;
 mod blend;
 pub mod code;
 mod contents;
-mod cut;
+pub mod cut;
 mod find;
 mod foot;
 mod header;

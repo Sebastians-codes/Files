@@ -11,20 +11,24 @@ mod find;
 mod folder_art;
 mod format;
 mod halves;
+mod image;
 mod jobs;
 mod kept;
 mod kind;
 mod lanes;
+mod letters;
 mod model;
 mod open;
 mod paint;
 mod pathbar;
 mod peek;
 mod places;
+mod prints;
 mod rename_many;
 mod rows;
 mod settings_page;
 mod sidebar;
+mod taken;
 mod thumbs;
 mod views;
 
@@ -201,12 +205,16 @@ pub enum Msg {
     Stir(PathBuf),
     Again(PathBuf),
     /// A folder's own picture, painted, then once painting it shows it.
-    Painted(PathBuf, peek::Look, folder_art::Image),
+    Painted(PathBuf, peek::Look, image::Image),
     Drawn(PathBuf, peek::Look, Picture),
     /// The picture of folders with nothing to show.
     Plain(peek::Look, Picture),
     /// How far up what has just been found in a folder has come.
     Rise(PathBuf, f32),
+    /// The letters of a drag's look are drawn.
+    Lettered,
+    /// The look of the drag with this number; `None`: it is taking long.
+    Dressed(u32, Option<taken::Made>),
     CutOff(Vec<ops::Unfinished>),
     Offered(Id<Modal<Files>>, Option<usize>),
     Quit,
@@ -349,6 +357,7 @@ pub struct Files {
     says: Option<String>,
     /// The folder a drag rests on, and the wait before it opens.
     rest: Option<((PathBuf, Option<bool>), qxtui::anim::AnimId)>,
+    taken: taken::Taken,
 }
 
 impl Files {
@@ -1468,6 +1477,8 @@ impl App for Files {
             Msg::Pictured(of, picture, size) => self.pictures.made(of, Some((picture, size))),
             Msg::Unpictured(of) => self.pictures.gone(&of),
             Msg::Fetched if self.before.is_none() => return,
+            Msg::Lettered => return,
+            Msg::Dressed(turn, made) => return self.dressed(ui, turn, made),
             Msg::Fetched => {}
             Msg::Late => self.go_over(ui),
             Msg::Peek(of, found) => self.peeked(ui, of, found),
@@ -1803,6 +1814,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         spot: Default::default(),
         says: None,
         rest: None,
+        taken: Default::default(),
         #[cfg(test)]
         asked_to_quit: 0,
     };
