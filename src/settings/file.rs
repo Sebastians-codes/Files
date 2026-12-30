@@ -129,11 +129,14 @@ impl Settings {
             };
             let new = &wanted[found].1;
             let mut read = Settings::default();
-            let same = apply(&mut read, name, value).is_ok()
-                && match name.strip_prefix(KEY) {
-                    Some(_) => value == new,
-                    None => OPTIONS.iter().any(|s| s.name == name && (s.get)(&read) == *new),
-                };
+            // a value that can't be read sets nothing: the line is its writer's to mend
+            if apply(&mut read, name, value).is_err() {
+                continue;
+            }
+            let same = match name.strip_prefix(KEY) {
+                Some(_) => value == new,
+                None => OPTIONS.iter().any(|s| s.name == name && (s.get)(&read) == *new),
+            };
             if !written[found] && !same {
                 *line = format!("{name} = {new}").into_bytes();
             }

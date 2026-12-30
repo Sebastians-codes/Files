@@ -1,8 +1,9 @@
 //! Runs an installed program and takes in what it writes, for as long as anybody wants it.
 
 use std::fmt;
-use std::io::{self, Read};
+use std::io::{self, Read, Write};
 use std::process::{Child, Command, Stdio};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use qxtui::core::Cancel;
@@ -64,6 +65,17 @@ impl Drop for Running {
     }
 }
 
+/// As [`output`], with `input` for the program to read.
+pub fn piped(
+    program: &'static str,
+    arguments: impl FnOnce(&mut Command),
+    input: Arc<[u8]>,
+    limits: Limits,
+    cancel: &Cancel,
+) -> Result<Vec<u8>, Failed> {
+    run(program, arguments, Some(input), limits, cancel)
+}
+
 /// All that `program` with `arguments` writes to its output. What it says of errors is left out:
 /// it is about the program's own insides.
 pub fn output(
@@ -72,17 +84,32 @@ pub fn output(
     limits: Limits,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, Failed> {
+    run(program, arguments, None, limits, cancel)
+}
+
+fn run(
+    program: &'static str,
+    arguments: impl FnOnce(&mut Command),
+    input: Option<Arc<[u8]>>,
+    limits: Limits,
+    cancel: &Cancel,
+) -> Result<Vec<u8>, Failed> {
     if cancel.is_cancelled() {
         return Err(Failed::Cancelled);
     }
     let mut command = Command::new(program);
     arguments(&mut command);
-    command.stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::null());
+    let stdin = if input.is_some() { Stdio::piped() } else { Stdio::null() };
+    command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::null());
     let child = command.spawn().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => Failed::Missing(program),
         _ => Failed::Hindered(format!("{program}: {error}")),
     })?;
     let mut running = Running(child);
+    if let (Some(input), Some(mut into)) = (input, running.0.stdin.take()) {
+        // beside the reading: a program may write before it has read all; its end stops this
+        std::thread::spawn(move || _ = into.write_all(&input));
+    }
     let mut out = running.0.stdout.take().expect("asked for a pipe");
     let until = Instant::now() + limits.time;
     let wait = Timespec { tv_sec: 0, tv_nsec: LOOK.subsec_nanos().into() };

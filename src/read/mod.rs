@@ -24,3 +24,4 @@ mod watch;
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
 pub use look::{Filter, Look, Sort};
+pub(crate) use watch::{Watch, watch as watch_folder};

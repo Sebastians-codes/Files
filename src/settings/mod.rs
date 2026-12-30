@@ -70,6 +70,11 @@ choice!(GridSize starts Medium {
     Large = "large" "Large",
     Huge = "huge" "Huge",
 });
+choice!(FolderPictures starts Local {
+    Always = "always" "Always",
+    Local = "local" "Only on this computer",
+    Never = "never" "Never",
+});
 choice!(Rows starts Normal {
     Tight = "tight" "Tight",
     Normal = "normal" "Normal",
@@ -160,6 +165,7 @@ pub struct Settings {
     pub thumbnails: bool,
     /// In MB; larger files get no picture. 0: no limit.
     pub thumbnail_limit: u32,
+    pub folder_pictures: FolderPictures,
     pub git: bool,
     pub grid_for_pictures: bool,
     pub sort: Sort,
@@ -200,6 +206,7 @@ impl Default for Settings {
             cursor_details: true,
             thumbnails: true,
             thumbnail_limit: 100,
+            folder_pictures: FolderPictures::default(),
             git: true,
             grid_for_pictures: false,
             sort: Sort::Name,
@@ -313,6 +320,7 @@ pub const OPTIONS: &[Setting] = &[
         get: |s| s.thumbnail_limit.to_string(),
         set: |s, word| put(&mut s.thumbnail_limit, word.parse().ok()),
     },
+    setting!(choice "Views", "folder-pictures", "Pictures in folders", folder_pictures: FolderPictures),
     setting!(switch "Views", "git", "Git state", git),
     setting!(switch "Views", "grid-for-pictures", "Grid for folders of pictures", grid_for_pictures),
     setting!(switch "Views", "folder-views", "Each folder keeps its own view", folder_views),
