@@ -333,7 +333,7 @@ impl Files {
     /// The path under the cursor, and whether it is a folder.
     fn here(&self) -> Option<(PathBuf, bool)> {
         let listing = self.listing();
-        let entry = listing.entry(listing.cursor)?;
+        let entry = listing.entry(listing.cursor_row()?)?;
         Some((listing.shown.as_ref()?.path_of(&entry), entry.is_folder()))
     }
 
@@ -527,9 +527,10 @@ impl Files {
     }
 
     fn copy_path(&mut self, ui: &mut Ui<Self>) {
-        if let Some((path, _)) = self.here() {
-            let said = path.to_string_lossy().into_owned();
-            ui.copy(&said);
+        let targets = self.listing().targets();
+        let said: Vec<_> = targets.iter().map(|path| path.to_string_lossy()).collect();
+        if !said.is_empty() {
+            ui.copy(&said.join("\n"));
         }
     }
 

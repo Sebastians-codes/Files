@@ -14,7 +14,7 @@ use super::super::folder_art::{self, Tones};
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
 use super::super::peek::{Look, Wish};
-use super::{Files, Flow, cut, lit};
+use super::{Files, Flow, cut};
 use crate::preview::Edge;
 use crate::read::Entry;
 use crate::settings::{Choice, FolderPictures, GridSize};
@@ -255,8 +255,8 @@ pub fn paint(
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let tile = flow.rect(at - shown.start);
-        let cursor = at == listing.cursor;
-        let lit = lit(cx.app, &entry, at);
+        let cursor = listing.cursor_row() == Some(at);
+        let lit = listing.is_selected(at);
         let hovered = hover == Some(at);
         let (fg, mut bg) = row_colors(canvas, lit);
         // with shapes a row is marked by its frame and bar, which would cut into the picture
@@ -343,26 +343,29 @@ fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
     let wide = (area.w * 7 / 13).max(5);
     let x = area.x + (area.w - wide) / 2;
     fill(canvas, Rect::new(x, area.y, wide, area.h), theme.faint);
-    let ending = entry.extension();
-    let said = match ending.len() {
-        1..=4 => String::from_utf8_lossy(ending).to_uppercase(),
-        _ => kind.letter().to_owned(),
-    };
-    let letters = width::of_text(&said);
-    let left = x + (wide - letters) / 2;
+    // an ending the card has no room for isn't said: the sign alone tells the kind
+    let ending = String::from_utf8_lossy(entry.extension()).to_uppercase();
+    let letters = width::of_text(&ending);
+    let said = (1..wide).contains(&letters).then_some(ending);
     let middle = area.y + area.h / 2;
-    // over the ending where the card has a row to spare
-    let signed = !ending.is_empty() && area.h >= 3;
-    if signed {
+    // over the ending where the card has a row to spare, else in its place
+    let sign = match &said {
+        None => Some(middle),
+        Some(_) => (area.h >= 3).then_some(middle - 1),
+    };
+    if let Some(y) = sign {
         let mark = Part::Mark { sign: kind.sign(), ink: tint, ground: theme.faint };
         // a sign is drawn in the middle of its cells, a character can only stand in one
         let room = 2 - wide % 2;
-        let at = Rect::new(x + (wide - room) / 2, middle - 1, room, 1);
+        let at = Rect::new(x + (wide - room) / 2, y, room, 1);
         canvas.part(mark, at, PartState::default());
-        canvas.text(left + letters / 2, at.y, kind.letter(), ink(tint, theme.faint));
+        let under = said.as_ref().map_or(wide, |_| letters);
+        canvas.text(x + (wide - under) / 2 + under / 2, y, kind.letter(), ink(tint, theme.faint));
     }
-    let style = TextStyle { bold: true, ..ink(tint, theme.faint) };
-    canvas.text_within(x, middle, wide, &said, style);
+    if let Some(said) = said {
+        let style = TextStyle { bold: true, ..ink(tint, theme.faint) };
+        canvas.text_within(x, middle, wide, &said, style);
+    }
 }
 
 /// The cells a picture of `size` pixels takes in a room of `most` cells, no larger than it is.
