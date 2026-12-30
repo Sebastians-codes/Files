@@ -118,7 +118,7 @@ fn wide(begin: &[u8], file: &mut File) -> io::Result<Option<String>> {
     };
     let mut bytes = begin[2..].to_vec();
     file.take(WIDE).read_to_end(&mut bytes)?;
-    let units = bytes.chunks_exact(2).map(|pair| unit([pair[0], pair[1]]));
+    let units = bytes.as_chunks().0.iter().map(|&pair| unit(pair));
     Ok(Some(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect()))
 }
 

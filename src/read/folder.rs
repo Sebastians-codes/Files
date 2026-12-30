@@ -921,8 +921,10 @@ mod tests {
         model.take(Letter::Changed(Changed::look(changes, place)), shared);
     }
 
+    type Looked = (Id, Option<Seen>);
+
     /// Two names of one file, not looked at yet, and what a look at each says at first.
-    fn twins(name: &str) -> (PathBuf, Arc<Shared>, Model, [(Id, Option<Seen>); 2]) {
+    fn twins(name: &str) -> (PathBuf, Arc<Shared>, Model, [Looked; 2]) {
         let place = place(name);
         fs::write(place.join("a"), "").unwrap();
         fs::hard_link(place.join("a"), place.join("b")).unwrap();
