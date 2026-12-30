@@ -100,7 +100,7 @@ impl Plan {
                     all.push((Length, time, 2, 2));
                 }
                 if sound {
-                    all.push((Sound, LOUD.len() as i32, 1, 3));
+                    all.push((Sound, sign + i32::from(large), 1, 3));
                 }
                 all
             }
@@ -210,7 +210,8 @@ pub struct Way {
     pub whole: bool,
 }
 
-const LOUD: [&str; 4] = ["▁", "▃", "▅", "▇"];
+/// How loud in characters, as many as there are columns for.
+const LOUD: [&str; 2] = ["▂▅▇", "▁▃▅▇"];
 
 impl Brush<'_, '_> {
     /// The pieces of `plan` at `at`. The body is there already.
@@ -268,12 +269,18 @@ impl Brush<'_, '_> {
                 let Shows::Plays { volume, muted, .. } = *shows else { return };
                 let is_off = muted || volume == 0;
                 let sign = if is_off { Sign::Muted } else { Sign::Sound };
-                let steps = if is_off { 0 } else { (volume as usize * 4).div_ceil(100).min(4) };
-                let plain = if is_off { "▁▃▅×".into() } else { LOUD[..steps].concat() };
+                let all = LOUD[usize::from(area.w > 3)];
+                let most = all.chars().count();
+                let steps = if is_off { most - 1 } else { (volume as usize * most).div_ceil(100) };
+                let mut plain: String = all.chars().take(steps).collect();
+                let low = plain.clone();
+                if is_off {
+                    plain.push('×');
+                }
                 self.sign(sign, area, 24, over, &plain);
                 if is_off && self.masks.is_none() {
-                    let x = area.x + (area.w - 4) / 2;
-                    self.write(x, area.y + area.h / 2, "▁▃▅", self.tones.track);
+                    let x = area.x + (area.w - most as i32) / 2;
+                    self.write(x, area.y + area.h / 2, &low, self.tones.track);
                 }
             }
             Does::Percent => {
