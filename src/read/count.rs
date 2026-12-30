@@ -6,7 +6,7 @@ use std::ffi::OsStr;
 use std::os::fd::AsFd;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
@@ -108,10 +108,7 @@ struct Handle(Arc<Shared>);
 
 impl Drop for Handle {
     fn drop(&mut self) {
-        self.0.stop.store(true, Ordering::SeqCst);
-        drop(lock(&self.0.state));
-        self.0.more.notify_all();
-        self.0.over.notify_all();
+        self.0.stop();
         // a million folders take a while to be thrown away
         let shared = self.0.clone();
         thread::spawn(move || drop(shared));
@@ -121,7 +118,9 @@ impl Drop for Handle {
 struct Shared {
     root: Arc<Path>,
     keep_files: bool,
-    stop: AtomicBool,
+    /// Counts the times the threads were started or stopped; those of an older time go home.
+    /// Changed only while the state is held.
+    team: AtomicU64,
     state: Mutex<State>,
     more: Condvar,
     over: Condvar,
@@ -143,8 +142,6 @@ struct State {
     queue: VecDeque<u32>,
     /// How many threads are reading a folder, which may bring more.
     busy: usize,
-    /// Counts the times the threads were started; those of an older time go home.
-    team: u64,
     working: bool,
     linked: HashMap<Inode, Linked>,
 }
@@ -154,6 +151,9 @@ struct Dir {
     /// The folder it is in; the first is its own.
     up: u32,
     state: FolderState,
+    /// Still to be read, and so among those left; not queued while it is read, nor once the count
+    /// was stopped.
+    owed: bool,
     queued: bool,
     reading: bool,
     /// It changed after its reading began.
@@ -176,6 +176,7 @@ impl Dir {
             name: name.into(),
             up,
             state: FolderState::Waiting,
+            owed: false,
             queued: false,
             reading: false,
             once_more: false,
@@ -217,22 +218,7 @@ impl Count {
     }
 
     fn start(root: PathBuf, keep_files: bool, send: Box<dyn Fn(Progress) + Send>) -> Self {
-        let shared = Arc::new(Shared {
-            root: root.into(),
-            keep_files,
-            stop: AtomicBool::new(false),
-            state: Mutex::new(State {
-                dirs: vec![Dir::new(b"", 0)],
-                queue: VecDeque::new(),
-                busy: 0,
-                team: 0,
-                working: false,
-                linked: HashMap::new(),
-            }),
-            more: Condvar::new(),
-            over: Condvar::new(),
-            send: Mutex::new(send),
-        });
+        let shared = Arc::new(Shared::new(root, keep_files, send));
         shared.read_again(lock(&shared.state), &[0]);
         Self(Arc::new(Handle(shared)))
     }
@@ -263,6 +249,13 @@ impl Count {
             let all = state.with_below(at);
             self.0.0.read_again(state, &all);
         }
+    }
+
+    /// Ends the counting and keeps what it brought. What wasn't read stays among those `left`,
+    /// until [`all_again`](Self::all_again) reads it; [`again`](Self::again) still reads the one
+    /// folder it is asked for, and what is new in it.
+    pub fn stop(&self) {
+        self.0.0.stop();
     }
 }
 
@@ -325,6 +318,16 @@ impl Counted<'_> {
 }
 
 impl State {
+    fn new() -> Self {
+        Self {
+            dirs: vec![Dir::new(b"", 0)],
+            queue: VecDeque::new(),
+            busy: 0,
+            working: false,
+            linked: HashMap::new(),
+        }
+    }
+
     fn progress(&self) -> Progress {
         Progress { size: self.dirs[0].total, left: self.dirs[0].left }
     }
@@ -387,7 +390,18 @@ impl State {
             of.once_more = true;
         } else if of.state != FolderState::Gone && !std::mem::replace(&mut of.queued, true) {
             self.queue.push_back(dir);
-            self.upward(dir, |dir| dir.left += 1);
+            if !std::mem::replace(&mut of.owed, true) {
+                self.upward(dir, |dir| dir.left += 1);
+            }
+        }
+    }
+
+    /// `dir` was not read to its end.
+    fn give_back(&mut self, dir: u32) {
+        let of = &mut self.dirs[dir as usize];
+        of.reading = false;
+        if std::mem::take(&mut of.once_more) {
+            self.enqueue(dir);
         }
     }
 
@@ -406,10 +420,12 @@ impl State {
 
     /// What reading `dir` brought takes the place of what was known of it.
     fn learn(&mut self, dir: u32, read: Read) {
-        self.dirs[dir as usize].reading = false;
-        if self.dirs[dir as usize].state == FolderState::Gone {
+        let of = &mut self.dirs[dir as usize];
+        of.reading = false;
+        if of.state == FolderState::Gone {
             return;
         }
+        of.owed = false;
         let Read { mut state, mut own, folders, mut files, linked } = read;
         if state == FolderState::Gone {
             if dir != 0 && !std::mem::replace(&mut self.dirs[dir as usize].missed, true) {
@@ -459,7 +475,7 @@ impl State {
             let old = known.remove(&name);
             missed.extend(old.filter(|&old| self.dirs[old as usize].missed));
             below.push(old.unwrap_or_else(|| {
-                self.dirs.push(Dir { queued: true, left: 1, ..Dir::new(&name, dir) });
+                self.dirs.push(Dir { owed: true, queued: true, left: 1, ..Dir::new(&name, dir) });
                 self.dirs.len() as u32 - 1
             }));
         }
@@ -507,14 +523,27 @@ impl State {
 }
 
 impl Shared {
+    fn new(root: PathBuf, keep_files: bool, send: Box<dyn Fn(Progress) + Send>) -> Self {
+        Self {
+            root: root.into(),
+            keep_files,
+            team: AtomicU64::new(0),
+            state: Mutex::new(State::new()),
+            more: Condvar::new(),
+            over: Condvar::new(),
+            send: Mutex::new(send),
+        }
+    }
+
     fn read_again(self: &Arc<Self>, mut state: MutexGuard<'_, State>, dirs: &[u32]) {
         dirs.iter().for_each(|&dir| state.enqueue(dir));
-        if state.queue.is_empty() || std::mem::replace(&mut state.working, true) {
+        // a folder still being read since before a stop is read again when that ends
+        let nothing = state.queue.is_empty() && state.busy == 0;
+        if nothing || std::mem::replace(&mut state.working, true) {
             drop(state);
             return self.more.notify_all();
         }
-        state.team += 1;
-        let team = state.team;
+        let team = self.team.fetch_add(1, Ordering::SeqCst) + 1;
         for _ in 0..THREADS {
             let shared = self.clone();
             thread::spawn(move || shared.work(team));
@@ -523,14 +552,26 @@ impl Shared {
         thread::spawn(move || shared.tell(team));
     }
 
-    fn is_stopped(&self) -> bool {
-        self.stop.load(Ordering::SeqCst)
+    fn stop(&self) {
+        let mut state = lock(&self.state);
+        self.team.fetch_add(1, Ordering::SeqCst);
+        state.working = false;
+        for dir in std::mem::take(&mut state.queue) {
+            state.dirs[dir as usize].queued = false;
+        }
+        drop(state);
+        self.more.notify_all();
+        self.over.notify_all();
+    }
+
+    fn is_on(&self, team: u64) -> bool {
+        self.team.load(Ordering::SeqCst) == team
     }
 
     fn work(&self, team: u64) {
         let mut state = lock(&self.state);
         loop {
-            if self.is_stopped() || state.team != team || !state.working {
+            if !self.is_on(team) || !state.working {
                 return;
             }
             let Some(dir) = state.next() else {
@@ -547,23 +588,39 @@ impl Shared {
             state.busy += 1;
             let path = state.path(&self.root, dir);
             drop(state);
-            let read = Read::folder(&path, dir == 0, self.keep_files, &self.stop);
-            state = lock(&self.state);
-            state.busy -= 1;
-            let before = state.queue.len();
-            state.learn(dir, read);
-            // of what came, this thread takes one itself
-            if state.queue.len() > before + 1 {
-                self.more.notify_all();
+            let read = Read::folder(&path, dir == 0, self.keep_files, || self.is_on(team));
+            match self.finish(team, dir, read) {
+                Some(held) => state = held,
+                None => return,
             }
         }
+    }
+
+    /// Takes in what a thread of `team` read. None when that team was sent home meanwhile.
+    fn finish(&self, team: u64, dir: u32, read: Read) -> Option<MutexGuard<'_, State>> {
+        let mut state = lock(&self.state);
+        state.busy -= 1;
+        if !self.is_on(team) {
+            state.give_back(dir);
+            drop(state);
+            // the next team may be waiting for this one folder
+            self.more.notify_all();
+            return None;
+        }
+        let before = state.queue.len();
+        state.learn(dir, read);
+        // of what came, this thread takes one itself
+        if state.queue.len() > before + 1 {
+            self.more.notify_all();
+        }
+        Some(state)
     }
 
     fn tell(&self, team: u64) {
         loop {
             let next = Instant::now() + GAP;
             let mut state = lock(&self.state);
-            let over = |state: &State| state.team != team || !state.working || self.is_stopped();
+            let over = |state: &State| !self.is_on(team) || !state.working;
             while !over(&state) && Instant::now() < next {
                 let left = next.saturating_duration_since(Instant::now());
                 let woken = self.over.wait_timeout(state, left);
@@ -571,10 +628,10 @@ impl Shared {
             }
             let over = over(&state);
             drop(state);
-            // the last word is the newest, also when the next team speaks already
+            // the last word is the newest; when another team is on already, it has that
             let send = lock(&self.send);
             let progress = lock(&self.state).progress();
-            if self.is_stopped() {
+            if !self.is_on(team) {
                 return;
             }
             send(progress);
@@ -613,7 +670,7 @@ impl Read {
         Self { state, own, folders: Vec::new(), files: Files::default(), linked: Vec::new() }
     }
 
-    fn folder(path: &Path, first: bool, keep_files: bool, stop: &AtomicBool) -> Self {
+    fn folder(path: &Path, first: bool, keep_files: bool, go_on: impl Fn() -> bool) -> Self {
         let mut read = Self::nothing(FolderState::Read);
         // the first may be a link or a drive itself, that is what was asked for
         let (at, to) = match first {
@@ -651,7 +708,7 @@ impl Read {
                     }
                 }
             }
-            !stop.load(Ordering::Relaxed)
+            go_on()
         });
         if names.is_err() {
             read.own.unreadable += 1;
@@ -711,14 +768,7 @@ mod tests {
             folders: names.iter().map(|name| name.as_bytes().into()).collect(),
             ..Read::nothing(FolderState::Read)
         };
-        let mut state = State {
-            dirs: vec![Dir::new(b"", 0)],
-            queue: VecDeque::new(),
-            busy: 0,
-            team: 0,
-            working: true,
-            linked: HashMap::new(),
-        };
+        let mut state = State::new();
         state.enqueue(0);
         for (dir, read) in [
             (0, folder(&["a"])),
@@ -744,5 +794,28 @@ mod tests {
             state.learn(dir, read);
         }
         assert_eq!((state.dirs[1].state, state.progress().size.folders), (FolderState::Gone, 1));
+    }
+
+    #[test]
+    fn a_folder_still_being_read_at_a_stop_is_read_again_when_asked_for() {
+        // nothing can be there, so that reading it says unreadable
+        let root = PathBuf::from("/dev/null/nothing");
+        let shared = Arc::new(Shared::new(root, false, Box::new(|_| {})));
+        let mut state = lock(&shared.state);
+        state.enqueue(0);
+        assert_eq!(state.next(), Some(0));
+        (state.busy, state.working) = (1, true);
+        drop(state);
+        shared.stop();
+        shared.read_again(lock(&shared.state), &[0]);
+        // the new team has nothing to do yet but wait
+        thread::sleep(Duration::from_millis(20));
+        assert!(shared.finish(0, 0, Read::nothing(FolderState::Read)).is_none());
+        let until = Instant::now() + Duration::from_secs(5);
+        while !lock(&shared.state).progress().is_done() {
+            assert!(Instant::now() < until, "nobody reads it");
+            thread::sleep(Duration::from_millis(1));
+        }
+        assert_eq!(lock(&shared.state).dirs[0].state, FolderState::Unreadable);
     }
 }
