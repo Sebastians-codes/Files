@@ -99,6 +99,9 @@ fn pages_lie_under_one_another_and_one_reads_the_upper_one() {
     assert_eq!((pages.page(), pages.rows.first()), (1, 41), "to its own beginning first");
     pages.go_to_page(99);
     assert_eq!(pages.page(), 9);
+    // the last of many small ones never gets to the upper edge
+    pages.set_zoom(Zoom::By(25));
+    pages.fit(Rect::new(0, 2, 63, 40), CELL);
     pages.rows.go(i32::MAX);
     assert_eq!(pages.page(), 9);
 }
@@ -179,24 +182,25 @@ fn those_that_show_are_drawn_first_and_then_their_neighbours() {
 #[test]
 fn few_are_drawn_at_a_time_and_those_scrolled_past_are_given_up() {
     let mut pages = pages(Zoom::Fit);
+    pages.go_to_page(4);
     let mut jobs = Vec::new();
     while let Some((page, print)) = pages.wants() {
         let cancel = Cancel::default();
         pages.begun(page, print, cancel.clone());
         jobs.push((page, print, cancel));
     }
-    assert_eq!(jobs.iter().map(|job| job.0).collect::<Vec<_>>(), [0, 1, 2]);
-    pages.go_to_page(3);
-    assert_eq!(pages.wants().unwrap().0, 3);
+    assert_eq!(jobs.iter().map(|job| job.0).collect::<Vec<_>>(), [4, 5, 3]);
+    pages.go_to_page(6);
+    assert_eq!(pages.wants().unwrap().0, 6);
     let given_up: Vec<bool> = jobs.iter().map(|job| job.2.is_cancelled()).collect();
-    assert_eq!(given_up, [true, true, false]);
+    assert_eq!(given_up, [true, false, true]);
     // one that can't be drawn isn't tried for ever
     let (page, print) = pages.wants().unwrap();
     pages.begun(page, print, Cancel::default());
     pages.drawn(page, print, None, |_| unreachable!());
-    assert_ne!(pages.wants().unwrap().0, 3);
+    assert_ne!(pages.wants().unwrap().0, 6);
     drop(pages);
-    assert!(jobs[2].2.is_cancelled());
+    assert!(jobs[1].2.is_cancelled());
 }
 
 #[test]

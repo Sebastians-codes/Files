@@ -3,6 +3,7 @@ use std::fmt::Write;
 use qxtui::terminal::{HeadlessHandle, HeadlessTerminal};
 
 use super::*;
+use crate::preview::Edge;
 
 /// A PDF of `pages`, each with its lines in a large type, and chapters with the pages they
 /// begin on.
@@ -200,6 +201,13 @@ fn a_terminal_without_pictures_shows_the_words() {
     rig.settle();
     assert!(rig.all().contains("── 1 ──") && rig.all().contains("The first page"), "{}", rig.all());
     assert!(rig.foot().contains("1 / 5"), "{}", rig.foot());
+    let ink = |rig: &Rig, words: &str| {
+        let row = (0..14).find(|&y| rig.row(y).contains(words)).unwrap();
+        let screen = rig.ui.screen();
+        let first = (0..60).filter_map(|x| screen.get(x, row)).find(|cell| cell.ch() != ' ');
+        first.unwrap().fg
+    };
+    assert_ne!(ink(&rig, "── 1 ──"), ink(&rig, "The first page"));
     rig.write("5");
     assert!(rig.all().contains("The end") && rig.foot().contains("5_ / 5"), "{}", rig.all());
     rig.write("/bee");
@@ -238,6 +246,20 @@ fn the_first_page_of_the_next_paper_is_there_at_once() {
     assert!(rig.row(0).starts_with("¶  two.pdf"));
     rig.settle();
     assert!(rig.pages().has(0) && rig.pages().has(1));
+}
+
+#[test]
+fn a_small_picture_of_the_first_page_stands_for_it_until_it_is_drawn() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-small");
+    let book = rig.book("book.pdf");
+    let thumbs = Thumbs::new(&rig.folder.join("cache"));
+    thumbs.get(&book, "application/pdf", Edge::Normal, &Cancel::default()).unwrap();
+    rig.show(&book);
+    rig.ui.run_held_jobs();
+    rig.frame();
+    assert!(rig.pages().has_small() && !rig.pages().has(0));
+    rig.settle();
+    assert!(!rig.pages().has_small() && rig.pages().has(0));
 }
 
 #[test]

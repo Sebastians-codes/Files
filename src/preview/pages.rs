@@ -419,6 +419,11 @@ impl Pages {
         }
     }
 
+    #[cfg(test)]
+    pub fn has_small(&self) -> bool {
+        self.small.is_some()
+    }
+
     /// Whether there is a picture of this page, of whatever size.
     #[cfg(test)]
     pub fn has(&self, page: usize) -> bool {

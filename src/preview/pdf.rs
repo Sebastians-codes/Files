@@ -544,16 +544,17 @@ mod tests {
     fn a_table_of_contents_and_short_lines_stay_lines() {
         let full = "This page has a paragraph as wide as those of a whole book are,\nand more.";
         let short = "The first part ........... iv\nThe second . . . . . . . . 12\n\nBy somebody\n\
-                     who wrote in lines of some forty-eight columns,\nand far more than one of them ....";
+                     who wrote in lines of some forty-eight columns,\nand far more than one of them.\nAnd so on ....";
         let (text, starts) = paged(&format!("{full}\u{c}{short}\u{c}{full}\u{c}"));
-        let lines: Vec<&str> = text.lines().skip(starts[1] + 2).take(6).collect();
+        let lines: Vec<&str> = text.lines().skip(starts[1] + 2).take(7).collect();
         let expected = [
             "The first part … iv",
             "The second … 12",
             "",
             "By somebody",
             "who wrote in lines of some forty-eight columns,",
-            "and far more than one of them ....",
+            "and far more than one of them.",
+            "And so on ....",
         ];
         assert_eq!(lines, expected);
     }
