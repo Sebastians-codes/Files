@@ -13,7 +13,7 @@ use qxtui::core::Cancel;
 
 use super::header;
 use super::kind::Format;
-use super::tool::{self, Failed, Limits};
+use super::tool::{self, Failed, Limits, MEDIA};
 
 pub(super) const UNREADABLE: &str = "ffmpeg finds nothing in it that it can show";
 
@@ -122,7 +122,7 @@ pub(super) fn ask_ffprobe(path: &Path, format: Format, cancel: &Cancel) -> Resul
         command.args(["-show_entries", &format!("{entries}{groups}"), "-of", "default"]);
         input(command, format, path);
     };
-    let limits = Limits { bytes: 1 << 20, ..Limits::default() };
+    let limits = Limits { bytes: 1 << 20, memory: MEDIA, ..Limits::default() };
     let said = tool::output("ffprobe", arguments, limits, cancel)?;
     Ok(read_probe(&String::from_utf8_lossy(&said), format))
 }
@@ -372,6 +372,7 @@ pub fn small(
     limits: Limits,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, Failed> {
+    let limits = Limits { memory: MEDIA, ..limits };
     let filter = format!(
         "scale='min(iw,{side})':'min(ih,{side})':force_original_aspect_ratio=decrease,format=rgba"
     );
@@ -437,7 +438,8 @@ pub fn still(
     let bytes = fit.pixels.w as usize * fit.pixels.h as usize * 4;
     let command =
         |command: &mut Command| *command = decoder(format, path, Some(look), fit, at, None);
-    let mut pixels = tool::output("ffmpeg", command, Limits::default(), cancel)?;
+    let limits = Limits { memory: MEDIA, ..Limits::default() };
+    let mut pixels = tool::output("ffmpeg", command, limits, cancel)?;
     if pixels.len() < bytes {
         return Err(Failed::Because(UNREADABLE.into()));
     }

@@ -17,7 +17,7 @@ use rustix::io::ioctl_fionread;
 
 use super::kind::Format;
 use super::media::{self, Fit, UNREADABLE};
-use super::tool::Failed;
+use super::tool::{self, Failed};
 
 /// Pictures and sound, as places in [`State::parts`].
 const VIDEO: usize = 0;
@@ -451,6 +451,7 @@ impl Run {
                 io::ErrorKind::NotFound => Failed::Missing("ffmpeg"),
                 _ => Failed::Hindered(format!("ffmpeg: {error}")),
             })?;
+        tool::hold(&child, tool::MEDIA);
         let out = child.stdout.take().expect("asked for a pipe");
         let (old, wanted) = {
             let mut state = self.state();

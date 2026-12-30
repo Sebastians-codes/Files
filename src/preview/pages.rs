@@ -7,6 +7,7 @@ use std::sync::Arc;
 
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{Cancel, Picture};
+use qxtui::render::TextStyle;
 use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::{Color, Point, Rect, Size};
@@ -28,10 +29,13 @@ const JOBS: usize = 3;
 /// Blank rows between two pages.
 const GAP: i32 = 1;
 
+/// What a page says that would else look like an empty one.
+const UNDRAWN: &str = "This page can't be drawn";
 /// How far the pointer moves, in points, while it is only pressed.
 const SHAKY: f32 = 4.0;
 
 const PAPER: Color = Color::rgb(255, 255, 255);
+const PENCIL: Color = Color::rgb(118, 118, 118);
 const FOUND: [u8; 3] = [255, 232, 120];
 const CURRENT: [u8; 3] = [255, 170, 60];
 const SELECTED: [u8; 3] = [168, 205, 255];
@@ -115,6 +119,8 @@ pub fn room(area: Rect) -> Size {
 struct Sheet {
     print: Print,
     clean: Arc<[u8]>,
+    /// Whether the paper was written anew since: it stands in until the page is drawn again.
+    old: bool,
     /// What is marked in the picture.
     marks: Vec<(Spot, [u8; 3])>,
     picture: Picture,
@@ -132,7 +138,10 @@ pub struct Pages {
     rows: Rows,
     /// The first column shown of pages wider than the room.
     left: i32,
+    /// Empty until there is a room.
     places: Vec<Place>,
+    /// The page to begin with then.
+    begins: usize,
     /// What they were laid out for: the room and a cell's size.
     fits: (Size, Size),
     area: Rect,
@@ -164,6 +173,7 @@ impl Pages {
             rows: Rows::default(),
             left: 0,
             places: Vec::new(),
+            begins: 0,
             fits: Default::default(),
             area: Rect::default(),
             small,
@@ -197,6 +207,19 @@ impl Pages {
         self.zoom
     }
 
+    /// Takes in the paper as it was written anew. One stays where one was reading, and the pages
+    /// as they were stand in for the new ones until those are drawn.
+    pub fn renew(&mut self, paper: Arc<Paper>) {
+        self.paper = paper;
+        self.jobs.drain(..).for_each(|job| job.cancel.cancel());
+        self.sheets.values_mut().for_each(|sheet| sheet.old = true);
+        (self.words, self.found) = (None, Vec::new());
+        (self.grip, self.selecting, self.selection) = (None, false, None);
+        if !self.places.is_empty() {
+            self.lay_out();
+        }
+    }
+
     // ---- where everything is ---------------------------------------------------------------
 
     /// Lays the pages out for `area`. What is read stays where it is.
@@ -212,6 +235,7 @@ impl Pages {
     fn lay_out(&mut self) {
         let (room, cell) = self.fits;
         let middle = self.area.h / 2;
+        let begins = (self.places.is_empty() && self.begins > 0).then_some((self.begins, None));
         let was = (!self.places.is_empty() && self.rows.first() > 0).then(|| {
             let (first, page) = (self.rows.first(), self.page());
             // what is looked at from its upper edge still is, and so is a whole page
@@ -225,8 +249,8 @@ impl Pages {
         self.places = lay_out(&self.paper.pages, self.zoom, room, cell);
         let last = self.places.last().expect("a paper has pages");
         self.rows.fit(room.h, last.top + last.cells.h);
-        if let Some((page, share)) = was {
-            let place = self.places[page];
+        if let Some((page, share)) = was.or(begins) {
+            let place = self.places[page.min(self.places.len() - 1)];
             let into = |share: f64| (share * f64::from(place.cells.h)).round() as i32 - middle;
             self.rows.go(place.top + share.map_or(0, into));
         }
@@ -243,7 +267,7 @@ impl Pages {
     /// The page one reads.
     pub fn page(&self) -> usize {
         if self.places.is_empty() {
-            return 0;
+            return self.begins;
         }
         let (first, high) = (self.rows.first(), self.area.h.max(1));
         let (page, place) = self.page_at(first);
@@ -289,8 +313,9 @@ impl Pages {
     }
 
     pub fn go_to_page(&mut self, page: usize) {
-        if let Some(place) = self.places.get(page.min(self.places.len().max(1) - 1)) {
-            self.rows.go(place.top);
+        match self.places.get(page.min(self.places.len().max(1) - 1)) {
+            Some(place) => _ = self.rows.go(place.top),
+            None => self.begins = page,
         }
     }
 
@@ -359,7 +384,8 @@ impl Pages {
             return None;
         }
         let is_missing = |&page: &usize| {
-            self.sheets.get(&page).is_none_or(|sheet| sheet.print != places[page].print)
+            let drawn = self.sheets.get(&page).filter(|sheet| !sheet.old);
+            drawn.is_none_or(|sheet| sheet.print != places[page].print)
                 && !self.jobs.iter().any(|job| job.page == page)
                 && !self.failed.contains(&page)
         };
@@ -387,7 +413,8 @@ impl Pages {
         };
         let clean: Arc<[u8]> = pixels.into();
         let picture = add(Still::pixels(print.size, Format::Rgba, Arc::clone(&clean)));
-        self.sheets.insert(page, Sheet { print, clean, marks: Vec::new(), picture });
+        let sheet = Sheet { print, clean, old: false, marks: Vec::new(), picture };
+        self.sheets.insert(page, sheet);
         if page == 0 {
             self.small = None;
         }
@@ -444,7 +471,8 @@ impl Pages {
     /// Whether there is one drawn for the size it is shown in.
     #[cfg(test)]
     pub fn is_sharp(&self, page: usize) -> bool {
-        self.sheets.get(&page).is_some_and(|sheet| sheet.print == self.places[page].print)
+        let sheet = self.sheets.get(&page).filter(|sheet| !sheet.old);
+        sheet.is_some_and(|sheet| sheet.print == self.places[page].print)
     }
 
     pub fn paint(&mut self, canvas: &mut Canvas<'_>, bg: Color) {
@@ -459,7 +487,15 @@ impl Pages {
             let picture = self.sheets.get(&page).map(|sheet| &sheet.picture);
             match picture.or(self.small.as_ref().filter(|_| page == 0)) {
                 Some(picture) => canvas.picture(rect, picture.id(), pages, PAPER),
-                None => canvas.fill_rect(rect.intersect(pages), PAPER),
+                None => {
+                    let seen = rect.intersect(pages);
+                    canvas.fill_rect(seen, PAPER);
+                    if self.failed.contains(&page) {
+                        let style = TextStyle { fg: PENCIL, bg: PAPER, bold: false };
+                        let mut canvas = canvas.clipped(seen);
+                        canvas.text_within(seen.x, seen.y + seen.h / 2, seen.w, UNDRAWN, style);
+                    }
+                }
             }
         }
         canvas.fill_rect(Rect { x: area.right() - 1, w: 1, ..area }, bg);

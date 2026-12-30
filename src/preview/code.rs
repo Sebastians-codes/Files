@@ -54,8 +54,10 @@ pub struct Code {
     /// The first row of each line, and after the last one how many rows there are; empty while
     /// each line is one.
     starts: Vec<u32>,
-    /// Where the text was painted, in the widget's cells.
+    /// Where the text was painted, in the widget's cells; nowhere until it is laid out.
     area: Rect,
+    /// The line to begin with once it is.
+    begins: Option<usize>,
     /// Where selecting began and where it is.
     selection: Option<(Place, Place)>,
     selecting: bool,
@@ -76,6 +78,7 @@ impl Code {
             left: 0,
             starts: Vec::new(),
             area: Rect::default(),
+            begins: None,
             selection: None,
             selecting: false,
             matches: Vec::new(),
@@ -111,11 +114,15 @@ impl Code {
 
     /// The first line on the screen.
     pub fn top(&self) -> usize {
-        self.at_row(self.rows.first()).0
+        self.begins.unwrap_or_else(|| self.at_row(self.rows.first()).0)
     }
 
     pub fn go_to_line(&mut self, line: usize) {
-        self.rows.go(self.row_of(line));
+        if self.area == Rect::default() {
+            self.begins = Some(line);
+        } else {
+            self.rows.go(self.row_of(line));
+        }
     }
 
     pub fn wraps(&self) -> bool {
@@ -156,6 +163,7 @@ impl Code {
             return;
         }
         let top = self.top();
+        self.begins = None;
         let same_wide = area.w == self.area.w;
         self.area = area;
         if !same_wide {
