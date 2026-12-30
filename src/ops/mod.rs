@@ -10,6 +10,7 @@ mod archive;
 mod control;
 mod copy;
 mod job;
+mod journal;
 mod rename;
 mod trash;
 mod undo;
@@ -21,6 +22,7 @@ use std::time::SystemTime;
 pub use archive::{Member, list_archive};
 pub use control::{Answer, Control};
 pub use job::run;
+pub use journal::{Unfinished, unfinished};
 pub use rename::{Case, Problem, Renaming, Rule, plan_rename};
 pub use trash::{Trashed, trash_list};
 pub use undo::{History, Record, Step};
@@ -92,6 +94,8 @@ pub enum Op {
         sources: Vec<PathBuf>,
         archive: PathBuf,
     },
+    /// A copy or move that was cut off: what arrived is not asked about, the rest is done.
+    Resume(Unfinished),
     /// An undo or a redo, made by [`History`].
     Replay(Record),
 }

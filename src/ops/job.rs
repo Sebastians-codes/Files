@@ -18,6 +18,8 @@ pub(super) struct Job<'a> {
     pub progress: Progress,
     reported: Instant,
     reported_bytes: u64,
+    /// Taking up a job that was cut off.
+    pub resuming: bool,
     /// Answers given for all: for files, for folders, for problems.
     held: [Option<Answer>; 3],
 }
@@ -42,6 +44,7 @@ impl<'a> Job<'a> {
             reported: Instant::now(),
             reported_bytes: 0,
             held: [None; 3],
+            resuming: false,
         }
     }
 
@@ -65,6 +68,14 @@ impl<'a> Job<'a> {
                 self.extract(&archive, &into, &only, passphrase.as_deref())
             }
             Op::Compress { sources, archive } => self.compress(&sources, &archive),
+            Op::Resume(job) => {
+                self.resuming = true;
+                self.transfer(&job.sources, &job.into, job.moving);
+                // kept while there is something left to do
+                if self.failed.is_empty() {
+                    job.forget();
+                }
+            }
             Op::Replay(record) => self.replay(record),
         }
     }

@@ -11,6 +11,7 @@ use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags, Timespec, Timestamps};
 use rustix::io::Errno;
 
 use super::job::Job;
+use super::journal::Journal;
 use super::{Answer, Kind, New, Step};
 
 const CHUNK: usize = 4 << 20;
@@ -21,6 +22,8 @@ enum Place {
     Free(PathBuf),
     Merge(PathBuf),
     Leave,
+    /// It is there already.
+    Arrived,
 }
 
 impl Job<'_> {
@@ -59,6 +62,14 @@ impl Job<'_> {
             }
             items.push((source, into.join(name)));
         }
+        // a move by renaming is done at once: only what takes time can be cut off
+        let lasting = !moving
+            || items.iter().any(|(source, _)| {
+                let drive = |path: &Path| fs::symlink_metadata(path).map(|meta| meta.dev()).ok();
+                drive(source) != drive(&real_into)
+            });
+        let _journal =
+            (lasting && !self.resuming).then(|| Journal::open(self.dirs, moving, sources, into));
         for (source, target) in items {
             if !self.control.go() {
                 break;
@@ -85,6 +96,34 @@ impl Job<'_> {
             // onto itself: a copy duplicates, a move has nothing to do
             return Ok(if moving { Place::Leave } else { Place::Free(free_name(target)) });
         }
+        if self.resuming && here.is_dir() && there.is_dir() {
+            return Ok(Place::Merge(target.to_owned()));
+        }
+        if self.resuming && here.is_file() && there.is_file() && alike(&here, &there) {
+            if moving {
+                // the source goes only if every byte is over there
+                let (mut a, mut b) = (File::open(source)?, File::open(target)?);
+                if !same_start(&mut a, &mut b, here.len())? {
+                    return self.settle(source, target, &here, &there);
+                }
+                b.sync_all()?;
+                fs::remove_file(source)?;
+                let from = source.to_owned();
+                self.record.push(Step::Moved { from, to: target.to_owned() });
+            }
+            return Ok(Place::Arrived);
+        }
+        self.settle(source, target, &here, &there)
+    }
+
+    /// Asks about what is in the way, and does as told.
+    fn settle(
+        &mut self,
+        source: &Path,
+        target: &Path,
+        here: &Metadata,
+        there: &Metadata,
+    ) -> io::Result<Place> {
         Ok(match self.ask(source, target)? {
             Answer::KeepBoth => Place::Free(free_name(target)),
             Answer::Merge if here.is_dir() && there.is_dir() => Place::Merge(target.to_owned()),
@@ -108,6 +147,7 @@ impl Job<'_> {
                 Place::Free(target) => target,
                 Place::Merge(target) => return Ok(job.copy_into(source, &target, true)),
                 Place::Leave => return Ok(false),
+                Place::Arrived => return Ok(true),
             };
             if meta.is_dir() {
                 make_dir(&target)?;
@@ -242,6 +282,7 @@ impl Job<'_> {
                     Place::Free(target) => target,
                     Place::Merge(target) => return job.move_into(source, &target),
                     Place::Leave => return Ok(false),
+                    Place::Arrived => return Ok(true),
                 };
                 match rename_new(source, &target) {
                     Ok(()) => {
@@ -400,6 +441,11 @@ pub(super) fn free_name(path: &Path) -> PathBuf {
         }
         number += 1;
     }
+}
+
+/// The same length and written at the same moment: a copy keeps that.
+fn alike(a: &Metadata, b: &Metadata) -> bool {
+    (a.len(), a.mtime(), a.mtime_nsec()) == (b.len(), b.mtime(), b.mtime_nsec())
 }
 
 /// Writable until it is filled, whatever the original's permissions.
