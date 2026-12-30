@@ -95,6 +95,7 @@ impl Viewer {
             return;
         }
         self.at = to;
+        self.light = 1.0;
         self.show(cx);
         cx.ui.emit(ViewerEvent::Went(self.path().to_owned()));
         cx.ui.repaint();

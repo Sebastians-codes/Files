@@ -425,7 +425,10 @@ impl Stage {
         let ends = Plan::ends(plan.tall, set.cell);
         let tones = set.tones.at((self.light - 0.5) * 2.0);
         let body = tones.body;
-        canvas.fill_rect(Rect { x: bar.x + ends, w: bar.w - 2 * ends, ..*bar }, body);
+        let inner = Rect { x: bar.x + ends, w: bar.w - 2 * ends, ..*bar };
+        // the button, the line and the knob are shapes, which lie on a shape and not on cells
+        canvas.shape(Shape { area: inner, fill: body, stands: Some(body), ..Shape::default() });
+        canvas.fill_rect(inner, body);
         let mut brush = Brush { canvas, masks: set.masks, tones, bg: body };
         let over = match self.held {
             Some(Held::Line(_)) => Some(Does::Line),

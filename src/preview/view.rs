@@ -832,6 +832,7 @@ where
     }
 
     fn key(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: &KeyEvent) -> bool {
+        self.wake(cx);
         if self.find.is_some() && self.find_key(cx, key) {
             return true;
         }
