@@ -67,10 +67,12 @@ pub struct Stage {
     pub picture: Option<Picture>,
     /// How the picture is placed among its pixels; `None` for the small one.
     pub fit: Option<Fit>,
-    /// What the file's picture was decoded for last.
+    /// What the file's picture was decoded for last, which may still be on its way to the terminal.
     pub made: Option<Fit>,
-    /// What was there before, and where: it stays until there is anything of this one.
-    pub before: Option<(Picture, Rect)>,
+    /// It is the small one of a larger, whose size isn't known yet.
+    pub is_small: bool,
+    /// The number of the picture; one with a lower number comes too late.
+    pub number: u64,
     /// The one that moves, until its first frame is there.
     pub coming: Option<(Picture, Fit)>,
     /// What plays, and its number.
@@ -131,16 +133,18 @@ pub enum Pointed {
 }
 
 impl Stage {
-    pub fn new(format: Format, look: Option<Look>, picture: Option<Picture>) -> Self {
+    /// The pictures of it have higher numbers than `number`.
+    pub fn new(format: Format, number: u64) -> Self {
         Self {
             format,
             top: false,
-            look,
+            look: None,
             info: None,
-            picture,
+            picture: None,
             fit: None,
+            is_small: false,
+            number,
             made: None,
-            before: None,
             coming: None,
             run: None,
             loupe: None,
@@ -155,15 +159,6 @@ impl Stage {
             over: None,
             tip: None,
             held: None,
-        }
-    }
-
-    /// It comes after `old`, whose picture stays until there is one of its own.
-    pub fn follows(&mut self, old: &mut Stage) {
-        if self.picture.is_none() && !self.is_song() && !old.is_song() {
-            let at = if old.fit.is_some() { old.placed.frame } else { old.placed.picture };
-            let last = old.picture.take().map(|picture| (picture, at));
-            self.before = last.filter(|(_, at)| !at.is_empty()).or(old.before.take());
         }
     }
 
@@ -210,6 +205,16 @@ impl Stage {
 
     pub fn length(&self) -> Option<f64> {
         self.info.as_ref()?.length
+    }
+
+    /// Ends what plays, for it is only looked at until the next file is there: nothing of it
+    /// changes any more.
+    pub fn stop(&mut self) {
+        if let Some((_, run)) = &self.run {
+            let now = run.standing();
+            self.held = Some(Held::Line(!now.paused && !now.over));
+            run.stop();
+        }
     }
 
     /// Goes to `to` seconds, a moment before the end at most.
@@ -277,7 +282,8 @@ impl Stage {
     /// Where a picture and its bar go in `area`.
     pub fn place(&self, area: Rect, set: &Setting) -> Placed {
         let Some(look) = self.look else { return Placed::default() };
-        let fit = media::fit(&look, self.asked(&look, area, set), set.cell, None);
+        let asked = self.asked(&look, self.is_small, area, set);
+        let fit = media::fit(&look, asked, set.cell, None);
         let room = if set.viewer { area } else { inner(area) };
         let x = room.x + (room.w - fit.cells.w) / 2;
         let y = if self.top { room.y } else { room.y + (room.h - fit.cells.h) / 2 };
@@ -305,11 +311,24 @@ impl Stage {
     }
 
     /// The cells a picture may take of `area`: a small one keeps its size, but for a video that
-    /// was given the whole window. The thumbnail stands for one that fills it until that is known.
-    fn asked(&self, look: &Look, area: Rect, set: &Setting) -> Size {
+    /// was given the whole window. The thumbnail of a larger one stands for one that fills it.
+    fn asked(&self, look: &Look, is_small: bool, area: Rect, set: &Setting) -> Size {
         let room = if set.viewer { Size::new(area.w, area.h) } else { margins(area) };
-        let fills = self.info.is_none() || set.whole && self.moving().is_some();
+        let fills = is_small || set.whole && self.moving().is_some();
         if fills { room } else { natural(look, room, set.cell) }
+    }
+
+    /// The cells a picture is going to take in `area`.
+    pub fn will_take(&self, look: &Look, is_small: bool, area: Rect, set: &Setting) -> Size {
+        if area.w < 4 || area.h < 1 {
+            return Size::new(0, 0);
+        }
+        if self.is_song() {
+            let cover = self.cover_cells(look, area, set);
+            return cover.map_or(Size::new(0, 0), |at| Size::new(at.w, at.h));
+        }
+        let asked = self.asked(look, is_small, area, set);
+        media::fit(look, asked, set.cell, None).cells
     }
 
     /// How the picture of what stands still is decoded for `area`; the loupe shows it in frames
@@ -321,7 +340,7 @@ impl Stage {
         }
         let look = self.info.as_ref()?.picture.filter(|look| look.rate.is_none())?;
         if !set.viewer {
-            return Some(media::fit(&look, self.asked(&look, area, set), set.cell, None));
+            return Some(media::fit(&look, self.asked(&look, false, area, set), set.cell, None));
         }
         let (room, fit) = closer(area, set, most);
         let size = loupe::fitted([look.width as f32, look.height as f32], room);
@@ -331,7 +350,7 @@ impl Stage {
     /// How the frames of what moves are made for `area`: at most `most` pixels.
     pub fn framed(&self, area: Rect, set: &Setting, most: Option<Size>) -> Option<Fit> {
         let look = self.look?;
-        let fit = media::fit(&look, self.asked(&look, area, set), set.cell, most);
+        let fit = media::fit(&look, self.asked(&look, false, area, set), set.cell, most);
         let Placed { picture, frame, .. } = self.place(area, set);
         if frame == picture || frame.is_empty() {
             return Some(fit);
@@ -410,11 +429,6 @@ impl Stage {
             return;
         }
         let placed = self.place(area, set);
-        if self.picture.is_none()
-            && let Some((picture, at)) = &self.before
-        {
-            return canvas.picture(*at, picture.id(), area, set.ground);
-        }
         if set.viewer {
             let (seen, frame) = match (&self.loupe, &self.fit) {
                 (Some(loupe), _) => (loupe.seen(), placed.frame),
@@ -735,7 +749,8 @@ mod tests {
         for width in (200..4000).step_by(40) {
             let look =
                 Look { width: f64::from(width), height: 1000.0, rate: Some(25.0), tiles: None };
-            let mut stage = Stage::new(Format::Matroska, Some(look), None);
+            let mut stage = Stage::new(Format::Matroska, 0);
+            stage.look = Some(look);
             let length = Some(60.0);
             stage.info = Some(Info { picture: Some(look), length, ..Info::default() });
             let Placed { picture, bar, plan, .. } = stage.place(area, &set);

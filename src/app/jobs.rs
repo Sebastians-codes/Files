@@ -259,7 +259,7 @@ impl Files {
                 && !names.is_empty()
                 && tab.folder_listing().touched() < job.since
             {
-                tab.folder_listing().seek(names.clone());
+                tab.folder_listing().seek_made(names.clone());
             }
             // where the disk doesn't tell of changes itself
             if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {

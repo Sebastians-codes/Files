@@ -78,7 +78,7 @@ impl Widget<Files> for Sidebar {
                 }
                 Item::Place { name, path, sign, letter, tint, full, role } => {
                     let current =
-                        *path == cx.app.tab().folder.path() && !matches!(role, Role::Connect);
+                        *path == cx.app.seen_in_use().path && !matches!(role, Role::Connect);
                     // a drive that is not mounted has nothing to show yet
                     let away = matches!(role, Role::Drive(v) if v.mounted.is_none());
                     let hover = self.over == Some(at) || cx.hovered() && self.hover == Some(at);
@@ -245,7 +245,7 @@ impl Widget<Files> for Sidebar {
 
 impl Files {
     /// Makes the sidebar of what is known now.
-    pub(super) fn arrange(&mut self) {
+    pub(super) fn arrange_places(&mut self) {
         let theme = qxtui::core::theme::Theme::default();
         let mut items = self.own.clone();
         let mut section = |title, found: Vec<Item>| {

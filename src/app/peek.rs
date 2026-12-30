@@ -1,8 +1,7 @@
 //! What peeks out of a folder: its newest pictures and videos, looked for and painted on
-//! threads of their own, only for the folders in view, watched while they are held, and forgotten
-//! when those are scrolled away.
+//! threads of their own, only for the folders in view, and watched while they are held.
 
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{HashMap, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
@@ -15,6 +14,7 @@ use qxtui::Size;
 use qxtui::core::{Cancel, Picture};
 
 use super::folder_art::{self, Image, Tones};
+use super::kept::{Most, trim};
 use super::lanes::{Lanes, Work};
 use crate::desktop::places::PlaceKind;
 use crate::preview::{Edge, Failed, Thumb, Thumbs, Types, media};
@@ -29,6 +29,9 @@ const PASSED: usize = 100_000;
 const SHOWN: usize = 3;
 /// Files tried for them, past which broken ones leave the folder with fewer.
 const TRIED: usize = 8;
+
+/// The folders held, and the bytes of the pictures in and of them.
+const KEPT: Most = Most { count: 400, bytes: 48 << 20 };
 
 /// How the pictures inside are to be.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -79,6 +82,16 @@ pub struct Held {
     pub made: Option<(Look, Picture)>,
     asked: Option<Look>,
     watch: Option<Watch>,
+    /// When it was last in view, by [`Peeks::turn`].
+    seen: u64,
+}
+
+impl Held {
+    fn bytes(&self) -> usize {
+        let made =
+            self.made.as_ref().map_or(0, |(look, _)| 4 * (look.size.w * look.size.h) as usize);
+        made + self.photos.iter().map(|photo| photo.rgba.len()).sum::<usize>()
+    }
 }
 
 /// What was found in a folder, and the watch that hears of changes in it from before it was
@@ -91,6 +104,8 @@ pub struct Found {
 /// What the threads tell the window.
 pub enum News {
     Found(Of, Found),
+    /// What only has to be fetched has been.
+    Fetched,
     Stirred(PathBuf),
     Painted(PathBuf, Look, Image),
 }
@@ -132,10 +147,13 @@ impl Painting {
 #[derive(Default)]
 pub struct Peeks {
     pub held: HashMap<PathBuf, Held>,
+    /// Counts the times asked.
+    turn: u64,
     lanes: Arc<Lanes<Of>>,
     painting: Arc<Painting>,
-    /// The pictures of folders with nothing to show, which all look the same.
-    pub plain: HashMap<Look, Picture>,
+    /// The pictures of folders with nothing to show, which all look the same; `None` while one
+    /// is on its way to the terminal.
+    pub plain: HashMap<Look, Option<Picture>>,
 }
 
 impl Peeks {
@@ -163,8 +181,9 @@ impl Peeks {
             };
             look(of, cancel, made, &types, &tell).ok()
         };
-        let tell = Arc::clone(&told);
-        self.lanes.start(at_once, quick, slow, move |of, found| tell(News::Found(of, found)));
+        let (tell, fetched) = (Arc::clone(&told), Arc::clone(&told));
+        let tell = move |of, found| tell(News::Found(of, found));
+        self.lanes.start(at_once, quick, slow, tell, move || fetched(News::Fetched));
         let painting = Arc::clone(&self.painting);
         std::thread::spawn(move || {
             loop {
@@ -178,9 +197,9 @@ impl Peeks {
     }
 
     /// Asks about those of `folders`, each with its time of change, that are new or changed, the
-    /// first of them first. All but these and `near` are forgotten.
-    pub fn want(&mut self, folders: Vec<(PathBuf, i64)>, near: &HashSet<PathBuf>, wish: Wish) {
-        self.held.retain(|path, _| near.contains(path));
+    /// first of them first.
+    pub fn want(&mut self, folders: Vec<(PathBuf, i64)>, wish: Wish) {
+        self.turn += 1;
         let mut waiting = Vec::new();
         for (path, time) in folders {
             let held = self.held.entry(path.clone()).or_insert_with(|| Held {
@@ -191,7 +210,9 @@ impl Peeks {
                 made: None,
                 asked: None,
                 watch: None,
+                seen: 0,
             });
+            held.seen = self.turn;
             // what it shows stays until the new has been found
             if (held.of.time, held.of.wish) != (time, wish) {
                 (held.of.time, held.of.wish, held.known) = (time, wish, false);
@@ -201,6 +222,12 @@ impl Peeks {
             }
         }
         self.lanes.want(&waiting);
+        trim(&mut self.held, self.turn, &KEPT, |held| (held.seen, held.bytes()));
+    }
+
+    /// Whether some folder that only has to be looked into hasn't been.
+    pub fn is_fetching(&self) -> bool {
+        self.lanes.is_fetching()
     }
 
     /// Has a folder asked about once more when it is next in view, after something changed in it.
@@ -579,26 +606,25 @@ mod tests {
     }
 
     #[test]
-    fn only_folders_near_the_view_are_held_and_a_changed_one_is_asked_again() {
+    fn a_changed_folder_is_asked_about_again_and_shows_on_meanwhile() {
         let mut peeks = Peeks::default();
         let wish =
             Wish { size: Size::new(40, 30), hidden: false, limit: 0, shown: FolderPictures::Local };
         let path = |name: &str| PathBuf::from(name);
-        let near = |names: &[&str]| names.iter().map(|n| path(n)).collect::<HashSet<_>>();
         let queued = |peeks: &Peeks| -> Vec<PathBuf> {
             peeks.lanes.all().into_iter().map(|of| of.path).collect()
         };
-        peeks.want(vec![(path("a"), 1), (path("b"), 1)], &near(&["a", "b"]), wish);
+        peeks.want(vec![(path("a"), 1), (path("b"), 1)], wish);
         // the first is taken first
         assert_eq!(queued(&peeks), [path("a"), path("b")]);
         let first = peeks.lanes.all().swap_remove(0);
         let image = || Found { photos: vec![Image::new(1, 1)], watch: None };
         let none = || Found { photos: Vec::new(), watch: None };
         assert!(peeks.made(&first, image()));
-        peeks.want(vec![(path("a"), 1)], &near(&["a"]), wish);
-        assert_eq!((queued(&peeks), peeks.held.len()), (Vec::new(), 1));
+        peeks.want(vec![(path("a"), 1)], wish);
+        assert_eq!((queued(&peeks), peeks.held.len()), (Vec::new(), 2));
         // changed: asked again, and what it showed stays meanwhile
-        peeks.want(vec![(path("a"), 2)], &near(&["a"]), wish);
+        peeks.want(vec![(path("a"), 2)], wish);
         assert_eq!((queued(&peeks), peeks.held[&path("a")].photos.len()), (vec![path("a")], 1));
         let other = Of { wish: Wish { hidden: true, ..wish }, ..first.clone() };
         assert!(!peeks.made(&other, none()), "nobody wants that any more");
@@ -607,8 +633,9 @@ mod tests {
         let second = peeks.lanes.all().swap_remove(0);
         assert!(!peeks.made(&second, none()));
         assert!(peeks.with_photos(&path("a")).is_none());
-        peeks.want(Vec::new(), &near(&[]), wish);
-        assert_eq!((queued(&peeks), peeks.held.len()), (Vec::new(), 0));
+        peeks.want(Vec::new(), wish);
+        assert_eq!((queued(&peeks), peeks.held.len()), (Vec::new(), 2), "gone back to soon");
+        peeks.forget();
         assert!(!peeks.made(&first, image()), "forgotten");
     }
 
@@ -640,7 +667,7 @@ mod tests {
         let mut peeks = Peeks::default();
         peeks.again(&f.0);
         let want = |peeks: &mut Peeks| {
-            peeks.want(vec![(f.0.clone(), 1)], &HashSet::from([f.0.clone()]), wish);
+            peeks.want(vec![(f.0.clone(), 1)], wish);
             peeks.lanes.all()
         };
         assert_eq!(want(&mut peeks), std::slice::from_ref(&of), "again of one not held is nothing");
@@ -659,7 +686,7 @@ mod tests {
             Wish { size: Size::new(40, 30), hidden: false, limit: 0, shown: FolderPictures::Local };
         let path = PathBuf::from("a");
         let want = |peeks: &mut Peeks, time| {
-            peeks.want(vec![(path.clone(), time)], &HashSet::from([path.clone()]), wish);
+            peeks.want(vec![(path.clone(), time)], wish);
             peeks.lanes.all()
         };
         let asked = want(&mut peeks, 1).swap_remove(0);

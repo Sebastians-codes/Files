@@ -5,7 +5,7 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{Ui, View};
+use qxtui::core::{Picture, Ui, View};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::{Color, Rect, Size};
@@ -14,7 +14,8 @@ use super::super::folder_art::{self, Tones};
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
 use super::super::peek::{Look, Wish};
-use super::{Files, Flow, Shape, cut};
+use super::{Files, Flow, Shape, Wanted, cut};
+use crate::app::Msg;
 use crate::preview::Edge;
 use crate::read::Entry;
 use crate::settings::{Choice, FolderPictures, GridSize};
@@ -26,7 +27,7 @@ pub const STEPS: f32 = 8.0;
 const FEWEST: i32 = 3;
 
 /// The cells a tile's picture has; its name stands under it.
-fn art(size: GridSize) -> Size {
+pub fn art(size: GridSize) -> Size {
     match size {
         GridSize::Tiny => Size::new(8, 3),
         GridSize::Small => Size::new(10, 4),
@@ -121,8 +122,8 @@ pub fn flow(size: GridSize, width: i32) -> Shape {
     Shape { head: 0, left: 1, pitch: pitch(size), gap: Size::new(1, 1), across, heading: 1 }
 }
 
-/// Asks for the pictures of the tiles that show.
-pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
+/// Adds the pictures of the tiles that show to what is `wanted`.
+pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>, wanted: &mut Wanted) {
     let settings = &app.settings;
     if !settings.thumbnails {
         return;
@@ -131,7 +132,7 @@ pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
     let art = art(size);
     let edge = Edge::filling((art.w * cell.w).max(art.h * cell.h));
     let listing = app.listing();
-    let wanted = shown.clone().filter_map(|at| {
+    let pictures = shown.clone().filter_map(|at| {
         let entry = listing.entry(at)?;
         let pictured =
             matches!(Kind::of(entry.kind, entry.name), Kind::Picture | Kind::Video | Kind::Pdf);
@@ -139,9 +140,9 @@ pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
         let path = listing.shown.as_ref()?.path_of(&entry);
         pictured.then_some((path, facts.modified.into()))
     });
-    let wanted = wanted.collect();
-    app.wanted[usize::from(app.tab().right)].pictures = (wanted, Some(edge));
-    want_peeks(app, size, cell, shown);
+    wanted.pictures.extend(pictures);
+    wanted.edge = wanted.edge.max(Some(edge));
+    want_peeks(app, size, cell, shown, wanted);
 }
 
 /// A tile's picture in pixels.
@@ -149,6 +150,17 @@ fn pixels(size: GridSize, cell: Size) -> Size {
     let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
     let art = art(size);
     Size::new(art.w * cell.w, art.h * cell.h)
+}
+
+/// How many cells a folder's picture of so many `pixels` covers.
+pub fn folder_covers(pixels: Size, cell: Size) -> Size {
+    let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
+    Size::new(pixels.w / cell.w, pixels.h / cell.h)
+}
+
+/// How many cells a file's picture of so many `pixels` covers in a tile.
+pub fn file_covers(pixels: Size, size: GridSize, cell: Size) -> Size {
+    fitted(pixels, cell, art(size))
 }
 
 /// The folder at `at`, with where it is and when it last changed, once that is known.
@@ -162,8 +174,14 @@ fn folder_at(app: &Files, at: usize) -> Option<(PathBuf, Option<i64>)> {
     Some((path, entry.facts.map(|facts| facts.modified)))
 }
 
-/// Asks what is inside the folders that show, and keeps what those a screen away showed.
-fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
+/// Adds the folders that show, to be looked into.
+fn want_peeks(
+    app: &mut Files,
+    size: GridSize,
+    cell: Size,
+    shown: Range<usize>,
+    wanted: &mut Wanted,
+) {
     let pixels = pixels(size, cell);
     let wish = Wish {
         size: folder_art::photo_size(pixels.w, pixels.h),
@@ -175,27 +193,25 @@ fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) 
         app.peeks.forget();
         return;
     }
-    let page = shown.len();
-    let around = shown.start.saturating_sub(page)..shown.end + page;
-    let near: HashSet<PathBuf> =
-        around.filter_map(|at| folder_at(app, at)).map(|folder| folder.0).collect();
-    let folders = shown
-        .filter_map(|at| folder_at(app, at))
-        .filter_map(|(path, time)| Some((path, time?)))
-        .collect();
-    app.wanted[usize::from(app.tab().right)].folders = (folders, near, Some(wish));
+    let folders =
+        shown.filter_map(|at| folder_at(app, at)).filter_map(|(path, time)| Some((path, time?)));
+    wanted.folders.extend(folders);
+    if wanted.wish.is_none_or(|other| other.size.w < wish.size.w) {
+        wanted.wish = Some(wish);
+    }
 }
 
 /// Has the pictures of the folders that show painted, those there are none of yet. A folder
-/// with nothing inside is painted here, once for all of its kind.
+/// with nothing inside is painted here, once for all of its kind. One among the `drawn` has been
+/// seen to already, at another size.
 pub fn draw_folders(
     app: &mut Files,
     ui: &mut Ui<Files>,
     size: GridSize,
-    cell: Size,
     shown: Range<usize>,
+    drawn: &mut HashSet<PathBuf>,
 ) {
-    let pixels = pixels(size, cell);
+    let pixels = pixels(size, ui.cell_pixels());
     let tones = Tones::of(ui.theme());
     for at in shown {
         let Some((path, _)) = folder_at(app, at) else { continue };
@@ -205,13 +221,60 @@ pub fn draw_folders(
         app.peeks.plain.entry(plain).or_insert_with(|| {
             let (w, h) = (plain.size.w as usize, plain.size.h as usize);
             let image = folder_art::folder(known, &[], 0.0, w, h, tones);
-            ui.picture(Still::pixels(plain.size, Format::Rgba, image.rgba))
+            let still = Still::pixels(plain.size, Format::Rgba, image.rgba);
+            ui.picture_then(still, art(size), move |picture| Msg::Plain(plain, picture));
+            None
         });
+        if drawn.contains(&path) {
+            continue;
+        }
         app.peeks.paint(&path, |rise| {
             let step = (rise * STEPS).round() as u8;
             Look { step, ..plain }
         });
+        drawn.insert(path);
     }
+}
+
+/// Whether the entries `shown` have the pictures that only had to be fetched or painted.
+pub fn has_pictures(app: &Files, shown: Range<usize>) -> bool {
+    let drawn =
+        |path: &PathBuf| match app.peeks.held.get(path) {
+            Some(held) if !held.photos.is_empty() => held.made.is_some(),
+            _ => app.peeks.plain.iter().any(|(look, picture)| {
+                picture.is_some() && look.known == app.known.get(path).copied()
+            }),
+        };
+    !app.pictures.is_fetching()
+        && !app.peeks.is_fetching()
+        && shown.filter_map(|at| folder_at(app, at)).all(|(path, _)| drawn(&path))
+}
+
+/// The picture there is of a folder: its own, else that of all its kind.
+fn sign<'a>(app: &'a Files, path: &Path, size: Size, tones: Tones) -> Option<&'a Picture> {
+    let own = app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
+    if let Some((_, picture)) = own.and_then(|held| held.made.as_ref()) {
+        return Some(picture);
+    }
+    let known = app.known.get(path).copied();
+    let plain = &app.peeks.plain;
+    // until the right one is there, one of another size or in other colours
+    let like = || plain.iter().find_map(|(one, p)| p.as_ref().filter(|_| one.known == known));
+    plain.get(&Look { known, size, tones, step: 0 }).and_then(Option::as_ref).or_else(like)
+}
+
+/// The picture that each folder of the listing on the screen has for a sign.
+#[cfg(test)]
+pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
+    let seen = app.seen();
+    let super::Mode::Grid(size) = super::mode(seen.view, app.tab().width) else {
+        return Vec::new();
+    };
+    let (size, tones) = (pixels(size, ui.cell_pixels()), Tones::of(ui.theme()));
+    let Some(shown) = &seen.listing.shown else { return Vec::new() };
+    let entries = (0..seen.listing.len()).filter_map(|at| seen.listing.entry(at));
+    let folders = entries.filter(|entry| Kind::of(entry.kind, entry.name) == Kind::Folder);
+    folders.map(|entry| sign(app, &shown.path_of(&entry), size, tones)).collect()
 }
 
 /// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
@@ -223,18 +286,15 @@ fn folder(
     path: &Path,
     ground: Color,
 ) {
-    let known = cx.app.known.get(path).copied();
-    let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     if canvas.has_shapes() && cx.graphics().colors != Colors::None {
         let pixels = pixels(size, cx.graphics().cell);
-        let look = Look { known, size: pixels, tones: Tones::of(canvas.theme()), step: 0 };
-        let own = held.and_then(|held| held.made.as_ref()).map(|made| &made.1);
-        let made = own.or_else(|| cx.app.peeks.plain.get(&look));
-        if let Some(picture) = made {
+        if let Some(picture) = sign(cx.app, path, pixels, Tones::of(canvas.theme())) {
             canvas.picture(area, picture.id(), canvas.bounds(), ground);
             return;
         }
     }
+    let known = cx.app.known.get(path).copied();
+    let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     let photos = held.map_or(&[][..], |held| &held.photos[..]);
     let rise = held.map_or(1.0, |held| held.rise);
     folder_art::blocks(canvas, area, known, photos, rise, ground);
@@ -249,7 +309,7 @@ pub fn paint(
     hover: Option<usize>,
 ) {
     let theme = canvas.theme();
-    let listing = cx.app.listing();
+    let (listing, calm) = (cx.app.seen().listing, cx.app.seen().calm);
     let art = art(size);
     let mut whole = None;
     for at in shown.clone() {
@@ -258,7 +318,6 @@ pub fn paint(
         let cursor = listing.cursor_row() == Some(at);
         let lit = listing.is_selected(at);
         let hovered = hover == Some(at);
-        let calm = cx.app.aside.get();
         let (fg, mut bg) = row_colors(canvas, lit);
         // with shapes a row is marked by its frame and bar, which would cut into the picture
         if canvas.has_shapes() {
@@ -320,7 +379,7 @@ fn line(canvas: &mut Canvas<'_>, tile: Rect, y: i32, said: &str, style: TextStyl
 
 fn picture(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, area: Rect, entry: &Entry<'_>) {
     let theme = canvas.theme();
-    let shown = cx.app.listing().shown.as_ref();
+    let shown = cx.app.seen().listing.shown.as_ref();
     let path = shown.map(|shown| shown.path_of(entry));
     let graphics = cx.graphics();
     let made = path.and_then(|path| cx.app.pictures.of(&path));
