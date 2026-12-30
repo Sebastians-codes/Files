@@ -2,8 +2,8 @@
 //! scrolling are the same in all of them; a view only places its entries and draws them.
 
 mod details;
-pub use details::{Column, permissions};
 pub(super) use details::excerpt;
+pub use details::{Column, permissions};
 mod flow;
 pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
@@ -311,7 +311,8 @@ impl Widget<Files> for Pane {
         let at = usize::try_from(item).ok()?;
         cx.app.look_at_side(self.right);
         let tab = cx.app.tab();
-        let flow = flow(&tab.listing, mode(tab.view, self.width), cx.app.spacing_of(tab), self.width);
+        let flow =
+            flow(&tab.listing, mode(tab.view, self.width), cx.app.spacing_of(tab), self.width);
         let tile = flow.rect(at, tab.listing.offset);
         cx.app.aside.set(false);
         let pane = cx.rect();

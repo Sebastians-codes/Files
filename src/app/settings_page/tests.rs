@@ -12,6 +12,7 @@ use super::super::start::{Begin, begin};
 use super::super::tests::{at, carry, click, env_at, frames, key, until};
 use super::super::{build, views};
 use super::*;
+use crate::read::{Shown, State};
 use crate::settings::GridSize;
 
 /// A window over a folder with some of everything.
@@ -91,10 +92,12 @@ const PROBES: &[Probe] = &[
         room.place()
     }),
     probe("files", LIST, |mut room| {
-        room.press("note", Key::Enter);
+        // by its first bytes a song, which the viewer has a view for
+        std::fs::write(room.home.join("Aria.mp3"), b"ID3").unwrap();
+        room.press("Aria", Key::Enter);
         let limit = Instant::now() + Duration::from_secs(5);
         while room.app.open.is_none() && !room.screen().contains("No program opens") {
-            assert!(Instant::now() < limit, "nothing opened it");
+            assert!(Instant::now() < limit, "nothing opened it\n{}", room.screen());
             frames(&mut room.ui, &mut room.app);
         }
         format!("in the viewer: {}", room.app.open.is_some())
@@ -161,8 +164,12 @@ impl Room {
         let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
         let _ = std::fs::remove_dir_all(&at);
         let home = at.join("home");
+        // the kernel's clock for new files stands still for up to 10 ms
+        let pause = Duration::from_millis(if test.ends_with("sort") { 12 } else { 0 });
+        let made = || std::thread::sleep(pause);
         for folder in ["box/deep", "shots", "../config/files"] {
             std::fs::create_dir_all(home.join(folder)).unwrap();
+            made();
         }
         // made in an order no other sorting has
         let files = [
@@ -185,6 +192,7 @@ impl Room {
             if name == "note" {
                 std::fs::write(home.join(name), "word ".repeat(600)).unwrap();
             }
+            made();
             let changed = now - day * days;
             let read = now - day * (days * 7 % 11);
             file.set_times(FileTimes::new().set_modified(changed).set_accessed(read)).unwrap();
@@ -208,9 +216,15 @@ impl Room {
         room
     }
 
-    /// Draws until what is open has been read and shows.
+    /// Draws until what is open has been read, sizes and times too, and shows.
     fn rest(&mut self) {
-        let read = |app: &Files| app.listing().shown.as_ref().is_some_and(|shown| shown.settled);
+        let read = |app: &Files| {
+            let shown = app.listing().shown.as_ref();
+            let known = |shown: &Shown| shown.iter().all(|entry| entry.facts.is_some());
+            shown.is_some_and(|shown| {
+                shown.settled && matches!(shown.state, State::Ready) && known(shown)
+            })
+        };
         until(&mut self.ui, &mut self.app, read);
         frames(&mut self.ui, &mut self.app);
     }
