@@ -1480,7 +1480,7 @@ fn recent_place(dirs: &desktop::Dirs) -> Item {
     Item::Place {
         name: "Recent".to_owned(),
         path: dirs.data_home.join("recently-used.xbel"),
-        sign: Sign::Text,
+        sign: Sign::Clock,
         letter: "◷",
         tint: Theme::default().dim,
         full: None,
