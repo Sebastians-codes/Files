@@ -7,6 +7,7 @@ use qxtui::{Color, Point, Rect, Size};
 
 use super::super::bar::{Plan, TALL};
 use super::super::blend::{Area, Pixels, paste};
+use super::super::loupe::{self, Level};
 use super::super::media::{self, Fit, Look};
 use super::super::tones::Tones;
 use super::{Placed, Setting, Stage};
@@ -146,12 +147,34 @@ impl Stage {
             .then_some(Size::new(title.w, title.h))
     }
 
-    /// The size in pixels of the picture its bar stands on.
-    pub fn pill_size(&self, area: Rect, set: &Setting) -> Option<Size> {
-        let song = self.is_song().then(|| self.places(area, set).bar);
-        let bar = song.unwrap_or_else(|| self.place(area, set).bar);
-        (set.colors != Colors::None && !bar.is_empty())
-            .then(|| Size::new(bar.w * set.cell.w, bar.h * set.cell.h))
+    /// The picture its bar has to stand on and that picture's pixels, unless it stands on it
+    /// already.
+    pub fn new_pill(&self, area: Rect, set: &Setting) -> Option<(Pill, Vec<u8>)> {
+        let pill = self.pill_for(area, set)?;
+        let is_new = self.pill.as_ref().is_none_or(|(_, of)| *of != pill);
+        is_new.then(|| (pill, pill.paint(self.small.as_ref())))
+    }
+
+    /// What the picture its bar stands on has to be; `None` where the bar is in the frames.
+    fn pill_for(&self, area: Rect, set: &Setting) -> Option<Pill> {
+        let (bar, under) = if self.is_song() {
+            (self.places(area, set).bar, None)
+        } else if self.fit.is_some() {
+            return None;
+        } else {
+            let Placed { bar, picture, .. } = self.place(area, set);
+            (bar, self.small.as_ref().map(|_| picture))
+        };
+        let Size { w, h } = set.cell;
+        let on = under.filter(|under| !under.intersect(bar).is_empty()).map(|under| {
+            Rect::new((under.x - bar.x) * w, (under.y - bar.y) * h, under.w * w, under.h * h)
+        });
+        let size = Size::new(bar.w * w, bar.h * h);
+        (set.colors != Colors::None && !bar.is_empty()).then_some(Pill {
+            size,
+            body: set.tones.body,
+            on,
+        })
     }
 
     pub(super) fn paint_song(&mut self, canvas: &mut Canvas<'_>, area: Rect, set: &Setting) {
@@ -243,12 +266,34 @@ pub fn finish(bytes: &mut [u8], fit: &Fit, cell: Size) {
     whole.shade(below, 14.0 * part, 18.0 * part, 0.55, true);
 }
 
-/// The body of a bar that stands on its own.
-pub fn pill(size: Size, body: Color) -> Vec<u8> {
-    let mut bytes = vec![0; size.w as usize * size.h as usize * 4];
-    let mut whole = Pixels { bytes: &mut bytes, size };
-    whole.lay([0.0, 0.0, size.w as f32, size.h as f32], f32::MAX, body, 1.0);
-    bytes
+/// The body of a bar that is a picture of its own.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pill {
+    pub size: Size,
+    pub body: Color,
+    /// The small picture it floats on, in pixels from its own corner. A cell shows one picture:
+    /// what is beside the round ends has to be in this one.
+    pub on: Option<Rect>,
+}
+
+impl Pill {
+    fn paint(&self, small: Option<&Level>) -> Vec<u8> {
+        let Size { w, h } = self.size;
+        let mut bytes = vec![0; w as usize * h as usize * 4];
+        if let (Some(on), Some(small)) = (self.on, small) {
+            let along = |at: i32, from: i32, side: i32, of: i32| {
+                ((at - from) as f32 + 0.5) / side as f32 * of as f32
+            };
+            for (n, pixel) in bytes.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                let (x, y) = (n as i32 % w, n as i32 / w);
+                let at = [along(x, on.x, on.w, small.size.w), along(y, on.y, on.h, small.size.h)];
+                loupe::sample(small, at, pixel);
+            }
+        }
+        let mut whole = Pixels { bytes: &mut bytes, size: self.size };
+        whole.lay([0.0, 0.0, w as f32, h as f32], f32::MAX, self.body, 1.0);
+        bytes
+    }
 }
 
 /// A record in the theme's colours, for a song that brings no cover.

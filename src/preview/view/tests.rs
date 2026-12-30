@@ -447,6 +447,7 @@ fn a_video_keeps_its_own_size_when_its_thumbnail_comes() {
     assert!(stage.picture.is_some() && stage.fit.is_none(), "not the thumbnail");
     let picture = stage.placed().picture;
     assert_eq!((picture.w, picture.h, stage.is_small), (30, 10, false));
+    assert!(stage.small.is_some(), "nothing to show beside the bar's round ends");
 }
 
 #[test]
