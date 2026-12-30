@@ -248,3 +248,21 @@ fn recent_files_are_a_place_that_forgets_what_it_is_told_to() {
     act(&mut ui, &mut app, Act::ClearRecent);
     until(&mut ui, &mut app, |app| app.listing().len() == 0);
 }
+
+#[test]
+fn the_trash_is_read_in_the_half_beside_too() {
+    let (mut ui, mut app, home) = window("side-beside");
+    trashed(&home, "old");
+    until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    let trash = home.parent().unwrap().join("data/Trash/files");
+    app.open_beside(&mut ui, trash.clone());
+    sees(&mut ui, &mut app, "from ~/box");
+
+    // a half made on the trash, not gone there, is read as well
+    app.show_two(&mut ui, false);
+    app.show_two(&mut ui, true);
+    app.open(&mut ui, trash);
+    app.new_tab(&mut ui, home.clone());
+    app.open_beside(&mut ui, home.parent().unwrap().join("data/Trash/files"));
+    sees(&mut ui, &mut app, "from ~/box");
+}
