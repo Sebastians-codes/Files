@@ -235,9 +235,9 @@ pub fn users(proc: &Path, mounts: &[PathBuf]) -> Vec<String> {
     };
     let mut names: Vec<String> = Vec::new();
     for process in std::fs::read_dir(proc).into_iter().flatten().flatten() {
-        if process.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
-            == Some(std::process::id())
-        {
+        // `self` and `thread-self` are this program under other names
+        let pid = process.file_name().to_str().and_then(|n| n.parse::<u32>().ok());
+        if pid.is_none_or(|pid| pid == std::process::id()) {
             continue;
         }
         let at = process.path();

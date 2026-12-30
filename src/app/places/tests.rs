@@ -131,7 +131,8 @@ fn the_trash_says_whence_and_when_and_is_emptied_only_when_asked_twice() {
 fn disks(data: Option<&Path>, stick: &Path) -> String {
     let data = data.map(|at| at.display().to_string()).unwrap_or_default();
     format!(
-        "NAME=\"/dev/nvme9n1p2\" TYPE=\"part\" FSTYPE=\"ext4\" LABEL=\"attic\" MOUNTPOINT=\"{data}\" TRAN=\"nvme\"\n\
+        "NAME=\"/dev/sdz\" TYPE=\"disk\" RM=\"1\" TRAN=\"usb\"\n\
+         NAME=\"/dev/nvme9n1p2\" TYPE=\"part\" FSTYPE=\"ext4\" LABEL=\"attic\" MOUNTPOINT=\"{data}\" TRAN=\"nvme\"\n\
          NAME=\"/dev/sdz1\" PKNAME=\"/dev/sdz\" TYPE=\"part\" FSTYPE=\"vfat\" LABEL=\"stick\" MOUNTPOINT=\"{}\" RM=\"1\" TRAN=\"usb\"\n",
         stick.display()
     )
@@ -158,19 +159,23 @@ fn a_drive_is_mounted_by_a_click_and_ejected_from_its_row() {
     until(&mut ui, &mut app, |app| app.tab().folder.path() == attic);
     assert!(asked(&bin).contains("udisksctl mount -b /dev/nvme9n1p2"));
 
-    // held open by this very program, which is then said to use it
-    let held = std::fs::File::create(stick.join("held")).unwrap();
+    // another program stands in the drive, and is the one said to use it
+    let mut held =
+        std::process::Command::new("sleep").arg("30").current_dir(&stick).spawn().unwrap();
     std::fs::write(bin.join("busy"), "").unwrap();
     click(&mut ui, &mut app, "stick", 2);
     click(&mut ui, &mut app, "Eject", 0);
-    sees(&mut ui, &mut app, "is still used by");
-    drop(held);
+    // by its name alone: this program is not one of them
+    sees(&mut ui, &mut app, "“stick” is still used by sleep ");
+    held.kill().unwrap();
+    held.wait().unwrap();
     std::fs::remove_file(bin.join("busy")).unwrap();
 
     click(&mut ui, &mut app, "stick", 2);
     click(&mut ui, &mut app, "Eject", 0);
     sees(&mut ui, &mut app, "can be taken out now");
-    assert!(asked(&bin).contains("udisksctl power-off -b /dev/sdz"));
+    let off = |line: &str| line.contains("power-off -b /dev/sdz ");
+    assert!(asked(&bin).lines().any(off), "{}", asked(&bin));
 }
 
 #[test]
@@ -256,6 +261,7 @@ fn recent_files_are_a_place_that_forgets_what_it_is_told_to() {
 
     act(&mut ui, &mut app, Act::ClearRecent);
     until(&mut ui, &mut app, |app| app.listing().len() == 0);
+    sees(&mut ui, &mut app, "No recent files");
 }
 
 #[test]
@@ -274,4 +280,65 @@ fn the_trash_is_read_in_the_half_beside_too() {
     app.new_tab(&mut ui, home.clone());
     app.open_beside(&mut ui, home.parent().unwrap().join("data/Trash/files"));
     sees(&mut ui, &mut app, "from ~/box");
+}
+
+#[test]
+fn keys_on_a_shelf_leave_the_real_files_alone() {
+    let (mut ui, mut app, home) = window("side-keys");
+    let names = ["one", "two", "three", "four"];
+    for name in names {
+        let path = home.join("box").join(name);
+        std::fs::write(&path, "x").unwrap();
+        let now = std::time::SystemTime::now();
+        crate::desktop::recent::add(&app.env.desktop, &path, "text/plain", "files", "files", now)
+            .unwrap();
+    }
+    until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    click(&mut ui, &mut app, "Recent", 0);
+    until(&mut ui, &mut app, |app| app.listing().len() == 4);
+
+    // each of these throws a file away in a folder; here it only leaves the list
+    let delete = KeyEvent::of(Key::Delete);
+    let shifted = KeyEvent { shift: true, ..delete };
+    let typed = |ch| KeyEvent { ch, ..KeyEvent::of(Key::Char) };
+    for (left, key) in [delete, shifted, typed('X'), typed('D')].iter().enumerate() {
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Home));
+        ui.dispatch_key(&mut app, key);
+        until(&mut ui, &mut app, |app| app.listing().len() == 3 - left);
+    }
+    assert!(names.iter().all(|name| home.join("box").join(name).exists()));
+    assert!(app.jobs.is_empty());
+    sees(&mut ui, &mut app, "No recent files");
+
+    let old = trashed(&home, "old");
+    click(&mut ui, &mut app, "Trash", 0);
+    until(&mut ui, &mut app, |app| app.listing().len() == 1);
+    for key in [delete, shifted, typed('D')] {
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Home));
+        ui.dispatch_key(&mut app, &key);
+        sees(&mut ui, &mut app, "Delete “old” for good?");
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Escape));
+        ui.frame(&mut app, &mut Vec::new());
+    }
+    ui.dispatch_key(&mut app, &typed('X'));
+    click_after(&mut ui, &mut app, "Keep", "Delete");
+    until(&mut ui, &mut app, |app| app.jobs.is_empty() && app.listing().len() == 0);
+    // gone with its note
+    assert!(!old.exists());
+    assert!(!home.parent().unwrap().join("data/Trash/info/old.trashinfo").exists());
+    sees(&mut ui, &mut app, "The trash is empty");
+}
+
+#[test]
+fn ctrl_d_marks_the_folder_however_the_terminal_says_it() {
+    let (mut ui, mut app, home) = window("side-mark");
+    until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    app.open(&mut ui, home.join("box"));
+    let marks = |app: &Files| crate::desktop::bookmarks::load(&app.env.desktop).unwrap_or_default();
+    // the control byte alone, as an old terminal sends it
+    ui.dispatch_key(&mut app, &KeyEvent { ch: '\u{4}', ..KeyEvent::of(Key::Char) });
+    until(&mut ui, &mut app, |app| marks(app).len() == 1);
+    app.open(&mut ui, home.clone());
+    ui.dispatch_key(&mut app, &KeyEvent { ch: 'd', ctrl: true, ..KeyEvent::of(Key::Char) });
+    until(&mut ui, &mut app, |app| marks(app).len() == 2);
 }

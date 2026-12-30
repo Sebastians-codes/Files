@@ -400,6 +400,10 @@ impl Files {
     }
 
     pub fn trash(&mut self, ui: &mut Ui<Self>) {
+        // on a shelf the rows are not files to throw away, whichever way it is asked
+        if self.tab().shelf.is_some() {
+            return self.shelf_delete(ui);
+        }
         let paths = self.listing().targets();
         self.trash_these(ui, paths, self.settings.ask_trash);
     }
@@ -430,6 +434,9 @@ impl Files {
 
     /// Asks before what cannot be undone.
     pub fn delete(&mut self, ui: &mut Ui<Self>) {
+        if self.tab().shelf.is_some() {
+            return self.shelf_delete(ui);
+        }
         let paths = self.listing().targets();
         let what = match paths.as_slice() {
             [] => return,

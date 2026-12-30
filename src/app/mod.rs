@@ -1098,7 +1098,7 @@ impl Files {
         if self.tab().usage.is_some() {
             return self.disk_key(ui, key);
         }
-        if key.ctrl && matches!(ch, 'd' | 'D') && self.tab().shelf.is_none() {
+        if key.is_ctrl('d') && self.tab().shelf.is_none() {
             let folder = self.tab().folder.path().to_owned();
             self.mark(ui, &folder);
             return true;
@@ -1286,8 +1286,6 @@ impl App for Files {
             Msg::Paste => self.paste(ui),
             Msg::CopyPath => self.copy_path(ui),
             Msg::Rename => self.rename(ui),
-            Msg::Trash if self.tab().shelf.is_some() => self.shelf_delete(ui),
-            Msg::DeleteAsk if self.tab().shelf.is_some() => self.shelf_delete(ui),
             Msg::Trash => self.trash(ui),
             Msg::DeleteAsk => self.delete(ui),
             Msg::NewFolder => self.make(ui, true),
