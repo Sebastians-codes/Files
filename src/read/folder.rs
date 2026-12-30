@@ -12,7 +12,7 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::entry::{Entries, Entry, Id, Kind};
+use super::entry::{Entries, Entry, Facts, Id, Kind};
 use super::key::Keys;
 use super::look::{Filter, Look, Order};
 use super::stat::{Names, Round, Seen, lock, look_at, open_folder, read_names};
@@ -20,7 +20,7 @@ use super::watch::{Change, Watch, watch};
 
 /// Before this nobody has seen that nothing is there yet: what is complete by then comes at once
 /// and whole.
-const FIRST: Duration = Duration::from_millis(30);
+const FIRST: Duration = Duration::from_millis(12);
 /// Between two rounds of news that nobody asked for.
 const GAP: Duration = Duration::from_millis(100);
 /// Changes seldom come alone: a rename is two of them, an editor's save is more.
@@ -453,7 +453,10 @@ impl Model {
     fn act(&mut self, shared: &Arc<Shared>) {
         if self.next_look().is_some_and(|at| at <= Instant::now()) {
             self.looking = true;
-            let (changes, shared) = (std::mem::take(&mut self.changes), shared.clone());
+            let (mut changes, shared) = (std::mem::take(&mut self.changes), shared.clone());
+            // what they lead to may be beside them, and nobody says when that changes
+            let links = self.entries.live().filter(|&slot| self.entries.get(slot).link);
+            changes.names.extend(links.map(|slot| self.entries.name(slot).to_vec()));
             thread::spawn(move || {
                 let changed = Changed::look(changes, &shared.path);
                 shared.post(Letter::Changed(changed));
@@ -586,7 +589,7 @@ impl Model {
         let round = Arc::new(Round::new(self.entries.clone(), slots));
         self.round = Some(round.clone());
         self.look_first();
-        self.news = true;
+        (self.news, self.urgent) = (true, true);
         shared.look_at_all(dir, round);
     }
 
@@ -670,6 +673,7 @@ impl Model {
                 (None, None) => {}
             }
         }
+        let mut others = HashMap::new();
         for (name, seen, slot) in there {
             // a new file under the name of one that is no more is that one, saved anew
             let slot = match slot.or_else(|| dead.remove(&name)) {
@@ -679,16 +683,55 @@ impl Model {
             if self.entries.name(slot) != name {
                 self.entries.rename(slot, &name);
                 self.keys.set(slot, &name);
+                self.misplaced.insert(slot);
             }
-            self.entries.learn(slot, seen.kind, seen.link, seen.facts);
-            self.misplaced.insert(slot);
-            if self.round.is_some() {
-                self.newer.insert(self.entries.id(slot));
+            if let Some(was) = self.shared_file(slot) {
+                others.entry(was.inode).or_insert(None);
+            }
+            self.learn_now(slot, seen);
+            if let Some(facts) = self.shared_file(slot) {
+                others.insert(facts.inode, Some(seen));
             }
         }
         for slot in dead.into_values() {
+            if let Some(was) = self.shared_file(slot) {
+                others.entry(was.inode).or_insert(None);
+            }
             self.entries.remove(slot);
             self.misplaced.insert(slot);
+        }
+        if !others.is_empty() {
+            self.tell_others(&others);
+        }
+    }
+
+    /// The facts of a file that has other names, which may be in this folder.
+    fn shared_file(&self, slot: u32) -> Option<Facts> {
+        let entry = self.entries.get(slot);
+        entry.facts.filter(|facts| facts.links > 1 && !entry.link && !entry.is_folder()).copied()
+    }
+
+    /// A change is told of one name only, but every name of a file shows it. `files`, by inode,
+    /// are seen anew or, where a name of one is gone, still to be looked at.
+    fn tell_others(&mut self, files: &HashMap<u64, Option<Seen>>) {
+        for slot in self.entries.live().collect::<Vec<_>>() {
+            match self.shared_file(slot).and_then(|facts| files.get(&facts.inode)) {
+                Some(Some(seen)) => self.learn_now(slot, *seen),
+                Some(None) => _ = self.changes.names.insert(self.entries.name(slot).to_vec()),
+                None => {}
+            }
+        }
+    }
+
+    /// What a look after the round began says, which the round then doesn't undo.
+    fn learn_now(&mut self, slot: u32, Seen { kind, link, facts }: Seen) {
+        let entry = self.entries.get(slot);
+        if (entry.kind, entry.link, entry.facts) != (kind, link, facts.as_ref()) {
+            self.entries.learn(slot, kind, link, facts);
+            self.misplaced.insert(slot);
+        }
+        if self.round.is_some() {
+            self.newer.insert(self.entries.id(slot));
         }
     }
 

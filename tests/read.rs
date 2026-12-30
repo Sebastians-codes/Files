@@ -227,6 +227,35 @@ fn a_rotated_log_keeps_its_id_on_its_own_file() {
 }
 
 #[test]
+fn links_and_other_names_of_a_file_show_what_changed_beside_them() {
+    let place = place("beside");
+    fs::create_dir(place.join("folder")).unwrap();
+    std::os::unix::fs::symlink("folder", place.join("link")).unwrap();
+    fs::write(place.join("one"), "1").unwrap();
+    fs::hard_link(place.join("one"), place.join("two")).unwrap();
+    let mut open = Open::new(&place, Look::default());
+    open.ready();
+    let two = |shown: &Shown| {
+        let two = shown.get(shown.row_named(OsStr::new("two")).unwrap()).unwrap();
+        two.facts.map(|facts| (facts.size, facts.links))
+    };
+    fs::remove_dir(place.join("folder")).unwrap();
+    open.until(|shown| {
+        let link = shown.row_named(OsStr::new("link")).unwrap();
+        shown.get(link).unwrap().kind == Kind::Broken
+    });
+    fs::write(place.join("one"), "longer").unwrap();
+    open.until(|shown| two(shown) == Some((6, 2)));
+    fs::hard_link(place.join("one"), place.join("three")).unwrap();
+    open.until(|shown| two(shown) == Some((6, 3)));
+    fs::remove_file(place.join("three")).unwrap();
+    open.until(|shown| two(shown) == Some((6, 2)));
+    fs::write(place.join("new"), "").unwrap();
+    fs::rename(place.join("new"), place.join("one")).unwrap();
+    open.until(|shown| two(shown) == Some((6, 1)));
+}
+
+#[test]
 fn what_cannot_be_read_says_why() {
     let place = place("cannot");
     fs::write(place.join("file"), "").unwrap();
