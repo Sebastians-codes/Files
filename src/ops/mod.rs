@@ -1,1 +1,145 @@
-//! What is done to files: copy, move, trash, delete, rename, undo, archives.
+//! What is done to files: copy, move, trash, delete, rename, make, undo.
+//!
+//! Every change is one [`Op`], done by [`run`] on a thread of the caller's: it blocks until the job
+//! is over, reports with [`Event`]s and is steered through a [`Control`]. What it returns holds a
+//! [`Record`] that [`History`] turns back into ops, so what was done can be undone and redone.
+//!
+//! All paths are absolute and names are bytes, never read as text on the way to the disk.
+
+mod control;
+mod copy;
+mod job;
+mod rename;
+mod trash;
+mod undo;
+
+use std::ffi::OsString;
+use std::path::PathBuf;
+use std::time::SystemTime;
+
+pub use control::{Answer, Control};
+pub use job::run;
+pub use rename::{Case, Problem, Renaming, Rule, plan_rename};
+pub use trash::{Trashed, trash_list};
+pub use undo::{History, Record, Step};
+
+/// The folders a job works with. Tests make their own.
+#[derive(Clone, Debug)]
+pub struct Dirs {
+    /// `XDG_DATA_HOME`: the trash of the home drive is `data/Trash`.
+    pub data: PathBuf,
+    /// Where other drives are mounted: their trashes are listed beside the home one.
+    pub mounts: Vec<PathBuf>,
+}
+
+impl Dirs {
+    /// The user's own folders.
+    pub fn from_env() -> Dirs {
+        trash::user_dirs()
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Op {
+    /// Into its own folder this duplicates.
+    Copy {
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+    },
+    Move {
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+    },
+    Trash(Vec<PathBuf>),
+    /// For good: not undone. The caller asks first.
+    Delete(Vec<PathBuf>),
+    /// Back to where each came from.
+    Restore(Vec<Trashed>),
+    /// Out of the trash for good: not undone.
+    Purge(Vec<Trashed>),
+    /// Each path gets a new name in its folder. Names may swap.
+    Rename(Vec<(PathBuf, OsString)>),
+    /// A new file, folder or link, with the folders on the way to it.
+    Make {
+        path: PathBuf,
+        what: New,
+    },
+    /// Adds and takes away permission bits. Links are left alone.
+    SetMode {
+        paths: Vec<PathBuf>,
+        set: u32,
+        clear: u32,
+        recursive: bool,
+    },
+    SetOwner {
+        paths: Vec<PathBuf>,
+        user: Option<u32>,
+        group: Option<u32>,
+        recursive: bool,
+    },
+    /// An undo or a redo, made by [`History`].
+    Replay(Record),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum New {
+    File,
+    Folder,
+    Link(PathBuf),
+}
+
+#[derive(Debug)]
+pub enum Event {
+    Progress(Progress),
+    /// The job waits for [`Control::answer`].
+    Conflict(Conflict),
+    /// Something failed. The job waits for [`Control::answer`]: retry, skip or cancel.
+    Problem {
+        path: PathBuf,
+        error: String,
+    },
+}
+
+#[derive(Clone, Debug, Default)]
+pub struct Progress {
+    pub items_done: u64,
+    pub items_total: u64,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    /// Bytes a second, lately.
+    pub speed: u64,
+    pub current: PathBuf,
+}
+
+/// Something is where something else is to go.
+#[derive(Debug)]
+pub struct Conflict {
+    pub from: Side,
+    pub to: Side,
+    /// Both are folders, so [`Answer::Merge`] is possible.
+    pub folders: bool,
+}
+
+#[derive(Debug)]
+pub struct Side {
+    pub path: PathBuf,
+    pub kind: Kind,
+    pub len: u64,
+    pub modified: Option<SystemTime>,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Kind {
+    File,
+    Folder,
+    Link,
+    Other,
+}
+
+#[derive(Debug, Default)]
+pub struct Summary {
+    /// What was done: give it to [`History::add`].
+    pub record: Record,
+    pub failed: Vec<(PathBuf, String)>,
+    pub cancelled: bool,
+}

@@ -18,6 +18,8 @@ QxFiles says what it must be able to do, not how.
 - Tests and tries work ONLY in folders you made under your scratch. Never in the home folder, never on
   the real trash, mounts, bookmarks, recent list or mimeapps: every module takes its folders (data,
   config, runtime) as arguments, and tests hand it their own.
+- No test gives a job that changes things a path outside its own folder, not even to see it refused:
+  `/` or the home folder behind a guard that failed is gone. Check a guard as a pure function.
 - Nothing is overwritten without a question. A move over file systems copies, checks, then deletes. A
   copy cut off leaves no half file under the final name. Links are never followed when deleting.
   Names are bytes (`OsStr`): never lossy when acting on them. Programs get paths as arguments, no shell.
