@@ -7,7 +7,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process"] }
+rustix = { version = "1", features = ["event", "fs", "process"] }
 qxtui = { git = "file:///home/pmp/source/projects/QxTuiRust", branch = "main" }
 
 [lints.rust]
