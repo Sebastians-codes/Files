@@ -96,9 +96,11 @@ impl Widget<Files> for PathBar {
         x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
         x += 2;
         // how the folder shows, at the right
-        let grid = cx.app.is_grid();
+        let usage = tab.usage.is_some();
+        let grid = !usage && cx.app.is_grid();
         let mut right = canvas.width() - 4;
-        self.chip(canvas, right, if grid { "≡" } else { "▦" }, Act::Grid, true);
+        // from disk use the one way that is not there already is back to the folder
+        self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
         right -= 4;
         self.chip(canvas, right, "⌕", Act::Search, true);
         if grid {
@@ -142,6 +144,7 @@ impl Widget<Files> for PathBar {
             Act::Forward => cx.app.forward(&mut cx.ui),
             Act::Up => cx.app.up(&mut cx.ui),
             Act::Go(path) => cx.app.open(&mut cx.ui, path),
+            Act::Grid if cx.app.tab().usage.is_some() => cx.app.leave_usage(&mut cx.ui),
             Act::Grid => cx.app.toggle_grid(),
             Act::Size(by) => cx.app.resize_grid(by),
             Act::Search => cx.app.open_find(&mut cx.ui, Within::Names),
