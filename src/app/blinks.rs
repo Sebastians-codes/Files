@@ -252,6 +252,10 @@ fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
         (Key::Backspace, true, "home"),
         (Key::F3, false, "home"),
         (Key::F3, true, "home"),
+        // back to the left half: the right one folds away otherwise than the left did
+        (Key::Tab, true, "home"),
+        (Key::F3, false, "home"),
+        (Key::F3, true, "home"),
     ] {
         film.ui.dispatch_key(&mut film.app, &of(key));
         let frames = film.watch(folder, |film| film.app.before.is_none());
@@ -259,6 +263,10 @@ fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
         assert_eq!((tab.other.is_some(), tab.folder.path().ends_with(folder)), (two, true));
         assert!(frames.len() > 1, "{key:?} did nothing");
         all.push((key, folder, blinks(&frames)));
+        // half a change blinks nowhere, and is seen all the same
+        if key == Key::F3 {
+            assert_eq!(frames.len(), 2, "F3 took more than a frame, to {two}");
+        }
     }
     all.retain(|(.., blinks)| *blinks != NONE);
     assert!(all.is_empty(), "{all:#?}");
@@ -417,4 +425,44 @@ fn a_folders_sign_stays_until_the_next_one_is_there() {
     film.watch("smaller signs", |_| true);
     film.press(of(Key::Backspace), "4 items");
     assert_eq!(film.missing, 0);
+}
+
+#[test]
+fn folders_keep_their_signs_until_their_tiles_change_size() {
+    let mut film = Film::new("blinks-sizes", true);
+    film.app.set_side(&mut film.ui, false);
+    for (name, word) in [("view", "grid"), ("grid-size", "large")] {
+        let at = settings::OPTIONS.iter().position(|option| option.name == name).unwrap();
+        film.app.update(&mut film.ui, Msg::Set(at, word.to_owned()));
+    }
+    film.made(4, &["a photos"]);
+    film.watch("the last step of the photos up", |_| true);
+    let width = |film: &Film| {
+        let path = film.home.join("a photos");
+        film.app.peeks.held[&path].made.as_ref().unwrap().0.size.w
+    };
+    let mut widths = vec![width(&film)];
+    let signs = |film: &Film| -> Vec<Option<u32>> {
+        views::signs(&film.app, &film.ui).into_iter().map(|sign| sign.map(number)).collect()
+    };
+    for _ in 0..2 {
+        let before = signs(&film);
+        film.ui.dispatch_key(&mut film.app, &of(Key::F3));
+        let begun = Instant::now();
+        while film.app.before.is_some() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{}", film.words());
+            assert_eq!(signs(&film), before, "another picture in the tiles from before");
+            // no time passes, so that it waits for the pictures however long they take here
+            film.ui.turn(&mut film.app);
+            film.ui.drain();
+            film.look_for_pictures();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = signs(&film);
+        assert_ne!(after, before);
+        film.watch("the same signs", |_| true);
+        assert_eq!(signs(&film), after, "painted once more after the change");
+        widths.push(width(&film));
+    }
+    assert!(widths[1] < widths[0] && widths[2] == widths[0], "{widths:?}");
 }

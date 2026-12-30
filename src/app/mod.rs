@@ -1460,9 +1460,7 @@ impl App for Files {
                 ui.picture_then(still, cells, then);
             }
             Msg::Drawn(path, look, picture) => {
-                if let Some(held) = self.peeks.with_photos(&path) {
-                    held.made = Some((look, picture));
-                }
+                self.peeks.painted(&path, look, picture, self.before.is_some());
             }
             Msg::Plain(look, picture) => _ = self.peeks.plain.insert(look, Some(picture)),
             Msg::Rise(path, up) => {

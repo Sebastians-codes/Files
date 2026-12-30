@@ -240,7 +240,7 @@ pub fn draw_folders(
 pub fn has_pictures(app: &Files, shown: Range<usize>) -> bool {
     let drawn =
         |path: &PathBuf| match app.peeks.held.get(path) {
-            Some(held) if !held.photos.is_empty() => held.made.is_some(),
+            Some(held) if !held.photos.is_empty() => held.is_painted(),
             _ => app.peeks.plain.iter().any(|(look, picture)| {
                 picture.is_some() && look.known == app.known.get(path).copied()
             }),
@@ -253,7 +253,7 @@ pub fn has_pictures(app: &Files, shown: Range<usize>) -> bool {
 /// The picture there is of a folder: its own, else that of all its kind.
 fn sign<'a>(app: &'a Files, path: &Path, size: Size, tones: Tones) -> Option<&'a Picture> {
     let own = app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
-    if let Some((_, picture)) = own.and_then(|held| held.made.as_ref()) {
+    if let Some(picture) = own.and_then(|held| held.picture(size)) {
         return Some(picture);
     }
     let known = app.known.get(path).copied();
@@ -267,7 +267,8 @@ fn sign<'a>(app: &'a Files, path: &Path, size: Size, tones: Tones) -> Option<&'a
 #[cfg(test)]
 pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
     let seen = app.seen();
-    let super::Mode::Grid(size) = super::mode(seen.view, app.tab().width) else {
+    let pane = ui.rect(app.panes.folder[usize::from(app.sides().right)]);
+    let super::Mode::Grid(size) = super::mode(seen.view, pane.w) else {
         return Vec::new();
     };
     let (size, tones) = (pixels(size, ui.cell_pixels()), Tones::of(ui.theme()));
