@@ -10,7 +10,7 @@ use qxtui::{Rect, Size};
 
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
-use super::{Files, Flow, cut, lit};
+use super::{Files, Flow, cut};
 use crate::preview::Edge;
 use crate::read::Entry;
 use crate::settings::{Choice, GridSize};
@@ -151,8 +151,8 @@ pub fn paint(
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let tile = flow.rect(at - shown.start);
-        let cursor = at == listing.cursor;
-        let lit = lit(cx.app, &entry, at);
+        let cursor = listing.cursor_row() == Some(at);
+        let lit = listing.is_selected(at);
         let hovered = hover == Some(at);
         let (fg, mut bg) = row_colors(canvas, lit);
         // with shapes a row is marked by its frame and bar, which would cut into the picture

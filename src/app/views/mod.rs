@@ -84,13 +84,6 @@ impl Flow {
     }
 }
 
-/// Picked, or under the cursor where nothing is: beside picked entries the cursor must not pass
-/// for one of them.
-fn lit(app: &Files, entry: &Entry<'_>, at: usize) -> bool {
-    let listing = app.listing();
-    listing.is_picked(entry.id) || at == listing.cursor && listing.picked_count() == 0
-}
-
 fn cut(app: &Files, entry: &Entry<'_>) -> bool {
     let shown = app.listing().shown.as_ref();
     shown.is_some_and(|shown| app.is_cut(&shown.path_of(entry)))
