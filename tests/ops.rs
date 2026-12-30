@@ -8,8 +8,8 @@ use std::os::unix::fs::{PermissionsExt, symlink};
 use std::path::{Path, PathBuf};
 
 use files::ops::{
-    Answer, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive, plan_rename,
-    read_member, run, trash_list, unfinished,
+    Answer, Case, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive,
+    plan_rename, read_member, run, trash_list, unfinished,
 };
 
 struct Place {
@@ -400,12 +400,28 @@ fn the_plan_shows_what_many_renames_would_do() {
         start: 7,
         ..Rule::default()
     };
-    let names: Vec<_> = plan_rename(&paths, &rule).into_iter().map(|r| r.to).collect();
+    let names: Vec<_> = plan_rename(&paths, &rule).unwrap().into_iter().map(|r| r.to).collect();
     assert_eq!(names, ["trip 007.JPG", "trip 008.JPG"]);
     let same = Rule { template: "x{nope}".into(), ..Rule::default() };
-    let plan = plan_rename(&paths, &same);
+    let plan = plan_rename(&paths, &same).unwrap();
     assert_eq!(plan[0].to, "x{nope}");
     assert!(plan.iter().all(|r| r.problem.is_some()));
+
+    let names = |paths: &[PathBuf], rule: Rule| -> Vec<_> {
+        plan_rename(paths, &rule).unwrap().into_iter().map(|r| r.to).collect()
+    };
+    let regex = Rule {
+        find: "^IMG_([0-9]+)$".into(),
+        regex: true,
+        replace: "photo-$1".into(),
+        ..Rule::default()
+    };
+    assert_eq!(names(&paths, regex), ["photo-1.JPG", "photo-2.JPG"]);
+    let title = Rule { case: Case::Title, ..Rule::default() };
+    let shouted = [p.file("DON'T STOP_me 2ND.TXT", "")];
+    assert_eq!(names(&shouted, title), ["Don't Stop_Me 2nd.txt"]);
+    let broken = Rule { find: "(".into(), regex: true, ..Rule::default() };
+    assert!(plan_rename(&paths, &broken).is_err());
 }
 
 #[test]

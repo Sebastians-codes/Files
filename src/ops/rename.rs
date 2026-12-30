@@ -10,6 +10,7 @@ use std::path::{Path, PathBuf};
 
 use super::copy::{free_name, names_in, plain_name, rename_new};
 use super::job::Job;
+use super::pattern::Pattern;
 use super::{New, Step};
 
 /// How many names become others: "rename many".
@@ -17,6 +18,9 @@ use super::{New, Step};
 pub struct Rule {
     /// Replaced by `replace` wherever it is in the name before the extension.
     pub find: String,
+    /// `find` is a POSIX extended regular expression, and `replace` can name its groups as
+    /// `$1` to `$9`.
+    pub regex: bool,
     pub replace: String,
     /// `{name}`, `{ext}` (with its dot), `{n}` and `{n:3}` (padded). Empty: the name as it is.
     pub template: String,
@@ -31,6 +35,8 @@ pub enum Case {
     Kept,
     Lower,
     Upper,
+    /// Each word begins with a capital, the rest is small.
+    Title,
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -50,14 +56,17 @@ pub enum Problem {
     Taken,
 }
 
-/// What [`super::Op::Rename`] would do, for showing before it is done. Reads the disk.
-pub fn plan_rename(paths: &[PathBuf], rule: &Rule) -> Vec<Renaming> {
+/// What [`super::Op::Rename`] would do, for showing before it is done. Reads the disk. The error
+/// says what is wrong with the pattern.
+pub fn plan_rename(paths: &[PathBuf], rule: &Rule) -> Result<Vec<Renaming>, String> {
+    let wanted_pattern = rule.regex && !rule.find.is_empty();
+    let pattern = wanted_pattern.then(|| Pattern::new(&rule.find)).transpose()?;
     let mut plan: Vec<Renaming> = paths
         .iter()
         .zip(rule.start..)
         .map(|(path, number)| Renaming {
             from: path.clone(),
-            to: apply(path, rule, number),
+            to: apply(path, rule, pattern.as_ref(), number),
             problem: None,
         })
         .collect();
@@ -78,15 +87,18 @@ pub fn plan_rename(paths: &[PathBuf], rule: &Rule) -> Vec<Renaming> {
             None
         };
     }
-    plan
+    Ok(plan)
 }
 
-fn apply(path: &Path, rule: &Rule, number: u64) -> OsString {
+fn apply(path: &Path, rule: &Rule, pattern: Option<&Pattern>, number: u64) -> OsString {
     let name = path.file_name().unwrap_or_default().as_bytes();
     let folder = fs::symlink_metadata(path).is_ok_and(|meta| meta.is_dir());
     let dot = name.iter().rposition(|&b| b == b'.').filter(|&dot| dot > 0 && !folder);
     let (stem, extension) = name.split_at(dot.unwrap_or(name.len()));
-    let stem = replaced(stem, rule.find.as_bytes(), rule.replace.as_bytes());
+    let stem = match pattern {
+        Some(pattern) => pattern.replace(stem, rule.replace.as_bytes()),
+        None => replaced(stem, rule.find.as_bytes(), rule.replace.as_bytes()),
+    };
 
     let mut out = Vec::new();
     let mut template = match rule.template.as_str() {
@@ -128,6 +140,16 @@ fn apply(path: &Path, rule: &Rule, number: u64) -> OsString {
         (Case::Upper, Ok(text)) => out = text.to_uppercase().into_bytes(),
         (Case::Lower, Err(_)) => out.make_ascii_lowercase(),
         (Case::Upper, Err(_)) => out.make_ascii_uppercase(),
+        (Case::Title, Ok(text)) => {
+            // the extension is not a word of the name
+            let extension = std::str::from_utf8(extension).unwrap_or_default();
+            let (words, ending) = match text.strip_suffix(extension) {
+                Some(words) => (words, extension.to_lowercase()),
+                None => (text, String::new()),
+            };
+            out = (title(words) + &ending).into_bytes();
+        }
+        (Case::Title, Err(_)) => {}
     }
     OsString::from_vec(out)
 }
@@ -146,6 +168,21 @@ fn replaced(text: &[u8], find: &[u8], with: &[u8]) -> Vec<u8> {
                 rest = tail;
             }
         }
+    }
+    out
+}
+
+fn title(text: &str) -> String {
+    let mut inside = false;
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if inside {
+            out.extend(c.to_lowercase());
+        } else {
+            out.extend(c.to_uppercase());
+        }
+        // "don't" is one word
+        inside = c.is_alphanumeric() || inside && c == '\'';
     }
     out
 }

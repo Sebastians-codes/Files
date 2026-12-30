@@ -11,6 +11,7 @@ mod control;
 mod copy;
 mod job;
 mod journal;
+mod pattern;
 mod rename;
 mod trash;
 mod undo;
