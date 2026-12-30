@@ -106,8 +106,8 @@ enum Held {
     /// The line; whether it goes on playing once that is let go.
     Line(bool),
     Loudness,
-    /// The picture, last at this place in pixels.
-    Picture([f32; 2]),
+    /// The picture, last at this place in pixels, and whether it was moved.
+    Picture([f32; 2], bool),
 }
 
 impl Drop for Stage {
@@ -304,11 +304,12 @@ impl Stage {
         Placed { picture, frame, bar, plan }
     }
 
-    /// The cells a picture may take of `area`: a small one keeps its size, and the thumbnail
-    /// stands for one that fills it until that is known.
+    /// The cells a picture may take of `area`: a small one keeps its size, but for a video that
+    /// was given the whole window. The thumbnail stands for one that fills it until that is known.
     fn asked(&self, look: &Look, area: Rect, set: &Setting) -> Size {
         let room = if set.viewer { Size::new(area.w, area.h) } else { margins(area) };
-        if self.info.is_some() { natural(look, room, set.cell) } else { room }
+        let fills = self.info.is_none() || set.whole && self.moving().is_some();
+        if fills { room } else { natural(look, room, set.cell) }
     }
 
     /// How the picture of what stands still is decoded for `area`; the loupe shows it in frames
@@ -483,8 +484,9 @@ impl Stage {
                     }
                     Pointed::Done
                 }
+                // a click: one of two, maybe
+                Some(Held::Picture(_, false)) | None => Pointed::Nothing,
                 Some(_) => Pointed::Done,
-                None => Pointed::Nothing,
             },
             MouseKind::WheelUp | MouseKind::WheelDown => {
                 let on_sound = matches!(self.at(at), Some(Does::Sound | Does::Loudness));
@@ -528,7 +530,7 @@ impl Stage {
             None => {}
         }
         if self.loupe.as_ref().is_some_and(|loupe| loupe.is_cut()) {
-            self.held = Some(Held::Picture(pixel(event, set.cell)));
+            self.held = Some(Held::Picture(pixel(event, set.cell), false));
             return Pointed::Done;
         }
         if self.plays() && self.placed.picture.contains(at.x, at.y) {
@@ -539,12 +541,12 @@ impl Stage {
 
     fn motion(&mut self, event: &MouseEvent, at: Point, px: i32, set: &Setting) -> Pointed {
         match self.held {
-            Some(Held::Picture(last)) => {
+            Some(Held::Picture(last, moved)) => {
                 let now = pixel(event, set.cell);
                 if let Some(loupe) = &self.loupe {
                     loupe.drag([now[0] - last[0], now[1] - last[1]]);
                 }
-                self.held = Some(Held::Picture(now));
+                self.held = Some(Held::Picture(now, moved || now != last));
                 return Pointed::Done;
             }
             Some(_) => return self.drag(at, px, set),

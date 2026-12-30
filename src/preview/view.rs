@@ -419,6 +419,11 @@ impl Preview {
         }
     }
 
+    #[cfg(test)]
+    pub fn stage(&self) -> Option<&Stage> {
+        if let Content::Media(stage) = &self.content { Some(stage) } else { None }
+    }
+
     fn run(&self) -> Option<&Run> {
         match &self.content {
             Content::Media(stage) => stage.run(),
@@ -799,7 +804,14 @@ where
     type Event = PreviewEvent;
 
     fn flags(&self) -> Flags {
-        Flags { focusable: true, captures_mouse: true, ..Flags::default() }
+        Flags {
+            focusable: true,
+            // it is what holds the pointer until the button is up, wherever that is
+            clickable: true,
+            captures_mouse: true,
+            as_painted: true,
+            ..Flags::default()
+        }
     }
 
     fn prepare(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
@@ -878,6 +890,8 @@ where
         let event = match key.key {
             Key::Up | Key::Left if self.steps => PreviewEvent::Step(-1),
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
+            // from the whole window back into the smaller view first
+            Key::Escape if self.whole => PreviewEvent::Whole,
             Key::Space | Key::Escape => PreviewEvent::Close,
             Key::Char if key.ch == 'q' => PreviewEvent::Quit,
             Key::Char if key.ch == '/' => return self.open_find(cx),
@@ -943,10 +957,27 @@ where
         }
     }
 
+    /// Two clicks are on the same thing on one sign, on one row of a text, and on one picture.
+    fn click_element(&self, _cx: &View<'_, A>, at: Point) -> u64 {
+        match &self.content {
+            Content::Media(stage) => stage.at(at).map_or(u64::MAX, |does| does as u64),
+            _ => at.y as u64,
+        }
+    }
+
     fn double_click(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, at: Point) {
+        let rect = cx.ui.rect();
+        if !self.areas(Size::new(rect.w, rect.h)).content.contains(at.x, at.y) {
+            return;
+        }
         match &mut self.content {
             Content::Code(code) => code.select_word(at),
-            Content::Pages(pages) => pages.select_word(at),
+            Content::Pages(pages) => {
+                pages.select_word(at);
+                if pages.needs_words() {
+                    self.need_words(cx);
+                }
+            }
             Content::Media(_) => self.media_double_click(cx, at),
             _ => {}
         }

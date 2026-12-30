@@ -167,6 +167,12 @@ impl Loupe {
         cut(outline(self.side, state.want, state.room), state.room.size).map(|at| at / scale)
     }
 
+    /// What of the picture is in the middle of its room.
+    #[cfg(test)]
+    pub fn middle(&self) -> [f32; 2] {
+        self.state().want.middle
+    }
+
     /// Whether there is more of it than its room shows.
     pub fn is_cut(&self) -> bool {
         let state = self.state();

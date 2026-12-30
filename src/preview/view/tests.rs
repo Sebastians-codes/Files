@@ -176,6 +176,11 @@ impl Rig {
         }
     }
 
+    fn click(&mut self, x: i32, y: i32) {
+        self.mouse(MouseKind::Press, x, y);
+        self.mouse(MouseKind::Release, x, y);
+    }
+
     fn mouse(&mut self, kind: MouseKind, x: i32, y: i32) {
         let (px, py) = (-1, -1);
         let (shift, ctrl, alt) = (false, false, false);
@@ -453,6 +458,28 @@ fn words_are_found_in_a_text_and_the_field_goes_with_the_file() {
     assert_eq!(rig.row(13), "");
     rig.write("/be");
     assert!(rig.row(13).ends_with("1 of 3"), "{}", rig.row(13));
+}
+
+#[test]
+fn two_clicks_select_a_word_wherever_the_file_has_it() {
+    let mut rig = Rig::new("view-word");
+    let code = rig.file("code", "a bee\na bean\na bed\nnothing\n");
+    rig.show(&code);
+    rig.settle();
+    let y = (0..14).find(|&y| rig.row(y).ends_with("a bean")).unwrap();
+    let x = rig.ui.screen().row_text(y).find("bean").unwrap() as i32 + 1;
+    let selected = |rig: &Rig| match &rig.widget().content {
+        Content::Code(code) => code.selected_text().map(Cow::into_owned),
+        _ => panic!("a text"),
+    };
+    rig.click(x, y);
+    assert_eq!(selected(&rig), None);
+    rig.click(x, y);
+    assert_eq!(selected(&rig).as_deref(), Some("bean"));
+    // two on different lines are not a pair
+    rig.click(x, y);
+    rig.click(x, y + 1);
+    assert_eq!(selected(&rig), None);
 }
 
 #[test]
