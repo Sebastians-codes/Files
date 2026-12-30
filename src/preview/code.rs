@@ -279,6 +279,8 @@ impl Code {
             MouseKind::Release if self.selecting => {
                 self.selecting = false;
                 self.selection = self.selection.filter(|(from, to)| from != to);
+                // a click otherwise: one of two, maybe
+                return self.selection.is_some();
             }
             _ => return false,
         }

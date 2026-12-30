@@ -4,7 +4,7 @@
 use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
-use super::{Files, Msg, Shows, format, place_preview};
+use super::{Files, Msg, format, place_preview};
 use crate::settings::{OPTIONS, Preview, Values};
 
 /// Options that do nothing yet: each comes back with what it does.
@@ -114,7 +114,7 @@ impl Files {
                 self.beside = now.preview;
                 place_preview(ui, self.panes, &now, now.preview);
             }
-            self.set_shows(ui, Shows { side, ..self.shows });
+            self.set_side(ui, side);
         }
         if before.split != now.split {
             self.show_two(ui, now.split);

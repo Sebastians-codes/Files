@@ -8,6 +8,7 @@ use std::sync::Arc;
 use std::time::{Duration, SystemTime};
 
 use qxtui::anim::AnimId;
+use qxtui::color::Color;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::theme::ThemeRole;
 use qxtui::core::{App, Cancel, Cx, Flags, View, Widget, WidgetId};
@@ -21,28 +22,28 @@ use super::find::{self, Find, Typed};
 use super::foot::Foot;
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
-use super::media::{self, Fit, Info, Look};
+use super::loupe::Level;
+use super::media::{Fit, Info, Look};
 use super::pages::{self, Pages, Print, Zoom};
 use super::pdf;
 use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
 use super::prose::Prose;
-use super::stage::{LOUDER, Pointed, Stage, clock, margins, natural};
+use super::stage::{LOUDER, Pointed, Setting, Stage, clock};
 use super::text::Text;
 use super::thumbs::Thumbs;
 use super::tool::Failed;
 
+use media::{Opened, open};
 use paper::{Read, Reading};
 
+mod media;
+pub use media::NOTCH;
 mod paper;
 
 /// Somebody who walks on within this time doesn't want the file decoded.
 const SETTLE: Duration = Duration::from_millis(60);
 /// How long the room has to keep its size before a picture is decoded for it.
 const REFIT: Duration = Duration::from_millis(150);
-/// How often the time of what plays is painted.
-const TIME: Duration = Duration::from_millis(100);
-/// How far an arrow goes in something that plays, in seconds.
-const LEAP: f64 = 5.0;
 /// How many files are kept ready at most.
 const AHEAD: usize = 4;
 
@@ -50,6 +51,10 @@ const SETTLED: u32 = 0;
 const RESIZED: u32 = 1;
 const CLOCK: u32 = 2;
 const READING: u32 = 3;
+const LEAVING: u32 = 4;
+const FADING: u32 = 5;
+const WHEELED: u32 = 6;
+const RESTED: u32 = 7;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -73,10 +78,19 @@ pub enum PreviewEvent {
     Shown(Facts),
     /// An arrow key its content had no use for: show the file before (-1) or after (1).
     Step(i32),
+    /// The file asked for can't be read; what is wrong with it is on the screen.
+    Failed,
     /// Space or Escape: done with the preview.
     Close,
     /// q: done with what the preview is part of.
     Quit,
+    /// The picture is to have all the room there is, or no longer.
+    Whole,
+    /// How much of what floats over the picture is to be seen, from 0 to 1.
+    Light(f32),
+    /// It is gone: how far the file it showed had played, and how loud, of 100, and whether heard
+    /// at all.
+    Left { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
 }
 
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
@@ -90,6 +104,13 @@ pub struct Preview {
     pub plays: bool,
     /// Whether the arrows ask for the next file; else they go through a long one.
     pub steps: bool,
+    /// Whether it is the one large view over the window: it stands on the viewer's ground, and
+    /// one can look closer at a picture.
+    pub viewer: bool,
+    /// Whether it has the whole window.
+    pub whole: bool,
+    /// Whether there are other files to go to.
+    pub many: bool,
     types: Types,
     thumbs: Thumbs,
     players: &'static [Player],
@@ -129,6 +150,15 @@ pub struct Preview {
     hurried: bool,
     refit: Option<AnimId>,
     clock: Option<AnimId>,
+    /// The bar goes when this ends, and by this.
+    leaves: Option<AnimId>,
+    fading: Option<AnimId>,
+    /// Runs since the wheel went on to another file.
+    wheeled: Option<AnimId>,
+    /// Runs while the pointer has only just come to a sign of the bar.
+    rests: Option<AnimId>,
+    /// Where in a file it begins to play.
+    begins: Option<(PathBuf, f64)>,
 }
 
 enum Content {
@@ -137,7 +167,7 @@ enum Content {
     Words(String),
     Code(Code),
     Prose(Prose),
-    Media(Stage),
+    Media(Box<Stage>),
     Pages(Pages),
 }
 
@@ -155,12 +185,6 @@ enum Ready {
     Page(Print, Vec<u8>),
 }
 
-struct Opened {
-    info: Info,
-    /// Its picture's pixels, if they were wanted.
-    still: Option<(Fit, Vec<u8>)>,
-}
-
 enum Said {
     /// What the job of this turn found.
     Job(u64, Answer),
@@ -170,6 +194,9 @@ enum Said {
     Near(PathBuf, Option<Box<Near>>),
     /// Of the content with this number.
     Read(u64, Read),
+    Drawn(u64),
+    Sharp(u64, Vec<Arc<Level>>),
+    Letters(u64, Option<(Size, Vec<u8>)>),
 }
 
 enum Found {
@@ -186,15 +213,6 @@ enum Answer {
     Opened(Result<Opened, Failed>),
 }
 
-/// The room a picture is decoded for.
-#[derive(Clone, Copy)]
-struct Room {
-    cells: Size,
-    cell: Size,
-    /// Whether what moves is to have a still picture.
-    stills: bool,
-}
-
 impl Preview {
     pub fn new(types: Types, thumbs: Thumbs) -> Self {
         Self {
@@ -202,6 +220,9 @@ impl Preview {
             detail: None,
             plays: true,
             steps: true,
+            viewer: false,
+            whole: false,
+            many: false,
             types,
             thumbs,
             players: PLAYERS,
@@ -230,6 +251,11 @@ impl Preview {
             hurried: false,
             refit: None,
             clock: None,
+            leaves: None,
+            fading: None,
+            wheeled: None,
+            rests: None,
+            begins: None,
         }
     }
 
@@ -288,6 +314,11 @@ impl Preview {
         });
     }
 
+    /// What tells its files' types and has their small pictures.
+    pub(super) fn sources(&self) -> (Types, Thumbs) {
+        (Arc::clone(&self.types), self.thumbs.clone())
+    }
+
     /// The files likely to be asked for next, the likeliest first: they are made ready while
     /// nothing else is to do, so that [`Preview::show`] has them at once.
     pub fn ahead<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, paths: &[PathBuf])
@@ -321,8 +352,8 @@ impl Preview {
         let next = likely.find(|&path| Some(path) != self.path.as_ref() && !is_ready(path));
         let Some(path) = next.cloned() else { return };
         let (types, thumbs) = (Arc::clone(&self.types), self.thumbs.clone());
-        let room = self.room(cx);
         let rect = cx.ui.rect();
+        let room = self.room(&mut cx.ui, rect);
         let sheet = self.paper_areas(Size::new(rect.w, rect.h), 0).content;
         let is_full = cx.ui.pictures_can().colors == Colors::Full;
         let (zoom, whole) = (self.next_zoom(), rect.w);
@@ -330,14 +361,14 @@ impl Preview {
         self.preparing = cx.ui.spawn(move |cancel| {
             let near = load::look(&path, &types, &thumbs, cancel).ok().map(|looked| {
                 let ready = match &looked.body {
-                    Body::Media { format, .. } if room.cells.w > 0 && room.cells.h > 0 => {
-                        open(&path, *format, None, room, cancel).ok().map(Ready::Media)
+                    Body::Media { format, .. } if !room.is_empty() => {
+                        open(&path, *format, None, &room, cancel).ok().map(Ready::Media)
                     }
                     Body::Paper { paper, contents, .. } if is_full && sheet.h > 0 => {
                         let list = contents.as_ref().map_or(0, |list| list.columns(whole));
                         let area = Rect { w: sheet.w - list, ..sheet };
                         let first =
-                            pages::lay_out(&paper.pages, zoom, pages::room(area), room.cell);
+                            pages::lay_out(&paper.pages, zoom, pages::room(area), room.set.cell);
                         let print = first[0].print;
                         let page = pdf::page(&path, paper, 0, print, cancel);
                         page.ok().map(|pixels| Ready::Page(print, pixels))
@@ -388,6 +419,11 @@ impl Preview {
         }
     }
 
+    #[cfg(test)]
+    pub fn stage(&self) -> Option<&Stage> {
+        if let Content::Media(stage) = &self.content { Some(stage) } else { None }
+    }
+
     fn run(&self) -> Option<&Run> {
         match &self.content {
             Content::Media(stage) => stage.run(),
@@ -419,10 +455,19 @@ impl Preview {
         self.job = cx.ui.spawn(move |cancel| Box::new(Said::Job(turn, work(cancel))));
     }
 
-    fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
+    fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, mut content: Content) {
+        if let (Content::Media(new), Content::Media(old)) = (&mut content, &mut self.content) {
+            new.follows(old);
+        }
         self.zoom = self.next_zoom();
         self.part += 1;
-        let timers = [self.clock.take(), self.refit.take(), self.close_reading()];
+        let timers = [
+            self.clock.take(),
+            self.refit.take(),
+            self.leaves.take(),
+            self.fading.take(),
+            self.close_reading(),
+        ];
         for timer in timers.into_iter().flatten() {
             cx.ui.cancel(timer);
         }
@@ -464,7 +509,7 @@ impl Preview {
                     tiles: None,
                 });
                 let picture = small.map(|thumb| cx.ui.picture(thumb.still()));
-                Content::Media(Stage::new(format, look, picture))
+                Content::Media(Box::new(Stage::new(format, look, picture)))
             }
         };
         self.set_content(cx, content);
@@ -556,195 +601,6 @@ impl Preview {
             Content::Media(_) if !self.hurried => self.decode(cx),
             _ => {}
         }
-    }
-
-    fn room<A: App>(&self, cx: &Cx<'_, A, PreviewEvent>) -> Room {
-        let rect = cx.ui.rect();
-        Room {
-            cells: margins(self.areas(Size::new(rect.w, rect.h)).content),
-            cell: cx.ui.cell_pixels(),
-            stills: !self.plays,
-        }
-    }
-
-    /// Opens what a decoder is needed for, decodes it for the room there is now, or lets it
-    /// play: whatever is still to be done.
-    fn decode<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
-    where
-        A::Msg: Send,
-    {
-        let room = self.room(cx);
-        let plays = self.plays;
-        let (Content::Media(stage), Some(path)) = (&mut self.content, self.path.clone()) else {
-            return;
-        };
-        // without a place yet it comes once it has one
-        if room.cells.w < 1 || room.cells.h < 1 {
-            return;
-        }
-        if let (Some((look, _)), Some((_, run))) = (stage.moving(), &stage.run) {
-            let can = cx.ui.pictures_can();
-            let fit = fitted(&look, room.cells, room.cell, Some(can.video));
-            run.refit(fit);
-            stage.fit = Some(fit);
-            return;
-        }
-        if plays && stage.run.is_none() && stage.plays() {
-            self.play(cx);
-        }
-        let Content::Media(stage) = &mut self.content else { return };
-        if stage.moving().is_some() && plays {
-            return;
-        }
-        let look = stage.info.as_ref().and_then(|info| info.picture);
-        let fit = look.map(|look| fitted(&look, room.cells, room.cell, None));
-        if stage.info.is_some() && (look.is_none() || fit == stage.fit) {
-            return;
-        }
-        let (format, known) = (stage.format, stage.info.clone());
-        self.start(cx, move |cancel| Answer::Opened(open(&path, format, known, room, cancel)));
-    }
-
-    /// Takes in what a job found when it opened the file.
-    fn open_up<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, Opened { info, still }: Opened)
-    where
-        A::Msg: Send,
-    {
-        let Content::Media(stage) = &mut self.content else { return };
-        if let Some((fit, pixels)) = still {
-            stage.picture = Some(cx.ui.picture(Still::pixels(fit.pixels, Pixels::Rgba, pixels)));
-            stage.fit = Some(fit);
-        }
-        // the shape of the small picture stands for it until there is another
-        stage.look = info.picture.or(stage.look);
-        if let Some(facts) = &mut self.facts {
-            facts.content = said(&info);
-        }
-        stage.info = Some(info);
-        self.told(cx);
-    }
-
-    // ---- playing ---------------------------------------------------------------------------
-
-    /// Lets the video or the sound begin.
-    fn play<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
-    where
-        A::Msg: Send,
-    {
-        let Room { cells, cell, .. } = self.room(cx);
-        let can = cx.ui.pictures_can();
-        let (Content::Media(stage), Some(path)) = (&mut self.content, self.path.clone()) else {
-            return;
-        };
-        let has_sound = stage.info.as_ref().is_some_and(|info| info.sound);
-        let mut screen = None;
-        if let Some((look, rate)) = stage.moving().filter(|_| can.colors != Colors::None) {
-            let fit = fitted(&look, cells, cell, Some(can.video));
-            let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
-            stage.coming = Some((picture, fit));
-            screen = Some(Screen { frames, rate: rate.min(f64::from(can.rate.max(1))) });
-        }
-        if screen.is_none() && !has_sound {
-            return;
-        }
-        let fit = stage.coming.as_ref().map(|(_, fit)| *fit);
-        let run = Arc::new(Run::new(fit, has_sound, 0.0, false));
-        run.set_volume(self.volume, self.muted);
-        self.search_turn += 1;
-        let number = self.search_turn;
-        stage.run = Some((number, Arc::clone(&run)));
-        let source = Source { path, format: stage.format };
-        let (me, sender, players) = (cx.ui.me(), cx.ui.sender(), self.players);
-        _ = cx.ui.spawn(move |_| {
-            let say = |note| sender.to(me, Said::Playing(number, Ok(note)));
-            let end = run.play(&source, screen, players, &say);
-            Box::new(Said::Playing(number, end.map(|()| Note::Changed)))
-        });
-        self.keep_time(cx);
-    }
-
-    /// The time is painted for as long as it goes on.
-    fn keep_time<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
-        let goes = match &self.content {
-            Content::Media(stage) if stage.has_bar() => {
-                stage.run().map(Run::standing).is_some_and(|now| !now.paused && !now.over)
-            }
-            _ => false,
-        };
-        if goes && self.clock.is_none() {
-            self.clock = Some(cx.ui.every(CLOCK, TIME));
-        } else if !goes && let Some(timer) = self.clock.take() {
-            cx.ui.cancel(timer);
-        }
-    }
-
-    fn toggle<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) -> bool
-    where
-        A::Msg: Send,
-    {
-        match &self.content {
-            Content::Media(stage) if stage.run().is_some() => stage.run().map(Run::toggle),
-            Content::Media(stage) if stage.plays() => {
-                self.play(cx);
-                None
-            }
-            _ => return false,
-        };
-        self.keep_time(cx);
-        true
-    }
-
-    fn playing<A: App>(
-        &mut self,
-        cx: &mut Cx<'_, A, PreviewEvent>,
-        number: u64,
-        note: Result<Note, Failed>,
-    ) {
-        let Content::Media(stage) = &mut self.content else { return };
-        if stage.run.as_ref().map(|(number, _)| *number) != Some(number) {
-            return;
-        }
-        match note {
-            Ok(Note::Seen) => {
-                if let Some((picture, fit)) = stage.coming.take() {
-                    stage.look = stage.info.as_ref().and_then(|info| info.picture);
-                    (stage.picture, stage.fit) = (Some(picture), Some(fit));
-                }
-            }
-            Ok(Note::Changed) => {}
-            Err(failed) => return self.set_content(cx, Content::Words(failed.to_string())),
-        }
-        self.keep_time(cx);
-    }
-
-    /// The keys of what plays.
-    fn media_key<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: &KeyEvent) -> bool
-    where
-        A::Msg: Send,
-    {
-        let Content::Media(stage) = &self.content else { return false };
-        if !stage.plays() {
-            return false;
-        }
-        match key.key {
-            Key::Enter => return self.toggle(cx),
-            Key::Left | Key::Right if key.shift && stage.has_bar() => {
-                let by = if key.key == Key::Left { -LEAP } else { LEAP };
-                if let Some(run) = stage.run() {
-                    stage.seek(run.standing().at + by);
-                }
-            }
-            Key::Char => match key.ch {
-                'p' => return self.toggle(cx),
-                'm' => self.set_volume(self.volume, self.muted),
-                '+' | '=' => self.set_volume(self.volume + LOUDER, true),
-                '-' => self.set_volume(self.volume - LOUDER, true),
-                _ => return false,
-            },
-            _ => return false,
-        }
-        self.keep_time(cx);
-        true
     }
 
     // ---- finding ---------------------------------------------------------------------------
@@ -850,7 +706,7 @@ impl Preview {
         let percent = match &self.content {
             Content::Code(code) => code.rows().percent(),
             Content::Prose(prose) => prose.rows().percent(),
-            Content::Media(stage) if !stage.has_bar() => {
+            Content::Media(stage) if !stage.has_line() => {
                 return stage
                     .run()
                     .filter(|run| run.standing().paused)
@@ -864,7 +720,7 @@ impl Preview {
     fn paint_caption(&self, canvas: &mut Canvas<'_>) {
         let shown = self.facts.as_ref().map(|facts| &facts.path).or(self.path.as_ref());
         let Some(path) = shown else { return };
-        let bg = canvas.color(ThemeRole::PanelBg);
+        let bg = self.ground(canvas.theme());
         let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
         let mut right = canvas.width() - 1;
         if let Some(position) = self.position(Size::new(canvas.width(), canvas.height())) {
@@ -908,11 +764,9 @@ impl Preview {
         if let Some(reading) = &self.reading {
             return self.paper_areas(size, reading.columns(size.w));
         }
-        let (spacious, top) = (size.h >= SPACIOUS, self.top(size));
-        let bar = matches!(&self.content, Content::Media(stage) if stage.has_bar());
-        let foot = (self.find.is_some() || bar) && size.h > top + 2;
-        // what plays keeps a free row over its bar, as it has one under the caption
-        let under = i32::from(foot) + i32::from(foot && bar && spacious);
+        let top = self.top(size);
+        let foot = self.find.is_some() && size.h > top + 2;
+        let under = i32::from(foot);
         Areas {
             list: None,
             content: Rect::new(0, top, size.w, (size.h - top - under).max(0)),
@@ -943,41 +797,6 @@ struct Areas {
     foot: Option<i32>,
 }
 
-/// `most` is what the terminal can take of a video.
-fn fitted(look: &Look, room: Size, cell: Size, most: Option<Size>) -> Fit {
-    media::fit(look, natural(look, room, cell), cell, most)
-}
-
-fn open(
-    path: &Path,
-    format: Format,
-    known: Option<Info>,
-    room: Room,
-    cancel: &Cancel,
-) -> Result<Opened, Failed> {
-    let info = match known {
-        Some(info) => info,
-        None => media::probe(path, format, cancel)?,
-    };
-    let Some(look) = info.picture.filter(|look| look.rate.is_none() || room.stills) else {
-        return Ok(Opened { info, still: None });
-    };
-    let fit = fitted(&look, room.cells, room.cell, None);
-    // many a video begins in black
-    let later = look.rate.is_some() && info.length.is_some_and(|length| length > 6.0);
-    let pixels = media::still(path, format, &look, fit, if later { 3.0 } else { 0.0 }, cancel)?;
-    Ok(Opened { info, still: Some((fit, pixels)) })
-}
-
-fn said(info: &Info) -> Vec<String> {
-    let named = [&info.title, &info.artist, &info.album].into_iter().flatten().cloned();
-    // a cover's size says nothing of the song
-    let is_song = info.sound && info.picture.is_none_or(|look| look.rate.is_none());
-    let size = info.picture.filter(|_| !is_song);
-    let size = size.map(|look| format!("{} × {}", look.width.round(), look.height.round()));
-    named.chain(size).chain(info.length.map(clock)).collect()
-}
-
 impl<A: App> Widget<A> for Preview
 where
     A::Msg: Send,
@@ -985,15 +804,23 @@ where
     type Event = PreviewEvent;
 
     fn flags(&self) -> Flags {
-        Flags { focusable: true, captures_mouse: true, ..Flags::default() }
+        Flags {
+            focusable: true,
+            // it is what holds the pointer until the button is up, wherever that is
+            clickable: true,
+            captures_mouse: true,
+            as_painted: true,
+            ..Flags::default()
+        }
     }
 
     fn prepare(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
         self.turn_pages(cx);
+        self.dress(cx);
     }
 
     fn paint(&mut self, cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
-        let bg = canvas.color(ThemeRole::PanelBg);
+        let bg = self.ground(canvas.theme());
         canvas.fill(bg);
         if self.caption {
             self.paint_caption(canvas);
@@ -1003,6 +830,11 @@ where
         if area.h < 1 || area.w < 4 {
             return;
         }
+        let graphics = cx.graphics();
+        let set = Setting {
+            masks: cx.mask_cell(),
+            ..self.setting(canvas.theme(), graphics.colors, graphics.cell)
+        };
         match &mut self.content {
             Content::None => {}
             Content::Words(words) => {
@@ -1011,14 +843,7 @@ where
             }
             Content::Code(code) => code.paint(canvas, area, bg),
             Content::Prose(prose) => prose.paint(canvas, area, bg),
-            Content::Media(stage) => {
-                let graphics = cx.graphics();
-                stage.top = self.caption && self.detail.is_some();
-                stage.paint(canvas, area, graphics.colors, graphics.cell);
-                if let Some(y) = foot {
-                    stage.paint_bar(canvas, y, self.volume, self.muted);
-                }
-            }
+            Content::Media(stage) => stage.paint(canvas, area, &set),
             Content::Pages(pages) => pages.paint(canvas, bg),
         }
         self.paint_reading(canvas, list, foot.filter(|_| self.find.is_none()));
@@ -1039,6 +864,7 @@ where
     }
 
     fn key(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: &KeyEvent) -> bool {
+        self.wake(cx);
         if self.find.is_some() && self.find_key(cx, key) {
             return true;
         }
@@ -1064,6 +890,8 @@ where
         let event = match key.key {
             Key::Up | Key::Left if self.steps => PreviewEvent::Step(-1),
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
+            // from the whole window back into the smaller view first
+            Key::Escape if self.whole => PreviewEvent::Whole,
             Key::Space | Key::Escape => PreviewEvent::Close,
             Key::Char if key.ch == 'q' => PreviewEvent::Quit,
             Key::Char if key.ch == '/' => return self.open_find(cx),
@@ -1079,6 +907,21 @@ where
             self.look_for(cx);
         }
         true
+    }
+
+    fn hover_item(&self, cx: &View<'_, A>, x: i32, y: i32) -> Option<u64> {
+        if self.viewer {
+            // the library's lies on the bar: what a sign is for stands over it instead
+            return None;
+        }
+        let rect = cx.rect();
+        self.hint(Point::new(x - rect.x, y - rect.y)).map(|(does, _)| does as u64)
+    }
+
+    fn tooltip(&self, cx: &View<'_, A>, item: u64) -> Option<String> {
+        let (rect, at) = (cx.rect(), cx.pointer()?);
+        let (does, hint) = self.hint(Point::new(at.x - rect.x, at.y - rect.y))?;
+        (does as u64 == item).then(|| hint.into_owned())
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, event: &MouseEvent) -> bool {
@@ -1099,40 +942,53 @@ where
         if self.reading_mouse(cx, event, Point::new(event.x - origin.x, event.y - origin.y)) {
             return true;
         }
-        let pointed = match &mut self.content {
-            Content::Code(code) => return code.mouse(event, origin, cell.h),
-            Content::Prose(prose) => return prose.mouse(event, origin, cell.h),
-            Content::Media(stage) => stage.mouse(event, origin, cell),
+        match &mut self.content {
+            Content::Code(code) => code.mouse(event, origin, cell.h),
+            Content::Prose(prose) => prose.mouse(event, origin, cell.h),
+            Content::Media(_) => self.media_mouse(cx, event),
             Content::Pages(pages) => {
                 let used = pages.mouse(event, origin, cell);
                 if pages.needs_words() {
                     self.need_words(cx);
                 }
-                return used;
+                used
             }
-            _ => return false,
-        };
-        match pointed {
-            Pointed::Nothing => return false,
-            Pointed::Done => {}
-            Pointed::Toggle => return self.toggle(cx),
-            Pointed::Mute => self.set_volume(self.volume, self.muted),
-            Pointed::Louder(by) => self.set_volume(self.volume + by, true),
+            _ => false,
         }
-        self.keep_time(cx);
-        true
     }
 
-    fn double_click(&mut self, _cx: &mut Cx<'_, A, PreviewEvent>, at: Point) {
+    /// Two clicks are on the same thing on one sign, on one row of a text, and on one picture.
+    fn click_element(&self, _cx: &View<'_, A>, at: Point) -> u64 {
+        match &self.content {
+            Content::Media(stage) => stage.at(at).map_or(u64::MAX, |does| does as u64),
+            _ => at.y as u64,
+        }
+    }
+
+    fn double_click(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, at: Point) {
+        let rect = cx.ui.rect();
+        if !self.areas(Size::new(rect.w, rect.h)).content.contains(at.x, at.y) {
+            return;
+        }
         match &mut self.content {
             Content::Code(code) => code.select_word(at),
-            Content::Pages(pages) => pages.select_word(at),
+            Content::Pages(pages) => {
+                pages.select_word(at);
+                if pages.needs_words() {
+                    self.need_words(cx);
+                }
+            }
+            Content::Media(_) => self.media_double_click(cx, at),
             _ => {}
         }
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, _to: WidgetId) {
         if self.pointer_left_list() {
+            cx.ui.repaint();
+        }
+        if let Content::Media(stage) = &mut self.content {
+            stage.left();
             cx.ui.repaint();
         }
     }
@@ -1178,6 +1034,13 @@ where
                 }
                 self.make_ready(cx);
             }
+            LEAVING => self.leave(cx),
+            WHEELED => self.wheeled = None,
+            RESTED => {
+                self.rests = None;
+                self.tell();
+                cx.ui.repaint();
+            }
             READING => {
                 self.waited();
                 self.need_words(cx);
@@ -1191,8 +1054,22 @@ where
                     self.decode(cx);
                 }
             }
-            _ => self.keep_time(cx),
+            _ => {
+                self.keep_time(cx);
+                cx.ui.repaint();
+            }
         }
+    }
+
+    fn animate(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: u32, value: f32) {
+        if key == FADING {
+            self.set_light(cx, value);
+        }
+    }
+
+    fn detached(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        let (standing, volume) = (self.standing(), self.volume());
+        cx.ui.emit(PreviewEvent::Left { standing, volume });
     }
 
     fn resized(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, _from: Rect, _to: Rect) {
@@ -1201,6 +1078,10 @@ where
         }
         if matches!(self.content, Content::Media(_) | Content::Pages(_)) {
             self.refit = Some(cx.ui.after(RESIZED, REFIT));
+        }
+        // the signs have moved away from under a pointer that stands still
+        if let Content::Media(stage) = &mut self.content {
+            stage.left();
         }
     }
 
@@ -1228,6 +1109,20 @@ where
                 return;
             }
             Said::Playing(number, note) => return self.playing(cx, number, note),
+            Said::Drawn(part) | Said::Sharp(part, _) | Said::Letters(part, _)
+                if part != self.part =>
+            {
+                return;
+            }
+            Said::Drawn(_) => {
+                self.drawn();
+                return self.wake(cx);
+            }
+            Said::Sharp(_, levels) => return self.sharp(levels),
+            Said::Letters(_, drawn) => {
+                self.letters(cx, drawn);
+                return cx.ui.repaint();
+            }
             Said::Near(path, near) => {
                 if self.prepared.as_ref() != Some(&path) {
                     return;
@@ -1270,6 +1165,7 @@ where
         };
         if let Some(failed) = failed.filter(|failed| *failed != Failed::Cancelled) {
             self.set_content(cx, Content::Words(failed.to_string()));
+            cx.ui.emit(PreviewEvent::Failed);
         }
         if self.stale && !self.busy {
             self.look_again(cx);

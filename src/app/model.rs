@@ -91,6 +91,10 @@ impl Listing {
         }
     }
 
+    pub fn picked(&self) -> &HashSet<Id> {
+        &self.picked
+    }
+
     pub fn picked_count(&self) -> usize {
         self.picked.len()
     }

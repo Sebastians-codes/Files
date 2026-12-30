@@ -6,13 +6,17 @@
 //! jobs of the app's; they are shared with the desktop's other programs.
 
 mod alone;
+mod bar;
+mod blend;
 pub mod code;
 mod contents;
 mod find;
 mod foot;
+mod glass;
 mod header;
 pub mod kind;
 mod load;
+mod loupe;
 mod markup;
 pub mod media;
 mod pages;
@@ -20,14 +24,20 @@ mod pdf;
 pub mod play;
 mod prose;
 pub mod scroll;
+mod signs;
 mod stage;
+mod strip;
 pub mod text;
 pub mod thumbs;
+mod tones;
 pub mod tool;
 mod view;
+mod viewer;
 
 pub use alone::view;
 pub use kind::Kind;
+pub use load::kind_of;
 pub use thumbs::{Edge, Thumb, Thumbs};
 pub use tool::Failed;
 pub use view::{Facts, Preview, PreviewEvent, Types};
+pub use viewer::{Viewer, ViewerEvent};
