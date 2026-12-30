@@ -44,6 +44,8 @@ pub struct Setting {
     pub whole: bool,
     /// There are others to go to.
     pub steps: bool,
+    /// The bar's body is there for what is written on it.
+    pub lit: bool,
     pub volume: i32,
     pub muted: bool,
 }
@@ -310,6 +312,17 @@ impl Stage {
         self.loupe.is_none() && self.loupes().next().is_some()
     }
 
+    /// Whether what is written on the bar would be there before the bar's body, which comes with
+    /// the next frame.
+    pub fn is_dark(&self) -> bool {
+        let has_bar = match (&self.loupe, self.run()) {
+            (Some(loupe), _) => loupe.has_bar(),
+            (None, Some(run)) => run.has_bar(),
+            (None, None) => return false,
+        };
+        self.light < 0.5 && !has_bar && self.fit.is_some()
+    }
+
     /// The part of `area` that what it is looked at through has: drawn for another room it keeps
     /// its size until there is one for this.
     pub fn stands(&self, area: Rect) -> Rect {
@@ -510,7 +523,7 @@ impl Stage {
     /// What is written on the bar. The cells go when they have become as the bar's body, which
     /// the picture under them has too: from there on that fades.
     fn paint_bar(&self, canvas: &mut Canvas<'_>, set: &Setting) {
-        let Some(shows) = self.shows(set).filter(|_| self.light > 0.5) else { return };
+        let Some(shows) = self.shows(set).filter(|_| set.lit && self.light > 0.5) else { return };
         let Placed { bar, plan, .. } = &self.placed;
         if bar.is_empty() {
             return;
@@ -794,6 +807,7 @@ mod tests {
             viewer: true,
             whole: false,
             steps: true,
+            lit: true,
             volume: 100,
             muted: false,
         }

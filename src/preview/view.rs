@@ -63,6 +63,7 @@ const WHEELED: u32 = 6;
 const RESTED: u32 = 7;
 const LEFT: u32 = 8;
 const HELD: u32 = 9;
+const LIT: u32 = 10;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -180,6 +181,8 @@ pub struct Preview {
     /// The bar goes when this ends, and by this.
     leaves: Option<AnimId>,
     fading: Option<AnimId>,
+    /// What is written on the bar waits for the frame with the bar's body, at most this long.
+    lights: Option<AnimId>,
     /// Runs since the wheel went on to another file.
     wheeled: Option<AnimId>,
     /// Runs while the pointer has only just come to a sign of the bar.
@@ -303,6 +306,7 @@ impl Preview {
             clock: None,
             leaves: None,
             fading: None,
+            lights: None,
             wheeled: None,
             rests: None,
             begins: None,
@@ -1316,6 +1320,7 @@ where
             }
             WHEELED => self.wheeled = None,
             HELD => self.filled(cx),
+            LIT => self.light_up(cx),
             RESTED => {
                 self.rests = None;
                 self.tell();

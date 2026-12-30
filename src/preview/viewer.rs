@@ -162,7 +162,8 @@ impl Viewer {
         }
         self.strip.point(None);
         let row = to as f32;
-        if cx.ui.theme().shapes.glide > 0 {
+        // where nobody sees it there is nothing to glide
+        if cx.ui.theme().shapes.glide > 0 && !self.whole {
             let from = self.strip.at.clamp(row - PAST, row + PAST);
             let glide =
                 Transition { duration: GLIDE, easing: Easing::OutCubic, ..Transition::default() };
@@ -273,11 +274,16 @@ where
         Some(self.places(screen, cx.graphics().colors).content)
     }
 
-    /// The small pictures are drawn before a frame, not in it: they are a picture themselves.
+    /// The small pictures are drawn before a frame, not in it: they are a picture themselves,
+    /// which takes a way of its own to the terminal and may be there after the cells. So they are
+    /// kept as they are to be while the file has the whole window too.
     fn prepare(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
         let colors = cx.ui.pictures_can().colors;
-        let Places { strip, .. } = self.places(cx.ui.rect(), colors);
-        if !strip.is_empty() && !self.strip.draw(cx, strip, &self.paths, self.at) {
+        let Places { strip, .. } = self.places_if(false, cx.ui.rect(), colors);
+        if strip.is_empty() {
+            return;
+        }
+        if !self.strip.draw(cx, strip, &self.paths, self.at, !self.whole) {
             cx.ui.after(AGAIN, strip::AGAIN);
         }
     }
