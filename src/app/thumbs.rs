@@ -1,129 +1,92 @@
-//! The small pictures of the grid: asked for by what is in view, made on threads of their own,
-//! the last asked for first.
+//! The small pictures of the grid: only of what is in view, the first there first. Those in the
+//! cache are fetched on threads of their own, and never wait for one that has to be made.
 
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex, PoisonError};
+use std::sync::Arc;
 
 use qxtui::Size;
-use qxtui::core::{Cancel, Picture};
+use qxtui::core::Picture;
 
-use crate::preview::{Edge, Thumb, Thumbs, Types};
+use super::lanes::Lanes;
+use crate::preview::{Edge, Failed, Thumb, Thumbs, Types};
 
-const WORKERS: usize = 2;
-/// Past this many, those out of view are dropped, and made again from the cache when back.
+/// Past this many, those out of view are dropped, and fetched from the cache when back.
 const KEPT: usize = 600;
 
-/// A file as it was when its picture was asked for, and how large it was to be.
+/// A file as it was when its picture was asked for, and how large it is to be.
 pub type Of = (PathBuf, i128, Edge);
 
-pub enum State {
-    Asked,
+struct Held {
+    time: i128,
+    edge: Edge,
     /// `None`: there is no picture of it.
-    Made(Option<(Picture, Size)>),
-}
-
-#[derive(Default)]
-struct Queue {
-    wanted: Mutex<Vec<Of>>,
-    more: Condvar,
+    made: Option<(Picture, Size)>,
 }
 
 #[derive(Default)]
 pub struct Pictures {
-    held: HashMap<PathBuf, (i128, State)>,
-    queue: Arc<Queue>,
-    edge: Option<Edge>,
+    held: HashMap<PathBuf, Held>,
+    lanes: Arc<Lanes<Of>>,
 }
 
 impl Pictures {
-    /// Starts the threads that make pictures; `done` is told each, on one of them.
+    /// Starts the threads that fetch and make pictures; `done` is told each, on one of them.
     pub fn start(
         &self,
-        cache: &Path,
+        thumbs: &Thumbs,
         types: &Types,
         done: impl Fn(Of, Option<Thumb>) + Clone + Send + 'static,
     ) {
-        let thumbs = Thumbs::new(cache);
-        for _ in 0..WORKERS {
-            let (queue, thumbs) = (Arc::clone(&self.queue), thumbs.clone());
-            let (types, done) = (Arc::clone(types), done.clone());
-            // they sleep until the program ends
-            std::thread::spawn(move || {
-                loop {
-                    let of = queue.next();
-                    let mime = types(&of.0);
-                    let made = thumbs.get(&of.0, &mime, of.2, &Cancel::default());
-                    done(of, made.ok());
-                }
-            });
-        }
-    }
-
-    pub fn of(&self, path: &Path) -> Option<&(Picture, Size)> {
-        match self.held.get(path) {
-            Some((_, State::Made(made))) => made.as_ref(),
-            _ => None,
-        }
-    }
-
-    /// Asks for those of `files` that there are none of, the first of them first.
-    pub fn want(&mut self, files: Vec<(PathBuf, i128)>, edge: Edge) {
-        if self.edge.replace(edge).is_some_and(|before| before != edge) {
-            self.forget();
-        } else if self.held.len() > KEPT {
-            self.keep(&files);
-        }
-        let new = |(path, time): &(PathBuf, i128)| {
-            self.held.get(path).is_none_or(|(held, _)| held != time)
+        let (cache, tell) = (thumbs.clone(), done.clone());
+        let quick = move |of: &Of| {
+            let thumb = cache.cached(&of.0, of.2);
+            thumb.map(|thumb| tell(of.clone(), Some(thumb))).is_some()
         };
-        let missing: Vec<(PathBuf, i128)> = files.into_iter().filter(new).collect();
-        if missing.is_empty() {
-            return;
-        }
-        for (path, time) in &missing {
-            self.held.insert(path.clone(), (*time, State::Asked));
-        }
-        let mut wanted = self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        wanted.extend(missing.into_iter().rev().map(|(path, time)| (path, time, edge)));
-        self.queue.more.notify_all();
-    }
-
-    pub fn made(&mut self, (path, time, edge): Of, picture: Option<(Picture, Size)>) {
-        // one that was forgotten meanwhile is not wanted any more
-        if let Some(held) = self.held.get_mut(&path)
-            && held.0 == time
-            && self.edge == Some(edge)
-        {
-            held.1 = State::Made(picture);
-        }
-    }
-
-    /// Drops all but those of `files`. Never those: a view can show more than is kept, and
-    /// would ask for them again at every frame.
-    fn keep(&mut self, files: &[(PathBuf, i128)]) {
-        let shown: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
-        self.held.retain(|path, _| shown.contains(path.as_path()));
-        let mut wanted = self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        wanted.retain(|(path, ..)| shown.contains(path.as_path()));
-    }
-
-    /// Drops all, and what was not yet begun.
-    pub fn forget(&mut self) {
-        self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner).clear();
-        self.held.clear();
-    }
-}
-
-impl Queue {
-    fn next(&self) -> Of {
-        let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(of) = wanted.pop() {
-                return of;
+        let (thumbs, types) = (thumbs.clone(), Arc::clone(types));
+        let at_once = thumbs.at_once();
+        self.lanes.start(at_once, quick, move |of, cancel| {
+            let made = thumbs.get(&of.0, &types(&of.0), of.2, cancel);
+            if !matches!(made, Err(Failed::Cancelled)) {
+                done(of, made.ok());
             }
-            wanted = self.more.wait(wanted).unwrap_or_else(PoisonError::into_inner);
+        });
+    }
+
+    /// The picture of `path`; while a new one is made, the one there was.
+    pub fn of(&self, path: &Path) -> Option<&(Picture, Size)> {
+        self.held.get(path)?.made.as_ref()
+    }
+
+    /// Asks for those of `files` that there are none of, the first of them first. What was asked
+    /// for before and is not among them is given up, also when it is being made.
+    pub fn want(&mut self, files: Vec<(PathBuf, i128)>, edge: Edge) {
+        if self.held.len() > KEPT {
+            // never those in view: they can be more than is kept, and would be asked for again
+            // at every frame
+            let shown: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
+            self.held.retain(|path, _| shown.contains(path.as_path()));
         }
+        let missing = |(path, time): &(PathBuf, i128)| {
+            self.held.get(path).is_none_or(|held| held.time != *time || held.edge < edge)
+        };
+        let waiting = files.into_iter().filter(missing).map(|(path, time)| (path, time, edge));
+        self.lanes.want(&waiting.collect::<Vec<Of>>());
+    }
+
+    pub fn made(&mut self, (path, time, edge): Of, made: Option<(Picture, Size)>) {
+        self.held.insert(path, Held { time, edge, made });
+    }
+
+    /// Gives up what was asked for.
+    pub fn rest(&self) {
+        self.lanes.want(&[]);
+    }
+
+    /// Drops all, too.
+    pub fn forget(&mut self) {
+        self.rest();
+        self.held.clear();
     }
 }
 
@@ -131,20 +94,44 @@ impl Queue {
 mod tests {
     use super::*;
 
+    fn files(range: std::ops::Range<usize>) -> Vec<(PathBuf, i128)> {
+        range.map(|n| (PathBuf::from(n.to_string()), 0)).collect()
+    }
+
     #[test]
     fn a_view_of_more_than_is_kept_asks_for_each_once() {
         let mut pictures = Pictures::default();
         let edge = Edge::filling(100);
-        let files = |range: std::ops::Range<usize>| -> Vec<(PathBuf, i128)> {
-            range.map(|n| (PathBuf::from(n.to_string()), 0)).collect()
-        };
-        let queued = |pictures: &Pictures| pictures.queue.wanted.lock().unwrap().len();
+        pictures.want(files(0..KEPT + 100), edge);
+        assert_eq!(pictures.lanes.all().len(), KEPT + 100);
+        for of in pictures.lanes.all() {
+            pictures.made(of, None);
+        }
         for _ in 0..3 {
             pictures.want(files(0..KEPT + 100), edge);
-            assert_eq!((pictures.held.len(), queued(&pictures)), (KEPT + 100, KEPT + 100));
+            assert_eq!((pictures.held.len(), pictures.lanes.all().len()), (KEPT + 100, 0));
         }
         // scrolled on: what is still in view stays, the rest goes
         pictures.want(files(KEPT..KEPT + 150), edge);
-        assert_eq!((pictures.held.len(), queued(&pictures)), (150, 150));
+        assert_eq!((pictures.held.len(), pictures.lanes.all().len()), (100, 50));
+    }
+
+    #[test]
+    fn a_changed_file_and_a_larger_picture_are_asked_for_a_smaller_one_is_not() {
+        let mut pictures = Pictures::default();
+        let (small, large) = (Edge::filling(100), Edge::filling(400));
+        assert!(small < large);
+        let asked = |pictures: &mut Pictures, time, edge| {
+            pictures.want(vec![(PathBuf::from("a"), time)], edge);
+            pictures.lanes.all().len()
+        };
+        assert_eq!(asked(&mut pictures, 1, large), 1);
+        pictures.made((PathBuf::from("a"), 1, large), None);
+        assert_eq!(asked(&mut pictures, 1, small), 0);
+        assert_eq!(asked(&mut pictures, 2, small), 1, "it changed");
+        pictures.made((PathBuf::from("a"), 2, small), None);
+        assert_eq!(asked(&mut pictures, 2, large), 1, "too small now");
+        pictures.forget();
+        assert!(pictures.lanes.all().is_empty());
     }
 }
