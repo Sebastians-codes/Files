@@ -227,6 +227,11 @@ fn bookmarks_are_added_named_ordered_and_removed() {
     act(&mut ui, &mut app, Act::MoveMark(line("tools"), -1));
     assert_eq!(kept(), format!("{} Bench\n{}\n", line("tools"), line("box")));
     sees(&mut ui, &mut app, "Bench");
+    // a name of blanks is none: the row and the file have the folder's own again
+    act(&mut ui, &mut app, Act::MarkNamed(line("tools"), "  ".to_owned()));
+    assert_eq!(kept(), format!("{}\n{}\n", line("tools"), line("box")));
+    sees(&mut ui, &mut app, "tools");
+    act(&mut ui, &mut app, Act::MarkNamed(line("tools"), "Bench".to_owned()));
 
     click(&mut ui, &mut app, "Bench", 2);
     click(&mut ui, &mut app, "Remove from the sidebar", 0);

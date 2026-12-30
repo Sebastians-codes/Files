@@ -473,7 +473,9 @@ impl Files {
             }
             Act::MarkNamed(address, name) => self.edit_marks(ui, |marks| {
                 for mark in marks.iter_mut().filter(|mark| mark.uri == address) {
-                    mark.label = Some(name.trim().to_owned());
+                    // no name at all shows the folder's own
+                    let name = name.trim();
+                    mark.label = (!name.is_empty()).then(|| name.to_owned());
                 }
             }),
             Act::MoveMark(address, by) => self.edit_marks(ui, |marks| {
