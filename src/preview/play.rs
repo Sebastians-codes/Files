@@ -13,11 +13,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use qxtui::Size;
-use qxtui::terminal::pictures::Wait;
+use qxtui::terminal::pictures::{Frames, Wait};
 use rustix::io::ioctl_fionread;
 
 use super::blend::{Laid, Pixels};
-use super::glass::{Glass, REST};
 use super::kind::Format;
 use super::media::{self, Fit, UNREADABLE};
 use super::tool::{self, Failed};
@@ -28,6 +27,8 @@ const SOUND: usize = 1;
 
 /// How long the clock waits for a part that isn't ready before it runs without it.
 const PATIENCE: Duration = Duration::from_millis(2000);
+/// How often something at rest looks after what it left on the screen.
+const REST: Duration = Duration::from_millis(500);
 /// What a part starts ahead of a clock that runs already, in seconds: about what it takes to
 /// start.
 const HEAD_START: f64 = 0.1;
@@ -50,7 +51,7 @@ pub struct Source {
 
 /// Where its frames go, `rate` of them a second.
 pub struct Screen {
-    pub glass: Glass,
+    pub frames: Frames,
     pub rate: f64,
 }
 
@@ -166,6 +167,8 @@ struct Leg {
 #[derive(Default)]
 struct Plate {
     size: Size,
+    /// Of the frames to come, and of all that are put from now on.
+    asked: Size,
     frame: Vec<u8>,
     covered: Vec<u8>,
     laid: Laid,
@@ -182,7 +185,7 @@ impl Plate {
     }
 
     /// Puts it on the screen; `false` while there is no memory free for that.
-    fn put(&mut self, run: &Run, glass: &mut Glass) -> bool {
+    fn put(&mut self, run: &Run, frames: &mut Frames) -> bool {
         let laid = run.state().laid;
         let stride = self.size.w as usize * 4;
         let shown = if laid.of == self.size {
@@ -192,24 +195,21 @@ impl Plate {
         } else {
             &self.frame
         };
-        let is_put = glass.put(shown, stride);
+        let is_put = frames.put(shown, stride);
         if is_put {
             self.laid = laid;
         }
         is_put
     }
 
-    /// While it stands still: here it is noticed when the terminal lost the frame it had, when
-    /// that has to be put again, and when something else is to lie over it. Answers when to
-    /// look again.
-    fn rest(&mut self, run: &Run, glass: &mut Glass) -> Duration {
-        _ = glass.wait(Duration::ZERO);
+    /// While it stands still: here it is noticed when the terminal lost the frame it had, and
+    /// when something else is to lie over it.
+    fn rest(&mut self, run: &Run, frames: &mut Frames) {
+        _ = frames.wait(Duration::ZERO);
         let laid = run.state().laid;
-        let relaid = laid != self.laid && laid.of == self.size;
-        if (relaid || glass.is_outgrown()) && glass.takes(self.size) {
-            self.put(run, glass);
+        if laid != self.laid && laid.of == self.size && self.asked == self.size {
+            self.put(run, frames);
         }
-        glass.rest()
     }
 }
 
@@ -430,14 +430,8 @@ impl Run {
     }
 
     /// Waits for a leg after `last`; sound also until it isn't paused. `None` when it is
-    /// stopped. `idle` is called meanwhile, each time after as long as it said.
-    fn leg(
-        &self,
-        which: usize,
-        last: Option<u32>,
-        mut idle: impl FnMut() -> Duration,
-    ) -> Option<Leg> {
-        let mut rest = Duration::ZERO;
+    /// stopped. `idle` is called now and then meanwhile.
+    fn leg(&self, which: usize, last: Option<u32>, mut idle: impl FnMut()) -> Option<Leg> {
         let mut state = self.state();
         loop {
             if state.stopped {
@@ -449,17 +443,15 @@ impl Run {
                 let from = state.at(Instant::now()) + head_start;
                 return Some(Leg { number, from, fit: state.fit });
             }
-            state = self.sleep(state, rest);
+            state = self.sleep(state, REST);
             drop(state);
-            rest = idle();
+            idle();
             state = self.state();
         }
     }
 
-    /// Waits until the clock stands at `when`. While it stands still `idle` is called, each
-    /// time after as long as it said.
-    fn until(&self, which: usize, leg: u32, when: f64, mut idle: impl FnMut() -> Duration) -> Next {
-        let mut rest = Duration::ZERO;
+    /// Waits until the clock stands at `when`.
+    fn until(&self, which: usize, leg: u32, when: f64, mut idle: impl FnMut()) -> Next {
         let mut state = self.state();
         loop {
             if state.stopped || state.parts[which].leg != leg {
@@ -473,14 +465,14 @@ impl Run {
             let at = state.at(now);
             let limit = match state.since {
                 Some(_) if at >= when => return Next::Due(at),
-                Some(_) => Duration::from_secs_f64(when - at).min(REST),
-                None if state.paused => rest,
-                None => state.patience.saturating_duration_since(now).min(rest),
+                Some(_) => Duration::from_secs_f64(when - at),
+                None if state.paused => REST,
+                None => state.patience.saturating_duration_since(now),
             };
-            state = self.sleep(state, limit);
+            state = self.sleep(state, limit.min(REST));
             if state.since.is_none() || std::mem::take(&mut state.relaid) {
                 drop(state);
-                rest = idle();
+                idle();
                 state = self.state();
             }
         }
@@ -546,22 +538,23 @@ impl Run {
     fn show(
         &self,
         source: &Source,
-        Screen { mut glass, rate }: Screen,
+        Screen { mut frames, rate }: Screen,
         notice: &(dyn Fn(Note) + Sync),
     ) -> Result<(), Failed> {
         let (mut last, mut seen) = (None, false);
         let mut plate = Plate::default();
         loop {
-            let Some(leg) = self.leg(VIDEO, last, || plate.rest(self, &mut glass)) else {
+            let Some(leg) = self.leg(VIDEO, last, || plate.rest(self, &mut frames)) else {
                 return Ok(());
             };
             last = Some(leg.number);
             let Some(fit) = leg.fit else { return Ok(()) };
-            glass.resize(fit.pixels);
+            plate.asked = fit.pixels;
+            frames.resize(fit.pixels);
             let mut from = leg.from;
             let count = loop {
                 let count =
-                    self.show_leg(source, &mut glass, &mut plate, rate, &leg, fit, from, || {
+                    self.show_leg(source, &mut frames, &mut plate, rate, &leg, fit, from, || {
                         if !std::mem::replace(&mut seen, true) {
                             notice(Note::Seen);
                         }
@@ -597,7 +590,7 @@ impl Run {
     fn show_leg(
         &self,
         source: &Source,
-        glass: &mut Glass,
+        frames: &mut Frames,
         plate: &mut Plate,
         rate: f64,
         leg: &Leg,
@@ -613,13 +606,13 @@ impl Run {
             count += 1;
             if count == 1 {
                 plate.take(&mut next, fit.pixels);
-                self.insist(glass, plate);
+                self.insist(frames, plate);
                 first();
                 self.ready(VIDEO, leg.number);
                 continue;
             }
             let when = from + f64::from(count - 1) / rate;
-            let late = match self.until(VIDEO, leg.number, when, || plate.rest(self, glass)) {
+            let late = match self.until(VIDEO, leg.number, when, || plate.rest(self, frames)) {
                 Next::Due(at) => at - when,
                 Next::GetReady | Next::Leave => return Ok(count),
             };
@@ -628,7 +621,7 @@ impl Run {
             // a late frame is left out, but never all of them
             unshown = late > 2.0 / rate && put.elapsed() < Duration::from_millis(100);
             if !unshown {
-                unshown = !plate.put(self, glass);
+                unshown = !plate.put(self, frames);
                 put = Instant::now();
             }
             if late > LOST {
@@ -636,7 +629,7 @@ impl Run {
             }
         }
         if unshown {
-            self.insist(glass, plate);
+            self.insist(frames, plate);
         }
         Ok(count)
     }
@@ -656,9 +649,9 @@ impl Run {
     }
 
     /// Shows a frame that has to get there: the first, and the one that stays.
-    fn insist(&self, glass: &mut Glass, plate: &mut Plate) {
-        while !plate.put(self, glass) && !self.state().stopped {
-            if glass.wait(Duration::from_millis(20)) == Wait::Over {
+    fn insist(&self, frames: &mut Frames, plate: &mut Plate) {
+        while !plate.put(self, frames) && !self.state().stopped {
+            if frames.wait(Duration::from_millis(20)) == Wait::Over {
                 return;
             }
         }
@@ -669,7 +662,7 @@ impl Run {
     fn sound(&self, source: &Source, players: &[Player], notice: &(dyn Fn(Note) + Sync)) {
         let mut into = None;
         let mut last = None;
-        while let Some(leg) = self.leg(SOUND, last, || REST) {
+        while let Some(leg) = self.leg(SOUND, last, || ()) {
             last = Some(leg.number);
             let command = media::hearer(source.format, &source.path, leg.from);
             let heard = match self.decode(SOUND, leg.number, command) {
@@ -715,7 +708,7 @@ impl Run {
         let mut when = leg.from;
         while fill(&mut out, &mut piece) {
             loop {
-                let at = match self.until(SOUND, leg.number, when - LEAD, || REST) {
+                let at = match self.until(SOUND, leg.number, when - LEAD, || ()) {
                     Next::Leave => return Ok(()),
                     Next::GetReady => {
                         if into.is_none() || self.state().hushed {

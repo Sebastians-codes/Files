@@ -1,4 +1,7 @@
-use super::super::glass::tests::{small_glass, striped};
+use qxtui::render::CellBuffer;
+use qxtui::terminal::pictures::{Format, Pictures};
+use qxtui::{Color, Rect};
+
 use super::*;
 
 const CELL: [f32; 2] = [1.0, 1.0];
@@ -16,12 +19,22 @@ fn a_picture_fits_its_room_and_a_small_one_keeps_its_size() {
 
 #[test]
 fn a_picture_that_stands_still_is_sharp_again_after_its_room_has_grown() {
-    let (glass, stripes) = small_glass();
-    let level = Level { size: Size::new(8, 8), bytes: striped() };
+    let pictures = Pictures::default();
+    pictures.give_up_waiting();
+    let (id, frames) = pictures.video(Size::new(2, 2), Format::Rgba);
+    // how many changes from dark to bright there are along its second row
+    let stripes = || {
+        let (mut buffer, all) = (CellBuffer::new(8, 4), Rect::new(0, 0, 8, 4));
+        pictures.paint(&mut buffer, all, id, all, Color::rgb(0, 0, 0));
+        let bright: Vec<bool> = (0..8).map(|x| buffer.get(x, 1).unwrap().bg.g() > 128).collect();
+        bright.windows(2).filter(|two| two[0] != two[1]).count()
+    };
+    let bytes = (0..64).flat_map(|n| [[0, 0, 0, 255], [255; 4]][n % 2]).collect();
+    let level = Level { size: Size::new(8, 8), bytes };
     let loupe = Loupe::new([8.0, 8.0], room(2, 2), level, Laid::default());
     let (sender, seen) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
-        scope.spawn(|| loupe.show(glass, move || sender.send(()).unwrap()));
+        scope.spawn(|| loupe.show(frames, move || sender.send(()).unwrap()));
         let is_seen = seen.recv_timeout(Duration::from_secs(5));
         loupe.refit(room(8, 8));
         let since = Instant::now();
