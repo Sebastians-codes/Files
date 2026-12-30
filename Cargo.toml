@@ -27,3 +27,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+# the tests unpack a lot
+[profile.dev.package.miniz_oxide]
+opt-level = 2

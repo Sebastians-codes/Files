@@ -350,7 +350,7 @@ fn enlarge(entry: &mut Entry, mut extra: &[u8]) {
 
 /// The checksum of a zip, eight bytes at a time.
 fn sum(bytes: &[u8]) -> u32 {
-    const TABLES: [[u32; 256]; 8] = tables();
+    static TABLES: [[u32; 256]; 8] = tables();
     let (eights, rest) = bytes.as_chunks::<8>();
     let sum = eights.iter().fold(!0, |sum: u32, eight| {
         let eight = u64::from_le_bytes(*eight) ^ u64::from(sum);
