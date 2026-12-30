@@ -17,13 +17,18 @@
 mod entry;
 mod folder;
 mod key;
+mod lines;
 mod look;
+mod search;
 mod stat;
+mod tree;
 mod watch;
 
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
+pub use lines::Line;
 pub use look::{Filter, Look, Sort};
+pub use search::{Found, Hit, Query, Search, Within};
 
 /// A new empty folder for one test, beside the test program in the build folder.
 #[cfg(test)]
