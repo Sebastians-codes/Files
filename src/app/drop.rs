@@ -18,15 +18,22 @@ impl Files {
     }
 
     pub fn take_drop(&mut self, ui: &mut Ui<Self>, drag: &Drag, into: PathBuf) {
+        let pasted = drag.offer().is_some_and(Offer::is_pasted);
         let mut sources = drag.offer().map(Offer::paths).unwrap_or_default();
         // dropped where it already is
         sources.retain(|source| source.parent() != Some(&into));
+        let all = sources.len();
+        sources.retain(|source| !into.starts_with(source));
+        if sources.len() < all {
+            ui.toast("A folder can't be dropped into itself");
+        }
         if sources.is_empty() {
             return;
         }
         // what is copied into the trash's folder could never be restored
         if into.starts_with(self.env.ops.data.join("Trash")) {
-            self.trash_these(ui, sources, self.settings.ask_trash);
+            // a path pasted with the trash open may not have been meant for it
+            self.trash_these(ui, sources, pasted || self.settings.ask_trash);
         } else {
             self.start(ui, Op::Copy { sources, into });
         }
