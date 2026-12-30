@@ -81,8 +81,8 @@ impl Thumbs {
     /// `cache` is the folder for caches: `$XDG_CACHE_HOME`, or `~/.cache`.
     pub fn new(cache: &Path) -> Self {
         let cores = std::thread::available_parallelism().map_or(2, usize::from);
-        // on 16 cores, 12 fill a view of new photos in a third of the time 4 take; 16 were
-        // little faster
+        // where 16 threads can run, 12 pictures at a time fill a view of new photos in a third
+        // of the time 4 take, and 16 are little faster
         let turns = Turns::new((cores * 3 / 4).max(2));
         Self { folder: cache.join("thumbnails").into(), turns: Arc::new(turns) }
     }

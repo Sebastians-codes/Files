@@ -169,7 +169,9 @@ fn only_so_many_at_a_time() {
     let given_up = Cancel::default();
     given_up.cancel();
     assert!(turns.take(1, &given_up).is_err(), "also where there is room");
-    drop(first);
+    let large = turns.take(2, &Cancel::default()).unwrap();
+    assert_eq!(*turns.free.lock().unwrap(), 0);
+    drop((first, large));
     // more than there are is all of them, and all come back
     for _ in 0..2 {
         assert_eq!(turns.take(100, &Cancel::default()).unwrap().1, 3);
