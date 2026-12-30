@@ -124,9 +124,6 @@ impl Files {
         let mut other = self.tab_on(ui, path);
         other.right = !self.tabs[self.current].right;
         self.tabs[self.current].other = Some(Box::new(other));
-        self.swap_halves(self.current);
-        self.load_shelf(ui, self.current);
-        self.swap_halves(self.current);
     }
 
     /// Opens or closes the second half; closing keeps the one in use.
