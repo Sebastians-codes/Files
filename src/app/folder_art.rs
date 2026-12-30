@@ -224,13 +224,6 @@ pub fn photo_size(w: i32, h: i32) -> Size {
     Size::new(wide, (wide * 3 / 4).max(6))
 }
 
-/// One shape in one colour, for a row of the list.
-pub fn flat(w: usize, h: usize, colour: Color) -> Image {
-    let mut image = Image::new(w, h);
-    image.lay(&Frame::in_room(w, h).silhouette(), rgb(colour));
-    image
-}
-
 /// The folder in `w` x `h` pixels. `photos` stand `rise` of the way up, 1 where they rest.
 pub fn folder(
     known: Option<PlaceKind>,
@@ -529,7 +522,6 @@ mod tests {
         for (w, h) in [(0, 0), (1, 1), (3, 2), (16, 16), (360, 288)] {
             let image = folder(Some(PlaceKind::Music), &[red()], 0.5, w, h, tones());
             assert_eq!(image.rgba.len(), w * h * 4);
-            flat(w, h, tones().front);
         }
     }
 }

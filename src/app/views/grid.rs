@@ -5,7 +5,6 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::theme::Theme;
 use qxtui::core::{Ui, View};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
@@ -21,7 +20,7 @@ use crate::read::Entry;
 use crate::settings::{Choice, FolderPictures, GridSize};
 
 /// The steps a folder's pictures come up in.
-const STEPS: f32 = 8.0;
+pub const STEPS: f32 = 8.0;
 
 /// Fewer tiles beside each other than this are no grid to speak of.
 const FEWEST: i32 = 3;
@@ -187,7 +186,8 @@ fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) 
     app.peeks.want(folders, &near, wish);
 }
 
-/// Makes the pictures of the folders that show, those there are none of yet.
+/// Has the pictures of the folders that show painted, those there are none of yet. A folder
+/// with nothing inside is painted here, once for all of its kind.
 pub fn draw_folders(
     app: &mut Files,
     ui: &mut Ui<Files>,
@@ -197,49 +197,21 @@ pub fn draw_folders(
 ) {
     let pixels = pixels(size, cell);
     let tones = Tones::of(ui.theme());
-    let mut picture = |look: Look, photos: &[folder_art::Image]| {
-        let (w, h) = (look.size.w as usize, look.size.h as usize);
-        let rise = f32::from(look.step) / STEPS;
-        let image = folder_art::folder(look.known, photos, rise, w, h, look.tones);
-        ui.picture(Still::pixels(look.size, Format::Rgba, image.rgba))
-    };
     for at in shown {
         let Some((path, _)) = folder_at(app, at) else { continue };
         let known = app.known.get(&path).copied();
-        let held = app.peeks.held.get_mut(&path).filter(|held| !held.photos.is_empty());
-        match held {
-            Some(held) => {
-                let step = (held.rise * STEPS).round() as u8;
-                let look = Look { known, size: pixels, tones, step };
-                if held.made.as_ref().is_none_or(|made| made.0 != look) {
-                    held.made = Some((look, picture(look, &held.photos)));
-                }
-            }
-            None => {
-                let look = Look { known, size: pixels, tones, step: 0 };
-                app.peeks.plain.entry(look).or_insert_with(|| picture(look, &[]));
-            }
-        }
+        let plain = Look { known, size: pixels, tones, step: 0 };
+        // it also stands in until a folder's own has been painted
+        app.peeks.plain.entry(plain).or_insert_with(|| {
+            let (w, h) = (plain.size.w as usize, plain.size.h as usize);
+            let image = folder_art::folder(known, &[], 0.0, w, h, tones);
+            ui.picture(Still::pixels(plain.size, Format::Rgba, image.rgba))
+        });
+        app.peeks.paint(&path, |rise| {
+            let step = (rise * STEPS).round() as u8;
+            Look { step, ..plain }
+        });
     }
-}
-
-/// The step that names the list's one shape.
-const FLAT: u8 = u8::MAX;
-
-/// The folder of a list's row, two cells wide.
-pub fn row_shape(theme: &Theme, cell: Size) -> Look {
-    let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
-    let tones = Tones { front: theme.accent, back: theme.accent };
-    Look { known: None, size: Size::new(2 * cell.w, cell.h), tones, step: FLAT }
-}
-
-pub fn draw_row_shape(app: &mut Files, ui: &mut Ui<Files>, cell: Size) {
-    let look = row_shape(ui.theme(), cell);
-    app.peeks.plain.entry(look).or_insert_with(|| {
-        let (w, h) = (look.size.w as usize, look.size.h as usize);
-        let image = folder_art::flat(w, h, look.tones.front);
-        ui.picture(Still::pixels(look.size, Format::Rgba, image.rgba))
-    });
 }
 
 /// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
@@ -256,10 +228,8 @@ fn folder(
     if canvas.has_shapes() && cx.graphics().colors != Colors::None {
         let pixels = pixels(size, cx.graphics().cell);
         let look = Look { known, size: pixels, tones: Tones::of(canvas.theme()), step: 0 };
-        let made = match held {
-            Some(held) => held.made.as_ref().map(|made| &made.1),
-            None => cx.app.peeks.plain.get(&look),
-        };
+        let own = held.and_then(|held| held.made.as_ref()).map(|made| &made.1);
+        let made = own.or_else(|| cx.app.peeks.plain.get(&look));
         if let Some(picture) = made {
             canvas.picture(area, picture.id(), canvas.bounds(), ground);
             return;
@@ -378,18 +348,21 @@ fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
         1..=4 => String::from_utf8_lossy(ending).to_uppercase(),
         _ => kind.letter().to_owned(),
     };
-    let left = x + (wide - width::of_text(&said)) / 2;
+    let letters = width::of_text(&said);
+    let left = x + (wide - letters) / 2;
     let middle = area.y + area.h / 2;
     // over the ending where the card has a row to spare
     let signed = !ending.is_empty() && area.h >= 3;
     if signed {
         let mark = Part::Mark { sign: kind.sign(), ink: tint, ground: theme.faint };
-        let at = Rect::new(left + (width::of_text(&said) - 1) / 2, middle - 1, 1, 1);
+        // a sign is drawn in the middle of its cells, a character can only stand in one
+        let room = 2 - wide % 2;
+        let at = Rect::new(x + (wide - room) / 2, middle - 1, room, 1);
         canvas.part(mark, at, PartState::default());
-        canvas.text(at.x, at.y, kind.letter(), ink(tint, theme.faint));
+        canvas.text(left + letters / 2, at.y, kind.letter(), ink(tint, theme.faint));
     }
-    canvas.text(left, middle, &said, ink(tint, theme.faint));
-    canvas.style(left, middle, width::of_text(&said), Style::BOLD);
+    let style = TextStyle { bold: true, ..ink(tint, theme.faint) };
+    canvas.text_within(x, middle, wide, &said, style);
 }
 
 /// The cells a picture of `size` pixels takes in a room of `most` cells, no larger than it is.

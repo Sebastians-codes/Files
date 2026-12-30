@@ -31,6 +31,7 @@ use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
 use qxtui::layout::Direction;
+use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
 use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStrip, TabsEvent};
 
@@ -42,7 +43,7 @@ use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
-use peek::Peeks;
+use peek::{News, Peeks};
 use sidebar::{Item, Sidebar};
 use thumbs::Pictures;
 use views::{Column, Mode, Pane};
@@ -119,7 +120,12 @@ pub enum Msg {
     Drives(Vec<drives::Volume>),
     Usage(PathBuf, drives::Usage),
     Places(Vec<Item>, HashMap<PathBuf, PlaceKind>),
-    Peek(peek::Of, Vec<folder_art::Image>),
+    Peek(peek::Of, peek::Found),
+    /// Something changed in a folder whose pictures show.
+    Stir(PathBuf),
+    Again(PathBuf),
+    /// A folder's own picture, painted.
+    Painted(PathBuf, peek::Look, folder_art::Image),
     /// How far up what has just been found in a folder has come.
     Rise(PathBuf, f32),
     CutOff(Vec<ops::Unfinished>),
@@ -658,11 +664,10 @@ impl Files {
         }
     }
 
-    /// Paints what the listing or the path changed.
     /// Takes in what was found in a folder; the first pictures of one come up softly, unless
     /// the theme holds things still.
-    fn peeked(&mut self, ui: &mut Ui<Self>, of: peek::Of, photos: Vec<folder_art::Image>) {
-        if !self.peeks.made(&of, photos) || ui.theme().shapes.glide == 0 {
+    fn peeked(&mut self, ui: &mut Ui<Self>, of: peek::Of, found: peek::Found) {
+        if !self.peeks.made(&of, found) || ui.theme().shapes.glide == 0 {
             return;
         }
         if let Some(held) = self.peeks.held.get_mut(&of.path) {
@@ -672,6 +677,29 @@ impl Files {
         }
     }
 
+    /// Shows a folder's picture that has been painted.
+    fn painted(
+        &mut self,
+        ui: &mut Ui<Self>,
+        path: &Path,
+        look: peek::Look,
+        image: folder_art::Image,
+    ) {
+        if let Some(held) = self.peeks.held.get_mut(path) {
+            let still = Still::pixels(look.size, Format::Rgba, image.rgba);
+            held.made = Some((look, ui.picture(still)));
+        }
+    }
+
+    /// Looks into a folder again a moment after something changed in it, so that a file being
+    /// written doesn't have it read over and over.
+    fn stirred(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        if self.peeks.held.contains_key(&path) {
+            ui.after(AGAIN, move || Msg::Again(path.clone()));
+        }
+    }
+
+    /// Paints what the listing or the path changed.
     fn changed(&mut self, ui: &mut Ui<Self>) {
         self.follow(ui);
         self.status(ui);
@@ -960,7 +988,10 @@ impl App for Files {
                 let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
                 self.pictures.made(of, made);
             }
-            Msg::Peek(of, photos) => self.peeked(ui, of, photos),
+            Msg::Peek(of, found) => self.peeked(ui, of, found),
+            Msg::Stir(path) => self.stirred(ui, path),
+            Msg::Again(path) => self.peeks.again(&path),
+            Msg::Painted(path, look, image) => self.painted(ui, &path, look, image),
             Msg::Rise(path, up) => {
                 if let Some(held) = self.peeks.held.get_mut(&path) {
                     held.rise = up;
@@ -1057,16 +1088,31 @@ fn detail(facts: &crate::preview::Facts) -> String {
     said.join(" · ")
 }
 
+/// From a change in a shown folder to looking into it again.
+const AGAIN: Duration = Duration::from_secs(1);
+
 /// How long what is found in a folder takes to come up.
 const RISE: Duration = Duration::from_millis(280);
 
+type MimeDb = Arc<OnceLock<desktop::mime::MimeDb>>;
+
 /// Tells a file's type; the database is read by whoever asks first, off the window's thread.
-fn types(dirs: &desktop::Dirs) -> Types {
-    let (dirs, db) = (dirs.clone(), OnceLock::new());
+fn types(dirs: &desktop::Dirs, db: &MimeDb) -> Types {
+    let (dirs, db) = (dirs.clone(), Arc::clone(db));
     Arc::new(move |path: &Path| db.get_or_init(|| desktop::mime::MimeDb::load(&dirs)).of(path))
 }
 
-/// The window on `home`, without a terminal yet.
+/// Tells a file's type by its name alone: for looking through a folder, where opening each file
+/// whose name says nothing would take long.
+fn types_by_name(dirs: &desktop::Dirs, db: &MimeDb) -> Types {
+    let (dirs, db) = (dirs.clone(), Arc::clone(db));
+    Arc::new(move |path: &Path| {
+        let db = db.get_or_init(|| desktop::mime::MimeDb::load(&dirs));
+        let name = path.file_name().and_then(|name| db.of_name(name));
+        name.unwrap_or("application/octet-stream").to_owned()
+    })
+}
+
 /// Puts the preview under the folder or beside it. They get half each, so that a small window
 /// keeps its names; a large one gives the folder the rest.
 fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
@@ -1081,6 +1127,7 @@ fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
     }
 }
 
+/// The window on `home`, without a terminal yet.
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let loaded = Settings::load(&env.settings);
     let said = loaded.settings;
@@ -1096,7 +1143,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     ui.add(page, PathBar::default().height(2));
     let split = ui.add(page, Split::new(0.2).grow(1.0));
     let (_, content) = Split::panes(ui, split, Sidebar::default(), Container::row());
-    let types = types(&env.desktop);
+    let db = MimeDb::default();
+    let by_name = types_by_name(&env.desktop, &db);
+    let types = types(&env.desktop, &db);
     let preview = || {
         let mut preview = Preview::new(Arc::clone(&types), Thumbs::new(&env.cache));
         preview.detail = Some(detail);
@@ -1130,7 +1179,13 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     pictures.start(&env.cache, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
     let peeks = Peeks::default();
     let sender = ui.sender();
-    peeks.start(&env.cache, &types, move |of, photos| sender.post(Msg::Peek(of, photos)));
+    peeks.start(&env.cache, &by_name, move |news| {
+        sender.post(match news {
+            News::Found(of, found) => Msg::Peek(of, found),
+            News::Stirred(path) => Msg::Stir(path),
+            News::Painted(path, look, image) => Msg::Painted(path, look, image),
+        })
+    });
     let status = ui.add(page, Label::new("").height(1));
     ui.on(strip, |event| match event {
         TabsEvent::Selected(at) => Some(Msg::Tab(at)),

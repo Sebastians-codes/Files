@@ -3,17 +3,16 @@
 use std::ops::Range;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use qxtui::core::View;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{PictureId, View};
 use qxtui::render::Style;
-use qxtui::terminal::pictures::Colors;
 use qxtui::{Rect, Size};
 
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
 use super::super::place_look;
-use super::{Files, Flow, cut, grid, lit};
+use super::{Files, Flow, cut, lit};
 use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Sort};
 
@@ -194,25 +193,11 @@ fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartStat
     canvas.fill_rect(area, bg);
 }
 
-/// What a folder's row is marked with: a known one its sign, another the folder's shape.
-#[derive(Clone, Copy, Default)]
-struct Marked {
-    known: Option<PlaceKind>,
-    shape: Option<PictureId>,
-}
-
-fn marked(cx: &View<'_, Files>, canvas: &Canvas<'_>, entry: &Entry<'_>) -> Marked {
+/// What a folder that is known for something is marked with.
+fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
     let shown = cx.app.listing().shown.as_ref();
-    let Some(shown) = shown.filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder) else {
-        return Marked::default();
-    };
-    let known = cx.app.known.get(&shown.path_of(entry)).copied();
-    let graphics = cx.graphics();
-    let shape = (known.is_none() && graphics.colors != Colors::None)
-        .then(|| cx.app.peeks.plain.get(&grid::row_shape(canvas.theme(), graphics.cell)))
-        .flatten()
-        .map(|picture| picture.id());
-    Marked { known, shape }
+    let shown = shown.filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder)?;
+    cx.app.known.get(&shown.path_of(entry)).copied()
 }
 
 /// `lit`: the row lies on the selection's band. `cursor`: it is the one keys act on.
@@ -222,7 +207,7 @@ fn row(
     entry: &Entry<'_>,
     (lit, cursor, hover, cut): (bool, bool, bool, bool),
     c: &Columns,
-    folder: Marked,
+    known: Option<PlaceKind>,
 ) {
     let theme = canvas.theme();
     let (fg, bg) = row_colors(canvas, lit);
@@ -239,18 +224,12 @@ fn row(
     let kind = Kind::of(entry.kind, entry.name);
     let tint = if cut { theme.dim } else { kind.colour(theme) };
     let at = Rect::new(2, y, 2, 1);
-    let (sign, letter) = match folder.known.and_then(|known| place_look(known, theme)) {
+    let (sign, letter) = match known.and_then(|known| place_look(known, theme)) {
         Some((sign, letter, _)) => (sign, letter),
         None => (kind.sign(), kind.letter()),
     };
-    match folder.shape.filter(|_| canvas.has_shapes() && !cut) {
-        Some(picture) => canvas.picture(at, picture, canvas.bounds(), ground),
-        None => {
-            let mark = Part::Mark { sign, ink: tint, ground };
-            canvas.part(mark, at, PartState::default());
-            canvas.text(2, y, letter, ink(tint, ground));
-        }
-    }
+    canvas.part(Part::Mark { sign, ink: tint, ground }, at, PartState::default());
+    canvas.text(2, y, letter, ink(tint, ground));
     if lit && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
@@ -327,8 +306,8 @@ pub fn paint(
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let state = (lit(at), at == listing.cursor, hover == Some(at), cut(cx.app, &entry));
-        let folder = marked(cx, canvas, &entry);
-        row(canvas, y(at), &entry, state, &columns, folder);
+        let known = known(cx, &entry);
+        row(canvas, y(at), &entry, state, &columns, known);
     }
 }
 

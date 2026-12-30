@@ -5,6 +5,8 @@ mod details;
 pub use details::Column;
 mod grid;
 
+pub use grid::STEPS;
+
 use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, View, Widget};
 use qxtui::terminal::{MouseEvent, MouseKind};
@@ -152,8 +154,6 @@ impl Widget<Files> for Pane {
         if let Mode::Grid(size) = mode {
             grid::want(cx.app, size, cell, shown.clone());
             grid::draw_folders(cx.app, &mut cx.ui, size, cell, shown);
-        } else {
-            grid::draw_row_shape(cx.app, &mut cx.ui, cell);
         }
     }
 

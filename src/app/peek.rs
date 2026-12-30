@@ -1,25 +1,30 @@
-//! What peeks out of a folder: its newest pictures and videos, looked for on threads of their
-//! own, only for the folders in view, and forgotten when those are scrolled away.
+//! What peeks out of a folder: its newest pictures and videos, looked for and painted on
+//! threads of their own, only for the folders in view, watched while they are held, and forgotten
+//! when those are scrolled away.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::MetadataExt;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex, PoisonError};
 
 use qxtui::Size;
 use qxtui::core::{Cancel, Picture};
 
-use super::folder_art::{Image, Tones};
+use super::folder_art::{self, Image, Tones};
 use crate::desktop::places::PlaceKind;
 use crate::preview::{Edge, Thumbs, Types, media};
+use crate::read::{Watch, watch_folder};
 use crate::settings::FolderPictures;
 
 const WORKERS: usize = 2;
-/// Entries looked at in a folder; the newest among these are good enough.
+/// Pictures and videos looked at in a folder, and entries gone through for them; the newest
+/// among these are good enough.
 const LOOKED: usize = 4000;
+const PASSED: usize = 100_000;
 /// Pictures a folder shows.
 const SHOWN: usize = 3;
 /// Files tried for them, past which broken ones leave the folder with fewer.
@@ -58,44 +63,99 @@ pub struct Held {
     pub photos: Arc<[Image]>,
     /// How far up they have come.
     pub rise: f32,
+    /// The folder's own picture, and what it was painted for; the latest asked for.
     pub made: Option<(Look, Picture)>,
+    asked: Option<Look>,
+    watch: Option<Watch>,
 }
 
-#[derive(Default)]
-struct Queue {
-    wanted: Mutex<Vec<Of>>,
+/// What was found in a folder, and the watch that hears of changes in it from before it was
+/// read.
+pub struct Found {
+    photos: Vec<Image>,
+    watch: Option<Watch>,
+}
+
+/// What the threads tell the window.
+pub enum News {
+    Found(Of, Found),
+    Stirred(PathBuf),
+    Painted(PathBuf, Look, Image),
+}
+
+type Told = Arc<dyn Fn(News) + Send + Sync>;
+
+struct Job {
+    path: PathBuf,
+    look: Look,
+    photos: Arc<[Image]>,
+}
+
+/// Work for threads that sleep until there is some.
+struct Queue<T> {
+    wanted: Mutex<VecDeque<T>>,
     more: Condvar,
+}
+
+impl<T> Default for Queue<T> {
+    fn default() -> Self {
+        Self { wanted: Mutex::default(), more: Condvar::new() }
+    }
+}
+
+impl<T> Queue<T> {
+    fn wanted(&self) -> std::sync::MutexGuard<'_, VecDeque<T>> {
+        self.wanted.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn next(&self) -> T {
+        let mut wanted = self.wanted();
+        loop {
+            if let Some(one) = wanted.pop_front() {
+                return one;
+            }
+            wanted = self.more.wait(wanted).unwrap_or_else(PoisonError::into_inner);
+        }
+    }
 }
 
 #[derive(Default)]
 pub struct Peeks {
     pub held: HashMap<PathBuf, Held>,
-    queue: Arc<Queue>,
+    queue: Arc<Queue<Of>>,
+    painting: Arc<Queue<Job>>,
     /// The pictures of folders with nothing to show, which all look the same.
     pub plain: HashMap<Look, Picture>,
 }
 
 impl Peeks {
-    /// Starts the threads that look; `done` is told each, on one of them.
-    pub fn start(
-        &self,
-        cache: &Path,
-        types: &Types,
-        done: impl Fn(Of, Vec<Image>) + Clone + Send + 'static,
-    ) {
+    /// Starts the threads that look and the one that paints; `told` hears from them. `types`
+    /// is asked about every file of a folder.
+    pub fn start(&self, cache: &Path, types: &Types, told: impl Fn(News) + Send + Sync + 'static) {
         let thumbs = Thumbs::new(cache);
+        let told: Told = Arc::new(told);
         for _ in 0..WORKERS {
             let (queue, thumbs) = (Arc::clone(&self.queue), thumbs.clone());
-            let (types, done) = (Arc::clone(types), done.clone());
+            let (types, told) = (Arc::clone(types), Arc::clone(&told));
             // they sleep until the program ends
             std::thread::spawn(move || {
                 loop {
                     let of = queue.next();
-                    let photos = look(&of, &thumbs, &types);
-                    done(of, photos);
+                    let found = look(&of, &thumbs, &types, &told);
+                    told(News::Found(of, found));
                 }
             });
         }
+        let painting = Arc::clone(&self.painting);
+        std::thread::spawn(move || {
+            loop {
+                let Job { path, look, photos } = painting.next();
+                let rise = f32::from(look.step) / super::views::STEPS;
+                let (w, h) = (look.size.w as usize, look.size.h as usize);
+                let image = folder_art::folder(look.known, &photos, rise, w, h, look.tones);
+                told(News::Painted(path, look, image));
+            }
+        });
     }
 
     /// Asks about those of `folders`, each with its time of change, that are new or changed, the
@@ -109,61 +169,106 @@ impl Peeks {
                 // what it shows stays until the new has been found
                 Some(held) => (held.time, held.wish) = (time, wish),
                 None => {
-                    let held = Held { time, wish, photos: [].into(), rise: 1.0, made: None };
+                    let photos = [].into();
+                    let held = Held {
+                        time,
+                        wish,
+                        photos,
+                        rise: 1.0,
+                        made: None,
+                        asked: None,
+                        watch: None,
+                    };
                     self.held.insert(path.clone(), held);
                 }
             }
             missing.push(Of { path, time, wish });
         }
-        let mut wanted = self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut wanted = self.queue.wanted();
         wanted.retain(|of| near.contains(&of.path));
         if !missing.is_empty() {
-            missing.reverse();
-            wanted.append(&mut missing);
+            for of in missing.into_iter().rev() {
+                wanted.push_front(of);
+            }
             self.queue.more.notify_all();
         }
     }
 
+    /// Asks about a folder once more, after something changed in it.
+    pub fn again(&mut self, path: &Path) {
+        let Some(held) = self.held.get(path) else { return };
+        let of = Of { path: path.to_owned(), time: held.time, wish: held.wish };
+        let mut wanted = self.queue.wanted();
+        if !wanted.iter().any(|one| one.path == of.path) {
+            wanted.push_back(of);
+            self.queue.more.notify_one();
+        }
+    }
+
     /// Takes in what was found, and says whether the folder had nothing to show before.
-    pub fn made(&mut self, of: &Of, photos: Vec<Image>) -> bool {
+    pub fn made(&mut self, of: &Of, found: Found) -> bool {
         let Some(held) = self.held.get_mut(&of.path) else { return false };
         if held.time != of.time || held.wish != of.wish {
             return false;
         }
+        let Found { photos, watch } = found;
         let first = held.photos.is_empty() && !photos.is_empty();
+        held.watch = watch;
         held.photos = photos.into();
-        held.made = None;
+        held.asked = None;
+        if held.photos.is_empty() {
+            held.made = None;
+        }
         first
     }
 
+    /// Has the picture of a folder with something to show painted, unless it has been asked for.
+    /// `look` is told how far up the photos are. One that waits to be painted is replaced, so a
+    /// slow painter leaves steps out.
+    pub fn paint(&mut self, path: &Path, look: impl FnOnce(f32) -> Look) {
+        let Some(held) = self.held.get_mut(path).filter(|held| !held.photos.is_empty()) else {
+            return;
+        };
+        let look = look(held.rise);
+        if held.asked == Some(look) {
+            return;
+        }
+        held.asked = Some(look);
+        let job = Job { path: path.to_owned(), look, photos: Arc::clone(&held.photos) };
+        let mut wanted = self.painting.wanted();
+        match wanted.iter_mut().find(|one| one.path == job.path) {
+            Some(one) => *one = job,
+            None => wanted.push_back(job),
+        }
+        self.painting.more.notify_one();
+    }
+
     pub fn forget(&mut self) {
-        self.queue.wanted.lock().unwrap_or_else(PoisonError::into_inner).clear();
+        self.queue.wanted().clear();
+        self.painting.wanted().clear();
         self.held.clear();
     }
 }
 
-impl Queue {
-    fn next(&self) -> Of {
-        let mut wanted = self.wanted.lock().unwrap_or_else(PoisonError::into_inner);
-        loop {
-            if let Some(of) = wanted.pop() {
-                return of;
-            }
-            wanted = self.more.wait(wanted).unwrap_or_else(PoisonError::into_inner);
-        }
-    }
-}
-
 /// What the folder shows. No access, or a picture that can't be read, is nothing to show.
-fn look(of: &Of, thumbs: &Thumbs, types: &Types) -> Vec<Image> {
+fn look(of: &Of, thumbs: &Thumbs, types: &Types, told: &Told) -> Found {
     let Wish { size, hidden, limit, shown } = of.wish;
+    let nothing = Found { photos: Vec::new(), watch: None };
     let far = || {
         let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-        remote(&mounts, &of.path)
+        leads_far(&mounts, &of.path)
     };
     if shown == FolderPictures::Never || shown == FolderPictures::Local && far() {
-        return Vec::new();
+        return nothing;
     }
+    let (path, stirred) = (of.path.clone(), AtomicBool::new(false));
+    let heard = Arc::clone(told);
+    // once is enough: looking again brings a new watch
+    let watch = watch_folder(&of.path, move |_| {
+        if !stirred.swap(true, Ordering::Relaxed) {
+            heard(News::Stirred(path.clone()));
+        }
+    });
     let cancel = Cancel::default();
     let mut photos = Vec::new();
     for (file, mime) in newest(&of.path, hidden, limit, types).unwrap_or_default() {
@@ -175,7 +280,7 @@ fn look(of: &Of, thumbs: &Thumbs, types: &Types) -> Vec<Image> {
         let Ok(rgba) = media::cover(thumb.png, size, &cancel) else { continue };
         photos.push(Image { w: size.w as usize, h: size.h as usize, rgba });
     }
-    photos
+    Found { photos, watch: watch.ok() }
 }
 
 /// The pictures and videos directly in `folder`, the lately changed first, with their types.
@@ -188,10 +293,18 @@ fn newest(
 ) -> io::Result<Vec<(PathBuf, String)>> {
     let unlisted = if hidden { Vec::new() } else { listed_hidden(folder) };
     let mut found = Vec::new();
-    for entry in std::fs::read_dir(folder)?.take(LOOKED) {
+    let mut looked = 0;
+    for entry in std::fs::read_dir(folder)?.take(PASSED) {
+        if looked == LOOKED {
+            break;
+        }
         let Ok(entry) = entry else { continue };
         let name = entry.file_name();
         if !hidden && (name.as_bytes().starts_with(b".") || unlisted.contains(&name)) {
+            continue;
+        }
+        // nothing that leads elsewhere is even asked about
+        if !entry.file_type().is_ok_and(|kind| kind.is_file()) {
             continue;
         }
         let path = entry.path();
@@ -199,8 +312,9 @@ fn newest(
         if !mime.starts_with("image/") && !mime.starts_with("video/") {
             continue;
         }
+        looked += 1;
         let Ok(about) = entry.metadata() else { continue };
-        if about.is_file() && (limit == 0 || about.len() <= limit) {
+        if limit == 0 || about.len() <= limit {
             found.push(((about.mtime(), about.mtime_nsec()), path, mime));
         }
     }
@@ -211,10 +325,45 @@ fn newest(
 /// The names the folder's `.hidden` file lists.
 fn listed_hidden(folder: &Path) -> Vec<OsString> {
     let path = folder.join(".hidden");
-    let small = path.metadata().is_ok_and(|about| about.is_file() && about.len() < 1 << 16);
+    let small = path.symlink_metadata().is_ok_and(|about| about.is_file() && about.len() < 1 << 16);
     let text = if small { std::fs::read(path).unwrap_or_default() } else { Vec::new() };
     let lines = text.split(|&b| b == b'\n').filter(|line| !line.is_empty());
     lines.map(|line| OsString::from_vec(line.to_vec())).collect()
+}
+
+/// Whether `path`, links followed, lies on or passes through a network or a phone. Each part is
+/// judged before it is touched, since touching it may already reach out.
+fn leads_far(mountinfo: &[u8], path: &Path) -> bool {
+    let parts = |path: &Path| -> Vec<OsString> {
+        path.components().map(|part| part.as_os_str().to_owned()).collect()
+    };
+    let mut rest: VecDeque<OsString> = parts(path).into();
+    let mut at = PathBuf::new();
+    let mut links = 0;
+    while let Some(part) = rest.pop_front() {
+        match Path::new(&part).components().next() {
+            Some(Component::ParentDir) => {
+                at.pop();
+                continue;
+            }
+            Some(Component::CurDir) | None => continue,
+            _ => at.push(&part),
+        }
+        if remote(mountinfo, &at) {
+            return true;
+        }
+        let Ok(target) = std::fs::read_link(&at) else { continue };
+        links += 1;
+        // links without end lead nowhere worth reading
+        if links > 40 {
+            return true;
+        }
+        at.pop();
+        for part in parts(&target).into_iter().rev() {
+            rest.push_front(part);
+        }
+    }
+    false
 }
 
 /// Whether `path` lies on a network or a phone, by the mount that holds it.
@@ -234,30 +383,40 @@ fn remote(mountinfo: &[u8], path: &Path) -> bool {
     held.is_some_and(|(_, far)| far)
 }
 
+/// Every file system in user space counts as far unless it is known to hold what is on this
+/// computer; one not mounted yet would be by reading it.
 fn far_kind(kind: &[u8]) -> bool {
-    const FAR: &[&str] = &[
-        "nfs",
-        "nfs4",
-        "cifs",
-        "smb3",
-        "smbfs",
-        "davfs",
-        "ceph",
-        "glusterfs",
-        "afs",
-        "9p",
-        "fuse.sshfs",
-        "fuse.gvfsd-fuse",
-        "fuse.rclone",
-        "fuse.davfs2",
-        "fuse.curlftpfs",
-        "fuse.jmtpfs",
-        "fuse.simple-mtpfs",
-        "fuse.aft-mtp-mount",
-        "fuse.ifuse",
-        "fuse.kio-fuse",
+    const FAR: &[&[u8]] = &[
+        b"nfs",
+        b"nfs4",
+        b"cifs",
+        b"smb3",
+        b"smbfs",
+        b"davfs",
+        b"ceph",
+        b"glusterfs",
+        b"lustre",
+        b"ncpfs",
+        b"coda",
+        b"afs",
+        b"9p",
+        b"autofs",
+        b"fuse",
     ];
-    FAR.iter().any(|far| far.as_bytes() == kind)
+    const NEAR: &[&[u8]] = &[
+        b"bindfs",
+        b"cryfs",
+        b"encfs",
+        b"fuse-overlayfs",
+        b"gocryptfs",
+        b"mergerfs",
+        b"ntfs-3g",
+        b"unionfs",
+    ];
+    match kind.strip_prefix(b"fuse.") {
+        Some(user) => !NEAR.contains(&user),
+        None => FAR.contains(&kind),
+    }
 }
 
 /// A mount point as the table writes it, with a blank and its like as three octal digits.
@@ -356,6 +515,39 @@ mod tests {
         assert!(!far("/mnt/nas box/usb/a"));
         assert!(!far("/mnt/nas"));
         assert!(!far("/home/me/Pictures"));
+        for (kind, away) in [
+            ("autofs", true),
+            ("fuse.s3fs", true),
+            ("fuse.go-mtpfs", true),
+            ("fuse.mergerfs", false),
+            ("fuseblk", false),
+            ("btrfs", false),
+        ] {
+            assert_eq!(far_kind(kind.as_bytes()), away, "{kind}");
+        }
+    }
+
+    #[test]
+    fn a_link_that_leads_away_is_as_far_as_where_it_leads() {
+        let f = Folder::new();
+        let at = f.0.canonicalize().unwrap();
+        let link = |to: &Path, name: &str| std::os::unix::fs::symlink(to, at.join(name)).unwrap();
+        for folder in ["nas/films", "near"] {
+            std::fs::create_dir_all(at.join(folder)).unwrap();
+        }
+        link(&at.join("nas"), "direct");
+        link(Path::new("../direct/films"), "near/twice");
+        link(&at.join("near"), "home");
+        link(Path::new("round"), "round");
+        let mounts =
+            format!("1 0 0:1 / / rw - ext4 a rw\n2 1 0:2 / {}/nas rw - nfs4 b rw\n", at.display());
+        let far = |path: &str| leads_far(mounts.as_bytes(), &at.join(path));
+        for away in ["nas", "direct", "direct/films", "near/twice", "home/twice", "round"] {
+            assert!(far(away), "{away}");
+        }
+        for here in ["near", "home", "missing", "nas/.."] {
+            assert_eq!(far(here), here == "nas/..", "{here}");
+        }
     }
 
     #[test]
@@ -370,20 +562,55 @@ mod tests {
         };
         peeks.want(vec![(path("a"), 1), (path("b"), 1)], &near(&["a", "b"]), wish);
         // the first is taken first
-        assert_eq!(queued(&peeks), [path("b"), path("a")]);
+        assert_eq!(queued(&peeks), [path("a"), path("b")]);
         let first = peeks.queue.next();
         assert_eq!(first.path, path("a"));
-        let image = || vec![Image::new(1, 1)];
+        let image = || Found { photos: vec![Image::new(1, 1)], watch: None };
+        let none = || Found { photos: Vec::new(), watch: None };
         assert!(peeks.made(&first, image()));
         peeks.want(vec![(path("a"), 1)], &near(&["a"]), wish);
         assert_eq!((queued(&peeks), peeks.held.len()), (Vec::new(), 1));
         // changed: asked again, and what it showed stays meanwhile
         peeks.want(vec![(path("a"), 2)], &near(&["a"]), wish);
         assert_eq!((queued(&peeks), peeks.held[&path("a")].photos.len()), (vec![path("a")], 1));
-        assert!(!peeks.made(&first, Vec::new()), "an old answer");
+        assert!(!peeks.made(&first, none()), "an old answer");
         assert_eq!(peeks.held[&path("a")].photos.len(), 1);
         peeks.want(Vec::new(), &near(&[]), wish);
         assert_eq!((queued(&peeks), peeks.held.len()), (Vec::new(), 0));
         assert!(!peeks.made(&first, image()), "forgotten");
+    }
+
+    #[test]
+    fn a_shown_folder_is_told_of_once_and_asked_about_again() {
+        let f = Folder::new();
+        let (told, heard) = std::sync::mpsc::channel();
+        let told: Told = Arc::new(move |news| {
+            if let News::Stirred(path) = news {
+                told.send(path).unwrap();
+            }
+        });
+        let wish = Wish {
+            size: Size::new(40, 30),
+            hidden: false,
+            limit: 0,
+            shown: FolderPictures::Always,
+        };
+        let of = Of { path: f.0.clone(), time: 1, wish };
+        let found = look(&of, &Thumbs::new(&f.0.join("cache")), &types(), &told);
+        for name in ["one", "two"] {
+            std::fs::write(f.0.join(name), "x").unwrap();
+        }
+        assert_eq!(heard.recv_timeout(Duration::from_secs(5)).unwrap(), f.0);
+        assert!(heard.recv_timeout(Duration::from_millis(50)).is_err());
+
+        let mut peeks = Peeks::default();
+        peeks.again(&f.0);
+        assert!(peeks.queue.wanted().is_empty(), "not held");
+        peeks.want(vec![(f.0.clone(), 1)], &HashSet::from([f.0.clone()]), wish);
+        assert_eq!(peeks.queue.next().path, f.0);
+        assert!(!peeks.made(&of, found));
+        peeks.again(&f.0);
+        peeks.again(&f.0);
+        assert_eq!(peeks.queue.wanted().len(), 1);
     }
 }
