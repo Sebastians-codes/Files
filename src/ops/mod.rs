@@ -86,8 +86,6 @@ pub enum Op {
     /// after the archive. `only` these [`Member::name`]s: each as it is, without the folders
     /// they are all in.
     ///
-    /// The passphrase goes to `bsdtar` on its command line, which other users of the machine can
-    /// read while it runs: `bsdtar` takes it no other way without a terminal.
     Extract {
         archive: PathBuf,
         into: PathBuf,
