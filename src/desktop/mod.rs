@@ -21,6 +21,7 @@ use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU32, Ordering};
 
 /// The folders and settings the desktop functions work with.
 #[derive(Debug, Clone, Default)]
@@ -119,6 +120,17 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
     }
 }
 
+/// Held from reading a settings file to writing it anew, so that of two changes at
+/// once, in this program or in another window of it, neither is lost. It is the
+/// folder that is locked: no lock file is left among the user's settings.
+fn lock(path: &Path) -> io::Result<std::fs::File> {
+    let folder = path.parent().unwrap_or(Path::new("."));
+    std::fs::create_dir_all(folder)?;
+    let held = std::fs::File::open(folder)?;
+    rustix::fs::flock(&held, rustix::fs::FlockOperation::LockExclusive)?;
+    Ok(held)
+}
+
 /// Replaces a file's contents in one step: a reader sees the old or the new, never
 /// half. A link is written through, so a settings file kept elsewhere stays there.
 fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
@@ -132,7 +144,9 @@ fn replace_with(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     std::fs::create_dir_all(folder)?;
     let mut name = OsString::from(".");
     name.push(target.file_name().unwrap_or_default());
-    name.push(format!(".{}.new", std::process::id()));
+    static WRITES: AtomicU32 = AtomicU32::new(0);
+    let write = WRITES.fetch_add(1, Ordering::Relaxed);
+    name.push(format!(".{}-{write}.new", std::process::id()));
     let new = folder.join(name);
     let written = (|| {
         let mut file = std::fs::File::options()

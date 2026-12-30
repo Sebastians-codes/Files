@@ -2,7 +2,7 @@
 
 use super::mime::MimeDb;
 use super::run::Cmd;
-use super::{Dirs, read_or_empty, replace, terminal};
+use super::{Dirs, lock, read_or_empty, replace, terminal};
 use std::collections::HashMap;
 use std::ffi::OsString;
 use std::io;
@@ -193,6 +193,7 @@ pub fn set_default(dirs: &Dirs, mime: &str, id: &str) -> io::Result<()> {
             },
         );
     let file = own.unwrap_or_else(|| dirs.config_home.join("mimeapps.list"));
+    let _held = lock(&file)?;
     let text = String::from_utf8(read_or_empty(&file)?)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))?;
     replace(&file, with_default(&text, mime, id).as_bytes())

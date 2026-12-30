@@ -1,7 +1,7 @@
 //! The folders the user has marked: GTK's list, so the other file managers and file
 //! choosers show the same.
 
-use super::{Dirs, read_or_empty, replace, uri};
+use super::{Dirs, lock, read_or_empty, replace, uri};
 use std::io;
 use std::path::PathBuf;
 
@@ -45,6 +45,7 @@ fn parse(line: &[u8]) -> Bookmark {
 /// added meanwhile stays. Gives the list as written. A line that stays as it was is
 /// written byte for byte, text or not.
 pub fn edit(dirs: &Dirs, change: impl FnOnce(&mut Vec<Bookmark>)) -> io::Result<Vec<Bookmark>> {
+    let _held = lock(&file(dirs))?;
     let bytes = read_or_empty(&file(dirs))?;
     let mut old: Vec<(Bookmark, &[u8])> = lines(&bytes).map(|l| (parse(l), l)).collect();
     let mut list: Vec<Bookmark> = old.iter().map(|(b, _)| b.clone()).collect();
@@ -76,6 +77,22 @@ pub fn edit(dirs: &Dirs, change: impl FnOnce(&mut Vec<Bookmark>)) -> io::Result<
 mod tests {
     use super::*;
     use crate::desktop::test::Folder;
+
+    #[test]
+    fn marks_added_at_once_are_all_kept() {
+        let f = Folder::new();
+        let dirs = f.dirs();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let dirs = &dirs;
+                s.spawn(move || {
+                    let uri = format!("file:///{i}");
+                    edit(dirs, |l| l.push(Bookmark { uri, label: None })).unwrap();
+                });
+            }
+        });
+        assert_eq!(load(&dirs).unwrap().len(), 8);
+    }
 
     #[test]
     fn a_line_that_is_no_text_keeps_its_bytes() {
