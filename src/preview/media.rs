@@ -100,10 +100,10 @@ impl Run {
     }
 
     /// Starts `command` as the child of this run and answers its output.
-    fn start(&self, command: &mut Command) -> Result<ChildStdout, String> {
+    fn start(&self, command: &mut Command) -> Result<ChildStdout, Failed> {
         let mut state = self.state();
         if state.stopped {
-            return Err("stopped".to_owned());
+            return Err(Failed::Cancelled);
         }
         end(state.child.take());
         let mut child = command
@@ -111,11 +111,9 @@ impl Run {
             .stdout(Stdio::piped())
             .stderr(Stdio::null())
             .spawn()
-            .map_err(|e| match e.kind() {
-                io::ErrorKind::NotFound => {
-                    "ffmpeg isn't installed: pictures and video can't be shown".to_owned()
-                }
-                _ => format!("ffmpeg: {e}"),
+            .map_err(|error| match error.kind() {
+                io::ErrorKind::NotFound => Failed::Missing("ffmpeg"),
+                _ => Failed::Because(format!("ffmpeg: {error}")),
             })?;
         let out = child.stdout.take().expect("asked for a pipe");
         state.child = Some(child);
@@ -271,6 +269,8 @@ fn decoder(format: Format, path: &Path, fit: Fit, from: f64, rate: Option<f64>) 
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-v", "error"]);
     if from > 0.0 {
+        // half a frame early: rounding must not step past the frame wanted
+        let from = (from - rate.map_or(0.0, |rate| 0.5 / rate)).max(0.0);
         command.args(["-ss", &format!("{from:.3}")]);
     }
     input(&mut command, format, path);
@@ -326,12 +326,12 @@ fn bytes(size: Size) -> usize {
     size.w as usize * size.h as usize * 4
 }
 
-pub fn still(run: &Run, format: Format, path: &Path, fit: Fit) -> Result<Vec<u8>, String> {
+pub fn still(run: &Run, format: Format, path: &Path, fit: Fit) -> Result<Vec<u8>, Failed> {
     let mut out = run.start(&mut decoder(format, path, fit, 0.0, None))?;
     let mut pixels = vec![0; bytes(fit.pixels)];
     let read = out.read_exact(&mut pixels);
     run.finish();
-    read.map_err(|_| "ffmpeg couldn't decode it".to_owned())?;
+    read.map_err(|_| Failed::Because(UNREADABLE.into()))?;
     Ok(pixels)
 }
 
@@ -343,7 +343,7 @@ pub fn play(
     fit: Fit,
     rate: f64,
     mut frames: Frames,
-) -> Result<(), String> {
+) -> Result<(), Failed> {
     let from = run.at();
     let mut out = run.start(&mut decoder(format, path, fit, from, Some(rate)))?;
     let step = Duration::from_secs_f64(1.0 / rate);
@@ -400,7 +400,7 @@ pub fn play(
     run.finish();
     insist(run, &mut frames, &shown, stride, &mut unshown);
     if count == 0 && from == 0.0 {
-        return Err("ffmpeg couldn't decode it".to_owned());
+        return Err(Failed::Because(UNREADABLE.into()));
     }
     Ok(())
 }
