@@ -108,7 +108,7 @@ impl Pane {
         app.listing_mut().offset = offset.min(view.total - view.visible).max(0);
     }
 
-    fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
+    pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
         let listing = app.listing();
         Flow::new(app.mode(width), width).at(x, y, listing.offset, listing.len())
     }
@@ -242,7 +242,8 @@ impl Widget<Files> for Pane {
     }
 
     fn double_click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
-        if at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
+        let two = cx.app.settings.clicks == crate::settings::Clicks::Two;
+        if two && at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
             cx.app.enter(&mut cx.ui);
         }
     }

@@ -326,6 +326,15 @@ impl Files {
         }
     }
 
+    /// What the middle button does with the entry it was pressed on.
+    fn middle(&mut self, ui: &mut Ui<Self>) {
+        match (self.settings.middle, self.here()) {
+            (settings::Middle::Tab, Some((path, true))) => self.new_tab(ui, path),
+            (settings::Middle::Tab | settings::Middle::Open, _) => self.enter(ui),
+            (settings::Middle::Nothing, _) => {}
+        }
+    }
+
     fn new_tab(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
         let tab = self.tab_on(ui, path);
         self.tabs.insert(self.current + 1, tab);
@@ -1225,6 +1234,7 @@ pub fn run(start: Start) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use qxtui::terminal::{MouseEvent, MouseKind};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1425,6 +1435,39 @@ mod tests {
             ui.frame(&mut app, &mut Vec::new());
             press(&mut ui, &mut app, 'i', false);
         }
+    }
+
+    #[test]
+    fn one_click_or_two_open_a_folder_and_the_middle_one_opens_a_tab() {
+        let (mut ui, mut app, home) = window("app-clicks");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        let pane = ui.rect(app.panes.folder);
+        // the folder "box" is the first row under the head
+        let row = (pane.y..pane.y + pane.h)
+            .find(|&y| Pane::index(&app, pane.w, 4, y - pane.y) == Some(0))
+            .unwrap();
+        let click = |ui: &mut Ui<Files>, app: &mut Files, button| {
+            for kind in [MouseKind::Press, MouseKind::Release] {
+                let (x, y, px, py) = (pane.x + 4, row, -1, -1);
+                let (shift, ctrl, alt) = (false, false, false);
+                let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+                ui.dispatch_mouse(app, &event);
+            }
+            ui.frame(app, &mut Vec::new());
+        };
+        click(&mut ui, &mut app, 0);
+        assert_eq!(app.tab().folder.path(), home);
+        click(&mut ui, &mut app, 1);
+        assert_eq!((app.tabs.len(), app.tab().folder.path()), (2, home.join("box").as_path()));
+        app.close_tab(&mut ui, 1);
+        ui.frame(&mut app, &mut Vec::new());
+        let at = settings::OPTIONS.iter().position(|option| option.name == "open").unwrap();
+        app.set(&mut ui, at, "single");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        click(&mut ui, &mut app, 0);
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box"));
     }
 
     #[test]

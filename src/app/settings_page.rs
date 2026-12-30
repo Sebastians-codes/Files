@@ -15,8 +15,6 @@ const NOT_YET: &[&str] = &[
     "grid-for-pictures",
     "group",
     "endings",
-    "open",
-    "middle-click",
     "drag",
     "split",
     "follow-links",
