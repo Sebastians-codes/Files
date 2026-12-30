@@ -56,7 +56,7 @@ impl Find {
 }
 
 /// The fewest columns the search field keeps.
-const FIELD: i32 = 18;
+const FIELD: i32 = 16;
 
 /// The row above the folder that a search is typed into.
 #[derive(Clone, Copy)]
@@ -75,13 +75,18 @@ impl Bar {
         let field =
             ui.add(row, TextField::new().placeholder("name, part of it or *.jpg").grow(1.0));
         if let Some(style) = ui.style_mut(field) {
-            style.min_width = Some(FIELD);
+            // it starts from its least width and takes what is over, so only the label gives way
+            (style.width, style.shrink) = (Some(FIELD), 0.0);
         }
         ui.on(field, |event| match event {
             TextEvent::Changed(text) => Some(Msg::FindText(text.clone())),
             TextEvent::Submitted(_) => Some(Msg::FindEnter),
         });
-        ui.add(row, Modes::default());
+        let modes = ui.add(row, Modes::default());
+        // the label gives way, never a word to click
+        if let Some(style) = ui.style_mut(modes) {
+            style.shrink = 0.0;
+        }
         ui.set_collapsed(under, true);
         Bar { row: under, label, field }
     }
@@ -108,6 +113,14 @@ const WORDS: [(&str, Choice); 3] = [
 
 impl Styled for Modes {}
 
+impl Modes {
+    fn wide(app: &Files) -> i32 {
+        let sorted = app.listing().look.sort != Sort::Found;
+        let shown = WORDS.iter().filter(|(_, choice)| sorted || *choice != Choice::BestFirst);
+        shown.map(|(word, _)| word.len() as i32 + 1).sum()
+    }
+}
+
 impl Widget<Files> for Modes {
     type Event = ();
 
@@ -116,10 +129,22 @@ impl Widget<Files> for Modes {
     }
 
     fn measure(&mut self, cx: &View<'_, Files>, _: Size) -> Size {
-        let sorted = cx.app.listing().look.sort != Sort::Found;
-        let shown = WORDS.iter().filter(|(_, choice)| sorted || *choice != Choice::BestFirst);
-        let wide = shown.map(|(word, _)| word.len() as i32 + 1).sum();
-        Size::new(wide, 1)
+        Size::new(Self::wide(cx.app), 1)
+    }
+
+    fn watch(&self, cx: &View<'_, Files>) -> u64 {
+        Self::wide(cx.app) as u64
+    }
+
+    // what `measure` says is only asked again with a layout, and sorting brings none
+    fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
+        let wide = Some(Self::wide(cx.app));
+        let me = cx.ui.me();
+        if cx.ui.style(me).is_some_and(|s| s.width != wide)
+            && let Some(style) = cx.ui.style_mut(me)
+        {
+            style.width = wide;
+        }
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
@@ -306,6 +331,8 @@ impl Files {
         if let Some(label) = ui.get_mut(bar.label) {
             label.set_text(&said);
         }
+        // new words are another width, which only a layout gives them
+        let _ = ui.style_mut(bar.label);
         if let Some(field) = ui.get_mut(bar.field)
             && field.text() != text
         {

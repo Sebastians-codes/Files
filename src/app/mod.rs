@@ -1697,7 +1697,13 @@ mod tests {
         for _ in 0..3 {
             ui.frame(&mut app, &mut Vec::new());
         }
-        assert!(ui.rect(app.bar.field).w >= 18, "{:?}", ui.rect(app.bar.field));
+        assert!(ui.rect(app.bar.field).w >= 16, "{:?}", ui.rect(app.bar.field));
+        app.sort_by(Sort::Name);
+        for _ in 0..3 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        let bar = ui.screen().row_text(3);
+        assert!(ui.rect(app.bar.field).w >= 16 && bar.contains("Best"), "{bar}");
     }
 
     #[test]
