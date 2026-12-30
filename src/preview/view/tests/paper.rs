@@ -56,7 +56,7 @@ impl Rig {
     }
 
     /// One in a terminal that keeps pictures.
-    fn with_pictures(name: &str) -> Self {
+    pub(super) fn with_pictures(name: &str) -> Self {
         let mut rig = Self::new(name);
         let terminal = HeadlessTerminal::new(rig.ui.size()).unwrap();
         rig.keeper = Some(Keeper::new(terminal.handle()));

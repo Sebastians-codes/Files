@@ -61,6 +61,7 @@ impl Rig {
                 ("svg", "image/svg+xml"),
                 ("wav", "audio/x-wav"),
                 ("pdf", "application/pdf"),
+                ("gif", "image/gif"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -427,6 +428,25 @@ fn a_picture_that_takes_long_does_not_hold_the_one_before_for_ever() {
     assert_eq!(rig.shown().last(), Some(&"two.png"));
     rig.settle();
     assert!(matches!(seen(&rig), Content::Media(stage) if stage.picture.is_some()));
+}
+
+#[test]
+fn a_video_keeps_its_own_size_when_its_thumbnail_comes() {
+    let mut rig = Rig::with_pictures("view-small-video");
+    let clip = rig.ffmpeg("a.gif", &["testsrc=s=300x200:d=0.2"]);
+    let thumbs = Thumbs::new(&rig.folder.join("cache"));
+    thumbs.get(&clip, "image/gif", Edge::Large, &Cancel::default()).unwrap();
+    rig.with(|preview, cx| preview.ahead(cx, std::slice::from_ref(&clip)));
+    rig.settle();
+    rig.pass(SETTLE);
+    rig.settle();
+    rig.show(&clip);
+    // the thumbnail is there, the first frame not yet
+    rig.frame();
+    let Content::Media(stage) = &rig.widget().content else { panic!("no stage") };
+    assert!(stage.picture.is_some() && stage.fit.is_none(), "not the thumbnail");
+    let picture = stage.placed().picture;
+    assert_eq!((picture.w, picture.h, stage.is_small), (30, 10, false));
 }
 
 #[test]
