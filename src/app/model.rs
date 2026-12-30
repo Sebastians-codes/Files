@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::views::Flow;
 use crate::read::{Entry, Id, Look, Shown, Sort};
 
 /// How a row is taken.
@@ -29,7 +30,7 @@ pub fn tick() -> u64 {
 
 /// Rows are numbers on the screen and [`Id`]s underneath: the folder changes and is sorted
 /// again under the cursor, which stays on its file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Listing {
     pub shown: Option<Shown>,
     pub look: Look,
@@ -53,6 +54,8 @@ pub struct Listing {
     pub reveal: bool,
     /// Names to pick once they are there: what was just made, or left by going up.
     seek: Vec<OsString>,
+    /// Set where these are sure to come: `touched` as it was then.
+    made: Option<u64>,
     touched: u64,
 }
 
@@ -128,7 +131,14 @@ impl Listing {
 
     /// Picks `names` and goes to the first, now or when they appear.
     pub fn seek(&mut self, names: Vec<OsString>) {
-        self.seek = names;
+        (self.seek, self.made) = (names, None);
+        self.find_sought();
+    }
+
+    /// The same for names that were just made: news from before that may still be on their way,
+    /// so they are awaited until the user goes on.
+    pub fn seek_made(&mut self, names: Vec<OsString>) {
+        (self.seek, self.made) = (names, Some(self.touched));
         self.find_sought();
     }
 
@@ -161,6 +171,12 @@ impl Listing {
         }
     }
 
+    /// Has the view begin `offset` rows down, or as far as there is something to show.
+    pub fn scroll_to(&mut self, flow: &Flow, height: i32, offset: i32) {
+        let view = flow.scroll(self.offset, height);
+        self.offset = offset.min(view.total - view.visible).max(0);
+    }
+
     /// The folder's news.
     pub fn update(&mut self, shown: Shown) {
         let ready = !matches!(shown.state, crate::read::State::Reading);
@@ -183,11 +199,16 @@ impl Listing {
                 }
             }
         }
+        if self.made.is_some_and(|then| then != self.touched) {
+            self.seek.clear();
+        }
         self.find_sought();
         if ready {
             // or a file arriving above would put another one under the cursor
             self.on = self.on.or_else(|| self.id_at(self.cursor));
-            self.seek.clear();
+            if self.made.is_none() {
+                self.seek.clear();
+            }
         }
     }
 
@@ -529,6 +550,25 @@ mod tests {
         listing.update(read(&at, Look::default()));
         assert_eq!(listing.cursor, 1);
         assert_eq!(listing.targets(), [at.join("c")]);
+    }
+
+    #[test]
+    fn what_was_just_made_is_picked_though_older_news_comes_first() {
+        let at = made("app-seek-made", &["b"]);
+        let old = read(&at, Look::default());
+        std::fs::write(at.join("c"), "").unwrap();
+        let new = read(&at, Look::default());
+        let mut listing = Listing::new(Look::default());
+        listing.seek_made(vec!["c".into()]);
+        listing.update(old.clone());
+        listing.update(new.clone());
+        assert_eq!(listing.targets(), [at.join("c")]);
+        // not once the user is at something else
+        listing.update(old.clone());
+        listing.seek_made(vec!["c".into()]);
+        listing.pick_all();
+        listing.update(new);
+        assert_eq!(listing.targets(), [at.join("b")]);
     }
 
     #[test]

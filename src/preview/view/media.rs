@@ -13,7 +13,7 @@ use super::super::blend::Laid;
 use super::super::glass::Glass;
 use super::super::loupe::{self, Level, Loupe};
 use super::super::media;
-use super::super::stage::{self, Setting, pill};
+use super::super::stage::{self, SQUARE, Setting, pill};
 use super::super::tones::Tones;
 use super::*;
 
@@ -64,7 +64,7 @@ pub(super) fn open(
         Some(info) => info,
         None => media::probe(path, format, cancel)?,
     };
-    let mut stage = Stage::new(format, info.picture, None);
+    let mut stage = Stage::new(format, 0);
     stage.info = Some(info.clone());
     let set = &room.set;
     if set.colors == Colors::None {
@@ -179,11 +179,10 @@ impl Preview {
         A::Msg: Send,
     {
         let Content::Media(stage) = &mut self.content else { return };
-        // the shape of the small picture stands for it until there is another
-        stage.look = info.picture.or(stage.look);
         if let Some(facts) = &mut self.facts {
             facts.content = said(&info, self.viewer);
         }
+        let info_look = info.picture;
         stage.info = Some(info);
         if stage.is_song()
             && let (Some(info), Some(path)) = (&mut stage.info, &self.path)
@@ -192,9 +191,15 @@ impl Preview {
             let name = || path.file_stem().map(|name| name.to_string_lossy().into_owned());
             info.title = info.title.take().or_else(name);
         }
+        let song = stage.is_song();
+        let look = info_look.or(song.then_some(SQUARE));
+        // without a cover to come, or a terminal without pictures: this is all there will be
+        let none_to_come = still.is_none() && info_look.is_none();
         if let Some((fit, pixels)) = still {
             stage.made = Some(fit);
-            if self.viewer && !stage.is_song() {
+            if self.viewer && !song {
+                stage.look = info_look.or(stage.look);
+                stage.is_small = false;
                 let level = Level { size: fit.pixels, bytes: pixels };
                 match &stage.loupe {
                     Some(loupe) => loupe.renew(level),
@@ -202,9 +207,13 @@ impl Preview {
                 }
             } else {
                 let still = Still::pixels(fit.pixels, Pixels::Rgba, pixels);
-                stage.picture = Some(cx.ui.picture(still));
-                stage.fit = Some(fit);
+                if let Some(look) = look {
+                    self.bring(cx, still, look, Some(fit));
+                }
             }
+        }
+        if none_to_come || cx.ui.pictures_can().colors == Colors::None {
+            self.go_over(cx);
         }
         self.told(cx);
         self.wake(cx);
@@ -241,7 +250,10 @@ impl Preview {
             && let Some((picture, fit)) = stage.coming.take()
         {
             stage.look = stage.info.as_ref().and_then(|info| info.picture);
-            (stage.picture, stage.fit, stage.before) = (Some(picture), Some(fit), None);
+            (stage.picture, stage.fit) = (Some(picture), Some(fit));
+            stage.is_small = false;
+            // the small one may still be on its way
+            stage.number = self.pictures;
         }
     }
 
@@ -313,7 +325,7 @@ impl Preview {
         let has_sound = stage.info.as_ref().is_some_and(|info| info.sound);
         let mut screen = None;
         if let Some((look, rate)) = stage.moving().filter(|_| can.colors != Colors::None) {
-            stage.look = Some(look);
+            (stage.look, stage.is_small) = (Some(look), false);
             if let Some(fit) = stage.framed(room.area, &room.set, Some(can.video)) {
                 let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
                 stage.coming = Some((picture, fit));
@@ -412,10 +424,13 @@ impl Preview {
             return;
         }
         match note {
-            Ok(Note::Seen) => self.drawn(),
+            Ok(Note::Seen) => {
+                self.drawn();
+                self.go_over(cx);
+            }
             Ok(Note::Changed) => {}
             Err(failed) => {
-                self.set_content(cx, Content::Words(failed.to_string()));
+                self.fail(cx, &failed);
                 return cx.ui.emit(PreviewEvent::Failed);
             }
         }
