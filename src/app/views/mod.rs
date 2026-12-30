@@ -11,7 +11,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Scroll, Track};
 use qxtui::{Rect, Size};
 
-pub use grid::{fitting, stepped};
+pub use grid::{fitting, resized};
 
 use super::paint::ink;
 use super::{Files, rows};

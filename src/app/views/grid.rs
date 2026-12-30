@@ -4,7 +4,7 @@ use std::ops::Range;
 
 use qxtui::core::View;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::render::{Style, width};
+use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::pictures::Colors;
 use qxtui::{Rect, Size};
 
@@ -49,10 +49,64 @@ pub fn fitting(mut size: GridSize, width: i32) -> GridSize {
 }
 
 /// The size `by` steps up or down from `size`.
-pub fn stepped(size: GridSize, by: isize) -> GridSize {
+fn stepped(size: GridSize, by: isize) -> GridSize {
     let sizes = GridSize::ALL;
     let at = sizes.iter().position(|one| one.0 == size).unwrap_or(0);
     sizes[at.saturating_add_signed(by).min(sizes.len() - 1)].0
+}
+
+/// The size to keep after a step from the one that shows in this width. None where the step would
+/// show nothing new: what is kept stays, for a wider window.
+pub fn resized(kept: GridSize, by: isize, width: i32) -> Option<GridSize> {
+    let shown = fitting(kept, width);
+    let next = stepped(shown, by);
+    (fitting(next, width) != shown).then_some(next)
+}
+
+/// `name` in `room` columns: cut in the middle, the longer half its end, where the names of a
+/// series differ.
+fn middle(name: &str, room: i32) -> String {
+    if width::of_text(name) <= room {
+        return name.to_owned();
+    }
+    let kept = (room - 1).max(0);
+    let mut left = kept * 2 / 3;
+    let mut start = name.len();
+    for (at, c) in name.char_indices().rev() {
+        left -= width::of(c);
+        if left < 0 {
+            break;
+        }
+        start = at;
+    }
+    let tail = &name[start..];
+    let mut left = kept - width::of_text(tail);
+    let head: String = name
+        .chars()
+        .take_while(|&c| {
+            left -= width::of(c);
+            left >= 0
+        })
+        .collect();
+    format!("{head}\u{2026}{tail}")
+}
+
+/// All of `name`, in lines of `room` columns.
+fn wrapped(name: &str, room: i32) -> Vec<String> {
+    let mut lines = vec![String::new()];
+    let mut taken = 0;
+    for c in name.chars() {
+        let wide = width::of(c);
+        if taken + wide > room && taken > 0 {
+            lines.push(String::new());
+            taken = 0;
+        }
+        if let Some(line) = lines.last_mut() {
+            line.push(c);
+        }
+        taken += wide;
+    }
+    lines
 }
 
 pub fn flow(size: GridSize, width: i32) -> Flow {
@@ -93,6 +147,7 @@ pub fn paint(
     let theme = canvas.theme();
     let listing = cx.app.listing();
     let art = art(size);
+    let mut whole = None;
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let tile = flow.rect(at - shown.start);
@@ -120,13 +175,33 @@ pub fn paint(
         let text = if cut(cx.app, &entry) { theme.dim } else { fg };
         let name = entry.name.to_string_lossy();
         let room = tile.w - 2;
-        let wide = width::of_text(&name).min(room);
-        let left = tile.x + 1 + (room - wide) / 2;
-        canvas.text_fit(left, tile.y + art.h, room, &name, ink(text, ground));
+        // the cursor's name is drawn whole, over its neighbours, so after all of them
         if cursor {
-            canvas.style(left, tile.y + art.h, wide, Style::BOLD);
+            whole = Some((tile, wrapped(&name, room), text, ground));
+        } else {
+            line(canvas, tile, tile.y + art.h, &middle(&name, room), ink(text, ground));
         }
     }
+    if let Some((tile, lines, text, ground)) = whole {
+        let high = lines.len() as i32;
+        // upwards where there is no room below
+        let top = (tile.y + art.h).min(canvas.bounds().bottom() - high).max(tile.y);
+        if high > 1 {
+            canvas.fill_rect(Rect::new(tile.x, top, tile.w, high), ground);
+        }
+        for (y, said) in (top..).zip(&lines) {
+            let (left, wide) = line(canvas, tile, y, said, ink(text, ground));
+            canvas.style(left, y, wide, Style::BOLD);
+        }
+    }
+}
+
+/// Writes `said` centred under a tile's picture and says where it went.
+fn line(canvas: &mut Canvas<'_>, tile: Rect, y: i32, said: &str, style: TextStyle) -> (i32, i32) {
+    let wide = width::of_text(said).min(tile.w - 2);
+    let left = tile.x + 1 + (tile.w - 2 - wide) / 2;
+    canvas.text_fit(left, y, tile.w - 2, said, style);
+    (left, wide)
 }
 
 fn picture(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, area: Rect, entry: &Entry<'_>) {
@@ -203,6 +278,26 @@ mod tests {
         assert_eq!(stepped(GridSize::Tiny, -1), GridSize::Tiny);
         assert_eq!(stepped(GridSize::Huge, 1), GridSize::Huge);
         assert_eq!(stepped(GridSize::Medium, 1), GridSize::Large);
+    }
+
+    #[test]
+    fn a_step_that_shows_nothing_new_keeps_the_size() {
+        // huge is kept, small shows: a step up must not make it medium for good
+        assert_eq!(fitting(GridSize::Huge, 45), GridSize::Small);
+        assert_eq!(resized(GridSize::Huge, 1, 45), None);
+        assert_eq!(resized(GridSize::Huge, -1, 45), Some(GridSize::Tiny));
+        assert_eq!(resized(GridSize::Small, 1, 200), Some(GridSize::Medium));
+        assert_eq!(resized(GridSize::Huge, 1, 200), None);
+    }
+
+    #[test]
+    fn a_long_name_keeps_its_end() {
+        let name = "Screenshot_2026-12-30_at_13-01-00.jpg";
+        assert_eq!(middle(name, 13), "Scre\u{2026}1-00.jpg");
+        assert_eq!(middle("a.txt", 13), "a.txt");
+        assert_eq!(wrapped(name, 13).concat(), name);
+        assert!(wrapped(name, 13).iter().all(|line| width::of_text(line) <= 13));
+        assert!(width::of_text(&middle("\u{6f22}\u{5b57}\u{6f22}\u{5b57}.png", 8)) <= 8);
     }
 
     #[test]
