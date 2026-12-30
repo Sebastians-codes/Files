@@ -34,7 +34,7 @@ macro_rules! choice {
         $($variant:ident = $word:literal $said:literal,)+
     }) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
         pub enum $name {
             $first,
             $($variant,)+

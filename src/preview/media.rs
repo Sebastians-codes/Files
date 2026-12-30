@@ -379,9 +379,13 @@ pub fn small(
         Format::Avif | Format::Heif => probe(path, format, cancel)?.picture,
         _ => header::look(path, format),
     };
+    // most pictures are unpacked by one thread, and starting more only costs; for a video more
+    // than a few hold more frames and are no faster
+    let several = moving(format) || matches!(format, Format::Avif | Format::Heif);
+    let threads = if several { "4" } else { "1" };
     let shot = |from: Option<&str>| {
         let arguments = |command: &mut Command| {
-            command.args(["-nostdin", "-v", "error"]);
+            command.args(["-nostdin", "-v", "error", "-filter_threads", "1", "-threads", threads]);
             if let Some(from) = from {
                 command.args(["-ss", from]);
             }
