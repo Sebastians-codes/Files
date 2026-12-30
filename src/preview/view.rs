@@ -216,6 +216,8 @@ enum Said {
     /// Of the content with this number.
     Read(u64, Read),
     Drawn(u64),
+    /// The terminal has the moving picture of the content with this number.
+    Moving(u64, Picture),
     Sharp(u64, Vec<Arc<Level>>),
     Letters(u64, Option<(Size, Vec<u8>)>),
 }
@@ -456,6 +458,11 @@ impl Preview {
     /// The file asked for last.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn expected(&self) -> &[PathBuf] {
+        &self.likely
     }
 
     /// The file on the screen, which is an earlier one while the one asked for is being read.
@@ -1320,13 +1327,20 @@ where
             }
             Said::Playing(number, note) => return self.playing(cx, number, note),
             Said::There(number, seen) => return self.there(cx, number, seen),
-            Said::Drawn(part) | Said::Sharp(part, _) | Said::Letters(part, _)
+            Said::Drawn(part)
+            | Said::Moving(part, _)
+            | Said::Sharp(part, _)
+            | Said::Letters(part, _)
                 if part != self.part =>
             {
                 return;
             }
             Said::Drawn(_) => {
-                self.drawn();
+                self.drawn(cx);
+                return self.wake(cx);
+            }
+            Said::Moving(_, picture) => {
+                self.moved(picture);
                 self.go_over(cx);
                 return self.wake(cx);
             }

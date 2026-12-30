@@ -74,7 +74,7 @@ pub struct Stage {
     /// The number of the picture; one with a lower number comes too late.
     pub number: u64,
     /// The one that moves, until its first frame is there.
-    pub coming: Option<(Picture, Fit)>,
+    pub coming: Option<(Option<Picture>, Fit)>,
     /// What plays, and its number.
     pub run: Option<(u64, Arc<Run>)>,
     /// A picture in the viewer: what shows it.

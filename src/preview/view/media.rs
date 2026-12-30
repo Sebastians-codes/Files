@@ -233,7 +233,7 @@ impl Preview {
         let side = [look.width as f32, look.height as f32];
         let loupe = Arc::new(Loupe::new(side, room, level, Laid::default()));
         let (picture, frames) = cx.ui.video(room.size, Pixels::Rgba);
-        stage.coming = Some((picture, fit));
+        stage.coming = Some((Some(picture), fit));
         stage.loupe = Some(Arc::clone(&loupe));
         self.dress(cx);
         let (me, sender, part) = (cx.ui.me(), cx.ui.sender(), self.part);
@@ -243,10 +243,23 @@ impl Preview {
         });
     }
 
-    /// The first frame of the picture is there.
-    pub(super) fn drawn(&mut self) {
+    /// The first frame of the picture is on its way. What is on the screen stays until the
+    /// terminal has it: switching before that shows a blank.
+    pub(super) fn drawn<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        let Content::Media(stage) = &mut self.content else { return };
+        let Some((picture, fit)) = &mut stage.coming else { return };
+        let Some(picture) = picture.take() else { return };
+        let part = self.part;
+        cx.ui.when_there(picture, fit.cells, move |picture| Box::new(Said::Moving(part, picture)));
+    }
+
+    /// The terminal has it.
+    pub(super) fn moved(&mut self, picture: Picture) {
         if let Content::Media(stage) = &mut self.content
-            && let Some((picture, fit)) = stage.coming.take()
+            && let Some((_, fit)) = stage.coming.take_if(|(sent, _)| sent.is_none())
         {
             stage.look = stage.info.as_ref().and_then(|info| info.picture);
             (stage.picture, stage.fit) = (Some(picture), Some(fit));
@@ -327,7 +340,7 @@ impl Preview {
             (stage.look, stage.is_small) = (Some(look), false);
             if let Some(fit) = stage.framed(room.area, &room.set, Some(can.video)) {
                 let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
-                stage.coming = Some((picture, fit));
+                stage.coming = Some((Some(picture), fit));
                 let rate = rate.min(f64::from(can.rate.max(1)));
                 screen = Some(Screen { frames, rate });
             }
@@ -424,8 +437,7 @@ impl Preview {
         }
         match note {
             Ok(Note::Seen) => {
-                self.drawn();
-                self.go_over(cx);
+                self.drawn(cx);
             }
             Ok(Note::Changed) => {}
             Err(failed) => {

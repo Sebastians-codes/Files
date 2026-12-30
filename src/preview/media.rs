@@ -325,6 +325,11 @@ pub(super) fn decoder(
 ) -> Command {
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-v", "error"]);
+    if rate.is_some() {
+        // a thread per core holds as many frames back before the first one comes out; four
+        // keep up with any video that is played here
+        command.args(["-threads", "4"]);
+    }
     if from > 0.0 {
         // half a frame early: rounding must not step past the frame wanted
         let from = (from - rate.map_or(0.0, |rate| 0.5 / rate)).max(0.0);
