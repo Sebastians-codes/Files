@@ -15,11 +15,14 @@ use super::stat::lock;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub(super) enum Change {
-    /// Something of this name came, went or is another now.
+    /// Something of this name came or is another now.
     Touched(Vec<u8>),
+    Deleted(Vec<u8>),
     /// The two halves of a rename bear the same number.
     MovedFrom(u32, Vec<u8>),
     MovedTo(u32, Vec<u8>),
+    /// The folder's own mode or owner: what is in it may be closed to us now, or open again.
+    Itself,
     /// The folder isn't at its place any more.
     Gone,
     /// More changed than could be told.
@@ -139,8 +142,10 @@ impl Watcher {
                 Some(name) if what.contains(ReadFlags::MOVED_TO) => {
                     Change::MovedTo(event.cookie(), name)
                 }
+                Some(name) if what.contains(ReadFlags::DELETE) => Change::Deleted(name),
                 Some(name) => Change::Touched(name),
-                // the folder's own times and mode, or the end of the watch
+                None if what.contains(ReadFlags::ATTRIB) => Change::Itself,
+                // the end of the watch
                 None => continue,
             };
             let calls: Vec<Call> = {
