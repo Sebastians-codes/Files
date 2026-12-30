@@ -30,7 +30,7 @@ use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
 use super::prose::Prose;
 use super::stage::{LOUDER, Pointed, Setting, Stage, clock};
 use super::text::Text;
-use super::thumbs::{Edge, Thumbs};
+use super::thumbs::{Edge, Thumb, Thumbs};
 use super::tool::Failed;
 
 use media::{Opened, Room, open};
@@ -319,7 +319,19 @@ impl Preview {
                 | (Body::Paper { small, .. }, Some(Ready::Page(..))) => *small = None,
                 _ => {}
             }
+            // what was probed already says how large the small one has to show
+            let thumb = match (&mut looked.body, &ready) {
+                (Body::Media { small, .. }, Some(Ready::Media(_))) => small.take(),
+                _ => None,
+            };
             self.place(cx, looked);
+            if let (Content::Media(stage), Some(Ready::Media(opened))) = (&mut self.content, &ready)
+            {
+                stage.info = Some(opened.info.clone());
+            }
+            if let Some(thumb) = thumb {
+                self.bring_small(cx, thumb);
+            }
             self.wait(cx);
             match (ready, &mut self.content) {
                 (Some(Ready::Media(opened)), _) => self.open_up(cx, opened),
@@ -578,7 +590,9 @@ impl Preview {
                 let rect = cx.ui.rect();
                 let Room { area, set, .. } = self.room(&mut cx.ui, rect);
                 let Content::Media(stage) = &self.content else { return };
-                stage.will_take(&look, is_small, area, &set)
+                // one that stands for a file of a known size shows as large as that will
+                let known = stage.info.as_ref().and_then(|info| info.picture);
+                stage.will_take(&known.unwrap_or(look), is_small && known.is_none(), area, &set)
             }
         };
         self.take_there(cx, still, cells, move |picture| {
@@ -611,10 +625,12 @@ impl Preview {
         stage.number = number;
         stage.picture = Some(seen.picture);
         // the loupe goes by the shape of the file itself, which is known once there is one
+        // nor does a thumbnail that comes late change the size a file is known to have
+        let known = stage.info.as_ref().and_then(|info| info.picture);
         if stage.loupe.is_none() {
-            stage.look = Some(seen.look);
+            stage.look = known.or(Some(seen.look));
         }
-        (stage.fit, stage.is_small) = (seen.fit, seen.is_small);
+        (stage.fit, stage.is_small) = (seen.fit, seen.is_small && known.is_none());
         self.go_over(cx);
         cx.ui.repaint();
     }
@@ -656,10 +672,15 @@ impl Preview {
         self.set_content(cx, content);
         self.left = left;
         if let Some(thumb) = small {
-            let (width, height) = (thumb.size.w.into(), thumb.size.h.into());
-            self.bring(cx, thumb.still(), Look { width, height, rate: None, tiles: None }, None);
+            self.bring_small(cx, thumb);
         }
         self.told(cx);
+    }
+
+    /// The small picture there was of a file before anything opened it.
+    fn bring_small<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, thumb: Thumb) {
+        let (width, height) = (thumb.size.w.into(), thumb.size.h.into());
+        self.bring(cx, thumb.still(), Look { width, height, rate: None, tiles: None }, None);
     }
 
     /// What is on the screen, if it is to be seen until there is a picture of the next file.
