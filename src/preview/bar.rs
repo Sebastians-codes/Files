@@ -265,8 +265,12 @@ impl Brush<'_, '_> {
                 let is_off = muted || volume == 0;
                 let sign = if is_off { Sign::Muted } else { Sign::Sound };
                 let steps = if is_off { 0 } else { (volume as usize * 4).div_ceil(100).min(4) };
-                let plain = if is_off { "mute".into() } else { LOUD[..steps].concat() };
+                let plain = if is_off { "▁▃▅×".into() } else { LOUD[..steps].concat() };
                 self.sign(sign, area, 24, over, &plain);
+                if is_off && self.masks.is_none() {
+                    let x = area.x + (area.w - 4) / 2;
+                    self.write(x, area.y + area.h / 2, "▁▃▅", self.tones.track);
+                }
             }
             Does::Percent => {
                 let Shows::Still { percent } = *shows else { return };

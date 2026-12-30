@@ -25,6 +25,7 @@ mod prose;
 pub mod scroll;
 mod signs;
 mod stage;
+mod strip;
 pub mod text;
 pub mod thumbs;
 mod tones;

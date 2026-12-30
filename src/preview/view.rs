@@ -37,6 +37,7 @@ use media::{Opened, open};
 use paper::{Read, Reading};
 
 mod media;
+pub use media::NOTCH;
 mod paper;
 
 /// Somebody who walks on within this time doesn't want the file decoded.
@@ -302,6 +303,11 @@ impl Preview {
         });
     }
 
+    /// What tells its files' types and has their small pictures.
+    pub(super) fn sources(&self) -> (Types, Thumbs) {
+        (Arc::clone(&self.types), self.thumbs.clone())
+    }
+
     /// The files likely to be asked for next, the likeliest first: they are made ready while
     /// nothing else is to do, so that [`Preview::show`] has them at once.
     pub fn ahead<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, paths: &[PathBuf])
@@ -433,7 +439,10 @@ impl Preview {
         self.job = cx.ui.spawn(move |cancel| Box::new(Said::Job(turn, work(cancel))));
     }
 
-    fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
+    fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, mut content: Content) {
+        if let (Content::Media(new), Content::Media(old)) = (&mut content, &mut self.content) {
+            new.follows(old);
+        }
         self.zoom = self.next_zoom();
         self.part += 1;
         let timers = [

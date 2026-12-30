@@ -26,6 +26,9 @@ pub enum Sign {
     /// Smaller and larger.
     Less,
     More,
+    /// What is there to be heard, and what is there to be read.
+    Note,
+    Page,
 }
 
 type Kept = Vec<(Sign, u16, &'static Mask)>;
@@ -91,6 +94,18 @@ fn away(sign: Sign, at: At, pixel: f32) -> f32 {
             let line = |from: At, to: At| stroke(from, to, at) - pen;
             let cross = line([0.32, -0.27], [0.86, 0.27]).min(line([0.32, 0.27], [0.86, -0.27]));
             speaker(at).min(cross)
+        }
+        Sign::Note => {
+            let line = |from: At, to: At| stroke(from, to, at) - pen;
+            let head = |x: f32, y: f32| length([(at[0] - x) * 0.85, at[1] - y]) - 0.2;
+            let stems = line([-0.3, -0.5], [-0.3, 0.52]).min(line([0.62, -0.7], [0.62, 0.32]));
+            let beam = [[-0.3, -0.6], [0.62, -0.8], [0.62, -0.5], [-0.3, -0.3]];
+            stems.min(within(&beam, at) - 0.04).min(head(-0.5, 0.54)).min(head(0.42, 0.34))
+        }
+        Sign::Page => {
+            let line = |y: f32, to: f32| stroke([-0.28, y], [to, y], at) - pen * 0.8;
+            let edge = boxed(at, [0.58, 0.78], 0.14).abs() - pen;
+            edge.min(line(-0.32, 0.28)).min(line(0.0, 0.28)).min(line(0.32, 0.06))
         }
         Sign::Whole | Sign::Framed => {
             // the four corners are one, folded over

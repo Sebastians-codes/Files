@@ -21,7 +21,7 @@ const FADE: Duration = Duration::from_millis(300);
 /// How far a key or a sign goes in something that plays, in seconds.
 const LEAP: f64 = 10.0;
 /// A turn of the wheel says more than once that it turns: it goes one file on in this time.
-const NOTCH: Duration = Duration::from_millis(110);
+pub const NOTCH: Duration = Duration::from_millis(110);
 /// The most pixels of a picture that are kept to look closer.
 const PIXELS: f64 = 50e6;
 /// How long it takes at least and at most until the time is painted again.
@@ -82,11 +82,13 @@ pub(super) fn open(
     Ok(Opened { info, still: pixels.map(|pixels| (fit, pixels)) })
 }
 
-/// What a file says of itself, for the line under its name.
-fn said(info: &Info) -> Vec<String> {
-    let named = [&info.title, &info.artist, &info.album].into_iter().flatten().cloned();
-    // a cover's size says nothing of the song
+/// What a file says of itself, for the line under its name. In the viewer a song's title stands
+/// beside its cover already.
+fn said(info: &Info, viewer: bool) -> Vec<String> {
     let is_song = info.sound && info.picture.is_none_or(|look| look.rate.is_none());
+    let named = [&info.title, &info.artist, &info.album].into_iter().flatten();
+    let named = named.filter(|_| !(viewer && is_song)).cloned();
+    // a cover's size says nothing of the song
     let size = info.picture.filter(|_| !is_song);
     let size = size.map(|look| format!("{} × {}", look.width.round(), look.height.round()));
     named.chain(size).chain(info.length.map(clock)).collect()
@@ -176,7 +178,7 @@ impl Preview {
         // the shape of the small picture stands for it until there is another
         stage.look = info.picture.or(stage.look);
         if let Some(facts) = &mut self.facts {
-            facts.content = said(&info);
+            facts.content = said(&info, self.viewer);
         }
         stage.info = Some(info);
         if let Some((fit, pixels)) = still {

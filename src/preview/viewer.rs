@@ -3,21 +3,37 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
+use std::time::Duration;
 
-use qxtui::Color;
-use qxtui::Rect;
+use qxtui::anim::{AnimId, Easing, Transition};
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
 use qxtui::render::{Shape, TextStyle};
+use qxtui::terminal::pictures::Colors;
 use qxtui::terminal::{KeyEvent, MouseEvent, MouseKind};
+use qxtui::{Color, Point, Rect};
 
+use super::strip::{self, Strip};
 use super::tones::Tones;
+use super::view::NOTCH;
 use super::{Preview, PreviewEvent};
 
 /// The rows over the content: a free one, the name's, and one more.
 const TOP: i32 = 3;
 /// The columns at each side of it.
 const SIDE: i32 = 3;
+/// The smallest box that has rows to spare for the small pictures.
+const LEAST: (i32, i32) = (56, 22);
+
+/// Its timers.
+const GLIDING: u32 = 1;
+const AGAIN: u32 = 2;
+const WHEELED: u32 = 3;
+const KEEPING: u32 = 4;
+/// How long the small pictures take to the next file.
+const GLIDE: Duration = Duration::from_millis(180);
+/// The most files they glide past: from farther away they begin here.
+const PAST: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewerEvent {
@@ -41,6 +57,17 @@ pub struct Viewer {
     preview: Option<Id<Preview>>,
     /// What the file on the screen says of itself.
     facts: Vec<String>,
+    strip: Strip,
+    gliding: Option<AnimId>,
+    wheeled: Option<AnimId>,
+}
+
+/// Where everything is on the screen.
+struct Places {
+    stage: Rect,
+    content: Rect,
+    /// The small pictures; empty where there is no room for them.
+    strip: Rect,
 }
 
 impl Viewer {
@@ -49,8 +76,12 @@ impl Viewer {
         preview.viewer = true;
         preview.caption = false;
         preview.many = paths.len() > 1;
+        let (types, thumbs) = preview.sources();
+        let at = at.min(paths.len().saturating_sub(1));
+        let mut strip = Strip::new(types, thumbs);
+        strip.at = at as f32;
         Self {
-            at: at.min(paths.len().saturating_sub(1)),
+            at,
             paths,
             whole: false,
             light: 1.0,
@@ -58,6 +89,9 @@ impl Viewer {
             new: Some(preview),
             preview: None,
             facts: Vec::new(),
+            strip,
+            gliding: None,
+            wheeled: None,
         }
     }
 
@@ -73,13 +107,23 @@ impl Viewer {
         Rect::new(screen.x + 2, screen.y + 1, screen.w - 4, screen.h - 2)
     }
 
-    fn body(&self, screen: Rect) -> Rect {
+    fn places(&self, screen: Rect, colors: Colors) -> Places {
         let stage = self.boxed(screen);
         if self.whole {
-            return stage;
+            return Places { stage, content: stage, strip: Rect::default() };
         }
-        let (w, h) = (stage.w - 2 * SIDE, stage.h - TOP - 1);
-        Rect::new(stage.x + SIDE, stage.y + TOP, w.max(0), h.max(0))
+        let w = (stage.w - 2 * SIDE).max(0);
+        let has_strip = self.paths.len() > 1
+            && colors != Colors::None
+            && stage.w >= LEAST.0
+            && stage.h >= LEAST.1;
+        let high = if has_strip { strip::HIGH } else { 0 };
+        let strip = Rect::new(stage.x + SIDE, stage.bottom() - 1 - high, w, high);
+        // a free row over it
+        let end = if has_strip { strip.y - 1 } else { stage.bottom() - 1 };
+        let top = stage.y + TOP;
+        let content = Rect::new(stage.x + SIDE, top, w, (end - top).max(0));
+        Places { stage, content, strip }
     }
 
     /// The cells of the sign that closes it.
@@ -97,8 +141,30 @@ impl Viewer {
         self.at = to;
         self.light = 1.0;
         self.show(cx);
+        if let Some(gliding) = self.gliding.take() {
+            cx.ui.cancel(gliding);
+        }
+        self.strip.point(None);
+        let to = to as f32;
+        if cx.ui.theme().shapes.glide > 0 {
+            let from = self.strip.at.clamp(to - PAST, to + PAST);
+            let glide =
+                Transition { duration: GLIDE, easing: Easing::OutCubic, ..Transition::default() };
+            self.gliding = Some(cx.ui.animate(GLIDING, from, to, glide));
+        } else {
+            self.strip.go(to);
+        }
         cx.ui.emit(ViewerEvent::Went(self.path().to_owned()));
         cx.ui.repaint();
+    }
+
+    fn step<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, by: i32)
+    where
+        A::Msg: Send,
+    {
+        if let Some(to) = self.at.checked_add_signed(by as isize) {
+            self.go(cx, to);
+        }
     }
 
     fn show<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>)
@@ -112,7 +178,7 @@ impl Viewer {
     }
 
     /// The neighbours are made ready, so that the next step has one at once.
-    fn prepare<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>)
+    fn look_ahead<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>)
     where
         A::Msg: Send,
     {
@@ -177,8 +243,36 @@ where
         Some(self.boxed(screen))
     }
 
-    fn body_rect(&self, _cx: &View<'_, A>, screen: Rect) -> Option<Rect> {
-        Some(self.body(screen))
+    fn body_rect(&self, cx: &View<'_, A>, screen: Rect) -> Option<Rect> {
+        Some(self.places(screen, cx.graphics().colors).content)
+    }
+
+    /// The small pictures are drawn before a frame, not in it: they are a picture themselves.
+    fn prepare(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
+        let colors = cx.ui.pictures_can().colors;
+        let Places { strip, .. } = self.places(cx.ui.rect(), colors);
+        if !strip.is_empty() && !self.strip.draw(cx, strip, &self.paths, self.at) {
+            cx.ui.after(AGAIN, strip::AGAIN);
+        }
+    }
+
+    fn animate(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, _key: u32, value: f32) {
+        self.strip.go(value);
+        cx.ui.repaint();
+    }
+
+    fn tick(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, key: u32, _cycle: i64) {
+        match key {
+            AGAIN => cx.ui.repaint(),
+            WHEELED => self.wheeled = None,
+            _ => self.strip.keep(),
+        }
+    }
+
+    fn received(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, what: Box<dyn Any + Send>) {
+        if self.strip.received(what) {
+            cx.ui.repaint();
+        }
     }
 
     fn mounted(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
@@ -190,9 +284,11 @@ where
         if let Some(preview) = self.preview {
             cx.ui.focus(preview);
         }
+        cx.ui.every(KEEPING, Duration::from_secs(1));
     }
 
     fn detached(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
+        self.strip.stop();
         let standing = self.preview.and_then(|id| cx.ui.get(id)?.standing());
         let standing = standing.filter(|(path, _)| path == self.path());
         let at = standing.map(|(_, at)| at);
@@ -205,13 +301,33 @@ where
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, event: &MouseEvent) -> bool {
-        let screen = cx.ui.rect();
-        let stage = self.boxed(screen);
-        self.over_close =
-            !self.whole && Self::close_sign(stage).contains(event.x, event.y) && !event.ctrl;
-        if event.kind == MouseKind::Press && event.button == 0 && self.over_close {
-            self.close(cx);
-            return true;
+        let colors = cx.ui.pictures_can().colors;
+        let Places { stage, strip, .. } = self.places(cx.ui.rect(), colors);
+        let at = Point::new(event.x, event.y);
+        let over_close = !self.whole && Self::close_sign(stage).contains(at.x, at.y);
+        let over = self.strip.hit(at, self.paths.len()).filter(|_| !strip.is_empty());
+        if over_close != self.over_close || self.strip.point(over.filter(|&n| n != self.at)) {
+            self.over_close = over_close;
+            cx.ui.repaint();
+        }
+        match event.kind {
+            MouseKind::Press if event.button == 0 && over_close => {
+                self.close(cx);
+                return true;
+            }
+            MouseKind::Press if event.button == 0 => {
+                if let Some(to) = over {
+                    self.go(cx, to);
+                }
+            }
+            // hyq's size of letters
+            MouseKind::WheelUp | MouseKind::WheelDown if event.ctrl => return false,
+            MouseKind::WheelUp | MouseKind::WheelDown if self.wheeled.is_none() => {
+                self.wheeled = Some(cx.ui.after(WHEELED, NOTCH));
+                let by = if event.kind == MouseKind::WheelDown { 1 } else { -1 };
+                self.step(cx, by);
+            }
+            _ => {}
         }
         if let Some(preview) = self.preview {
             cx.ui.with(cx.app, preview, |preview, cx| preview.wake(cx));
@@ -220,7 +336,7 @@ where
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, _to: WidgetId) {
-        if std::mem::take(&mut self.over_close) {
+        if std::mem::take(&mut self.over_close) | self.strip.point(None) {
             cx.ui.repaint();
         }
     }
@@ -230,13 +346,9 @@ where
         match event {
             PreviewEvent::Shown(facts) => {
                 self.facts = facts.content.clone();
-                self.prepare(cx);
+                self.look_ahead(cx);
             }
-            PreviewEvent::Step(by) => {
-                if let Some(to) = self.at.checked_add_signed(*by as isize) {
-                    self.go(cx, to);
-                }
-            }
+            PreviewEvent::Step(by) => self.step(cx, *by),
             PreviewEvent::Close => self.close(cx),
             PreviewEvent::Whole => {
                 self.whole = !self.whole;
@@ -252,7 +364,7 @@ where
     }
 
     fn paint(&mut self, cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
-        let stage = self.boxed(cx.rect());
+        let Places { stage, strip, .. } = self.places(cx.rect(), cx.graphics().colors);
         let tones = Tones::of(canvas.theme());
         canvas.shape(Shape {
             area: stage,
@@ -264,6 +376,9 @@ where
         canvas.fill_rect(stage, tones.stage);
         if !self.whole {
             self.paint_top(canvas, stage, &tones);
+        }
+        if !strip.is_empty() {
+            self.strip.paint(canvas, &self.paths);
         }
     }
 }

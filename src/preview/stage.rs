@@ -154,6 +154,15 @@ impl Stage {
         }
     }
 
+    /// It comes after `old`, whose picture stays until there is one of its own.
+    pub fn follows(&mut self, old: &mut Stage) {
+        if self.picture.is_none() && !self.is_song() && !old.is_song() {
+            let at = if old.fit.is_some() { old.placed.frame } else { old.placed.picture };
+            let last = old.picture.take().map(|picture| (picture, at));
+            self.before = last.filter(|(_, at)| !at.is_empty()).or(old.before.take());
+        }
+    }
+
     /// Stops what plays and what draws.
     pub fn end(&mut self) {
         if let Some((_, run)) = self.run.take() {
