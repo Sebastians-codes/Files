@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use qxtui::Size;
 use qxtui::core::Cancel;
+use qxtui::{Color, Point, Size};
 
 use super::header;
 use super::kind::Format;
@@ -272,6 +272,8 @@ pub struct Fit {
     pub cells: Size,
     pub pixels: Size,
     pub image: Size,
+    /// Where the picture's upper left corner is among the pixels.
+    pub at: Point,
 }
 
 /// Fits a picture into `room` cells, with at most as many pixels as `limit` where that is given.
@@ -290,11 +292,9 @@ pub fn fit(look: &Look, room: Size, cell: Size, limit: Option<Size>) -> Fit {
     });
     let whole = |v: f64| ((v * shrink) as i32).max(1);
     let image = Size::new(whole(image.0), whole(image.1));
-    Fit {
-        cells,
-        pixels: Size::new(whole(pixels.0).max(image.w), whole(pixels.1).max(image.h)),
-        image,
-    }
+    let pixels = Size::new(whole(pixels.0).max(image.w), whole(pixels.1).max(image.h));
+    let at = Point::new((pixels.w - image.w) / 2, (pixels.h - image.h) / 2);
+    Fit { cells, pixels, image, at }
 }
 
 /// The file to read and what is to be done with its picture.
@@ -310,7 +310,7 @@ fn picture(command: &mut Command, format: Format, path: &Path, look: Option<&Loo
     command.args(["-filter_complex", &format!("[0:g:{tiles}]{filter}")]);
 }
 
-/// ffmpeg writing frames of `fit.pixels`, four bytes a pixel, the picture in their middle: from
+/// ffmpeg writing frames of `fit.pixels`, four bytes a pixel, the picture at its place: from
 /// `from` seconds on so many a second, or only one.
 pub(super) fn decoder(
     format: Format,
@@ -337,8 +337,8 @@ pub(super) fn decoder(
     }
     let steady = rate.map_or_else(String::new, |rate| format!("fps={rate:.4}:start_time=0,"));
     let filter = format!(
-        "{steady}scale={}:{},format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black@0",
-        fit.image.w, fit.image.h, fit.pixels.w, fit.pixels.h
+        "{steady}scale={}:{},format=rgba,pad={}:{}:{}:{}:color=black@0",
+        fit.image.w, fit.image.h, fit.pixels.w, fit.pixels.h, fit.at.x, fit.at.y
     );
     picture(&mut command, format, path, look, &filter);
     if rate.is_none() {
@@ -418,6 +418,8 @@ pub fn cover(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Fai
         format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=rgba");
     let arguments = |command: &mut Command| {
         command.args(["-v", "error", "-protocol_whitelist", "pipe", "-f", "png_pipe"]);
+        // thumbnails are upright, whatever still stands in them of how a photo was held
+        command.arg("-noautorotate");
         command.args(["-i", "pipe:0", "-vf", &filter, "-frames:v", "1"]);
         command.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
     };
@@ -451,6 +453,61 @@ pub fn still(
     Ok(pixels)
 }
 
+/// A line of text as a see-through picture, for letters larger than the terminal has; `None`
+/// where it can't be drawn or doesn't go into `room` at any good size.
+pub fn letters(
+    line: &str,
+    room: Size,
+    cell: Size,
+    ink: Color,
+    cancel: &Cancel,
+) -> Option<(Size, Vec<u8>)> {
+    let Size { w, h } = room;
+    let hex = format!("0x{:02x}{:02x}{:02x}", ink.r(), ink.g(), ink.b());
+    let ground = format!("color=c={hex}@0:s={w}x{h},format=rgba");
+    for part in [0.84, 0.68, 0.56] {
+        let size = (h as f32 * part) as i32;
+        let filter = format!(
+            "drawtext=font=Sans:expansion=none:text={}:fontsize={size}:fontcolor={hex}:x=0:y=2",
+            quoted(line)
+        );
+        let arguments = |command: &mut Command| {
+            command.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", &ground]);
+            command.args(["-vf", &filter, "-frames:v", "1"]);
+            command.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+        };
+        let limits = Limits { bytes: bytes(room), ..Limits::default() };
+        let drawn = tool::output("ffmpeg", arguments, limits, cancel).ok()?;
+        if drawn.len() != bytes(room) {
+            return None;
+        }
+        let row = w as usize * 4;
+        let has_ink = |x: usize| drawn.chunks_exact(row).any(|row| row[x * 4 + 3] > 0);
+        let last = (0..w as usize).rev().find(|&x| has_ink(x))?;
+        if last + 2 < w as usize {
+            let wide = (last + 1).next_multiple_of(cell.w.max(1) as usize).min(w as usize);
+            let rows = drawn.chunks_exact(row).flat_map(|row| &row[..wide * 4]);
+            return Some((Size::new(wide as i32, h), rows.copied().collect()));
+        }
+    }
+    None
+}
+
+/// Any text as the value of a filter's option: read once as that, and once as a filter.
+fn quoted(line: &str) -> String {
+    let guard = |line: &str, special: &str| {
+        let mut out = String::with_capacity(line.len() + 8);
+        for char in line.chars() {
+            if special.contains(char) {
+                out.push('\\');
+            }
+            out.push(if char.is_control() { ' ' } else { char });
+        }
+        out
+    };
+    guard(&guard(line.trim(), "\\':"), "\\'[],;")
+}
+
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -462,6 +519,15 @@ mod tests {
     /// Two tiles beside each other, red over green and blue over white, the whole to be turned
     /// to the left.
     const TILES: &[u8] = include_bytes!("media/tiles.avif");
+
+    #[test]
+    fn a_title_cannot_say_anything_to_the_filter() {
+        assert_eq!(quoted(" Plain words "), "Plain words");
+        assert_eq!(quoted("a:b"), r"a\\:b");
+        assert_eq!(quoted("it's"), r"it\\\'s");
+        assert_eq!(quoted("[x],y;z"), r"\[x\]\,y\;z");
+        assert_eq!(quoted("one\ntwo"), "one two");
+    }
 
     #[test]
     fn a_photo_in_tiles_is_seen_whole_and_turned() {
@@ -487,6 +553,8 @@ mod tests {
         let thumbs = Thumbs::new(&folder.join("cache"));
         let small = thumbs.get(&path, "image/avif", Edge::Normal, &never).unwrap();
         assert_eq!(small.size, Size::new(64, 128));
+        let small = cover(small.png, Size::new(64, 128), &never).unwrap();
+        assert!(small[(32 * 64 + 16) * 4 + 2] > 127, "blue is still up on the left");
     }
 
     #[test]

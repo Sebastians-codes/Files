@@ -2,7 +2,7 @@
 
 use std::ops::Range;
 
-use qxtui::core::canvas::Canvas;
+use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::theme::{Theme, ThemeRole};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::{KeyEvent, MouseEvent};
@@ -159,6 +159,15 @@ impl Prose {
             for piece in &line.pieces {
                 let (fg, bold, extra) = look(piece, canvas.theme());
                 let style = TextStyle { fg, bg, bold };
+                let ticked = match piece.text.as_str() {
+                    "☑ " => Some(true),
+                    "☐ " => Some(false),
+                    _ => None,
+                };
+                if let Some(sign) = ticked.map(Sign::Check).filter(|_| byte == 0) {
+                    let mark = Part::Mark { sign, ink: fg, ground: bg };
+                    canvas.part(mark, Rect::new(at, y, 1, 1), PartState::default());
+                }
                 canvas.text(at, y, &piece.text, style);
                 let wide = width::of_text(&piece.text);
                 if extra != Style::NONE {

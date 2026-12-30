@@ -40,7 +40,8 @@ pub fn mark<'a>(png: &'a [u8], key: &str) -> Option<&'a [u8]> {
     }
 }
 
-/// The PNG with `marks` in it; `None` when it is no PNG.
+/// The PNG with `marks` in it; `None` when it is no PNG. What a camera wrote is left out: its
+/// picture is upright here, and whoever reads there how it was held would turn it again.
 pub fn marked(png: &[u8], marks: &[(&str, String)]) -> Option<Vec<u8>> {
     size(png)?;
     let (header, rest) = png.split_at_checked(HEADER)?;
@@ -57,8 +58,24 @@ pub fn marked(png: &[u8], marks: &[(&str, String)]) -> Option<Vec<u8>> {
         let check = check(&out[from..]);
         out.extend_from_slice(&check.to_be_bytes());
     }
+    let mut rest = rest;
+    while let Some(part) = part(rest) {
+        let (part, after) = rest.split_at(part);
+        if part.get(4..8) != Some(b"eXIf") {
+            out.extend_from_slice(part);
+        }
+        rest = after;
+    }
+    // of one that is cut off, what there is
     out.extend_from_slice(rest);
     Some(out)
+}
+
+/// How long the part is that a PNG goes on with.
+fn part(png: &[u8]) -> Option<usize> {
+    let length = u32::from_be_bytes(png.get(..4)?.try_into().ok()?) as usize;
+    let whole = length.checked_add(12)?;
+    (whole <= png.len()).then_some(whole)
 }
 
 /// The CRC-32 at the end of each part of a PNG.
@@ -91,6 +108,13 @@ mod tests {
         assert_eq!(mark(&png, "Thumb::MTime"), Some(&b"12"[..]));
         assert_eq!(mark(&png, "Thumb"), None);
         assert_eq!(mark(DOT, "Thumb::URI"), None);
+    }
+
+    #[test]
+    fn what_a_camera_wrote_is_left_out() {
+        let (header, rest) = DOT.split_at(HEADER);
+        let held = [&b"\0\0\0\x04eXIfII*\0"[..], &check(b"eXIfII*\0").to_be_bytes()].concat();
+        assert_eq!(marked(&[header, &held, rest].concat(), &[]).unwrap(), DOT);
     }
 
     #[test]

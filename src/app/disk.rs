@@ -259,13 +259,13 @@ impl Files {
         // what played or read beside the list stops, and is shown anew on the way back
         if current.is_some() && self.viewing.is_none() {
             ui.with(self, panes.side, |preview, cx| preview.clear(cx));
-            self.previewing[0] = None;
+            self.previewing = None;
         }
         ui.set_collapsed(panes.folder[right], current.is_some());
         ui.set_collapsed(panes.folder[1 - right], beside.is_some());
-        let side = self.shows.side && current.is_none();
+        let side = self.side && current.is_none();
         ui.set_collapsed(panes.side, !side);
-        if std::mem::replace(&mut self.viewing, current) != current && !self.shows.big {
+        if std::mem::replace(&mut self.viewing, current) != current && self.open.is_none() {
             match current {
                 Some(view) => ui.focus(view),
                 None => ui.focus(self.pane()),
