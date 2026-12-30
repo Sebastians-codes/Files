@@ -1,5 +1,6 @@
 //! The window.
 
+mod actions;
 mod format;
 mod jobs;
 mod kind;
@@ -7,6 +8,7 @@ mod model;
 mod open;
 mod paint;
 mod pathbar;
+mod rename_many;
 mod rows;
 mod settings_page;
 mod sidebar;
@@ -46,6 +48,7 @@ const PREVIEW: i32 = 38;
 #[derive(Clone, Copy)]
 struct Panes {
     split: Id<Split>,
+    folder: Id<Pane>,
     /// The preview beside the folder, and the one that takes the whole window.
     side: Id<Preview>,
     big: Id<Preview>,
@@ -120,6 +123,20 @@ pub enum Msg {
     Set(usize, String),
     EditSetting(usize),
     TrashNow(Id<Modal<Files>>, Vec<PathBuf>),
+    OpenWith(bool),
+    Programs(actions::Programs),
+    /// These with that program, which is to stay the one for this type if one is named.
+    With(Vec<PathBuf>, String, Option<String>),
+    Extract,
+    Unlock(PathBuf, PathBuf, String),
+    AskCompress,
+    Compress(Vec<PathBuf>, PathBuf, String),
+    Permissions,
+    Permit(u16, bool),
+    Deep(bool),
+    RenameRule(rename_many::Field, String),
+    RenameChip(usize),
+    RenamePlanned(u64, Result<Vec<ops::Renaming>, String>),
 }
 
 /// The folders the window works with: the user's own, or a test's.
@@ -131,6 +148,9 @@ pub struct Env {
     /// Where the settings file is.
     pub settings: PathBuf,
 }
+
+/// A file a preview was given, with its size and time of change.
+type Previewed = Option<(PathBuf, Option<(u64, i64)>)>;
 
 pub struct Files {
     env: Env,
@@ -156,12 +176,16 @@ pub struct Files {
     panes: Panes,
     shows: Shows,
     pictures: Pictures,
-    /// The file a preview was last given, as it was then.
-    previewing: Option<(PathBuf, Option<(u64, i64)>)>,
+    permissions: actions::Permissions,
+    renaming: Option<rename_many::RenameMany>,
+    /// The file each preview, beside and large, was last given, as it was then.
+    previewing: [Previewed; 2],
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
     folders: Folders,
     saver: Saver,
+    /// The settings and folder views as this window last had them written or read.
+    written: (Settings, Folders),
     /// The folder's width as last drawn.
     width: std::cell::Cell<i32>,
 }
@@ -324,8 +348,12 @@ impl Files {
         self.save();
     }
 
-    fn save(&self) {
-        self.saver.save(self.settings.clone(), self.folders.clone());
+    /// Writes what has changed here since the last time, and nothing else: the files may have
+    /// been edited by hand or by another window.
+    fn save(&mut self) {
+        let now = (self.settings.clone(), self.folders.clone());
+        let before = std::mem::replace(&mut self.written, now.clone());
+        self.saver.save(before, now);
     }
 
     /// Has every tab show by the settings as they are now.
@@ -494,19 +522,29 @@ impl Files {
             item
         };
         let items = match on_row {
-            true => vec![
-                item("Open", "Enter", Msg::Enter),
-                item("Open in new tab", "", Msg::OpenInTab),
-                MenuItem::separator(),
-                item("Cut", "Ctrl+X", Msg::Cut),
-                item("Copy", "Ctrl+C", Msg::Copy),
-                paste,
-                item("Copy path", "yp", Msg::CopyPath),
-                MenuItem::separator(),
-                item("Rename", "F2", Msg::Rename),
-                item("Move to trash", "Del", Msg::Trash),
-                item("Delete for good", "Shift+Del", Msg::DeleteAsk),
-            ],
+            true => {
+                let mut items = vec![
+                    item("Open", "Enter", Msg::Enter),
+                    item("Open with…", "", Msg::OpenWith(false)),
+                    item("Always open with…", "", Msg::OpenWith(true)),
+                    item("Open in new tab", "", Msg::OpenInTab),
+                    MenuItem::separator(),
+                    item("Cut", "Ctrl+X", Msg::Cut),
+                    item("Copy", "Ctrl+C", Msg::Copy),
+                    paste,
+                    item("Copy path", "yp", Msg::CopyPath),
+                    MenuItem::separator(),
+                    item("Rename", "F2", Msg::Rename),
+                    item("Compress…", "", Msg::AskCompress),
+                    item("Permissions…", "", Msg::Permissions),
+                    item("Move to trash", "Del", Msg::Trash),
+                    item("Delete for good", "Shift+Del", Msg::DeleteAsk),
+                ];
+                if !self.archives().is_empty() {
+                    items.insert(1, item("Unpack here", "", Msg::Extract));
+                }
+                items
+            }
             false => vec![
                 item("New folder", "A", Msg::NewFolder),
                 item("New file", "a", Msg::NewFile),
@@ -535,22 +573,32 @@ impl Files {
         }
         if shows.big {
             ui.focus(panes.big);
+        } else if was.big {
+            ui.focus(panes.folder);
         }
+    }
+
+    fn toggle_side(&mut self, ui: &mut Ui<Self>) {
+        let side = !self.shows.side;
+        self.set_shows(ui, Shows { side, ..self.shows });
+        self.settings.preview =
+            if side { settings::Preview::Right } else { settings::Preview::Off };
+        self.save();
     }
 
     /// Has the previews that show follow the cursor.
     fn follow(&mut self, ui: &mut Ui<Self>) {
         let panes = self.panes;
-        let pane = match () {
-            () if self.shows.big => panes.big,
-            () if self.shows.side => panes.side,
+        let (pane, at) = match () {
+            () if self.shows.big => (panes.big, 1),
+            () if self.shows.side => (panes.side, 0),
             () => return,
         };
         let now = self.here().map(|(path, _)| (path, self.stamp()));
         // the preview keeps what it has of a path, so a changed file is put away first
-        let changed = matches!((&self.previewing, &now),
+        let changed = matches!((&self.previewing[at], &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
-        self.previewing = now.clone();
+        self.previewing[at] = now.clone();
         if changed || now.is_none() {
             ui.with(self, pane, |preview, cx| preview.clear(cx));
         }
@@ -562,13 +610,10 @@ impl Files {
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
         match event {
             PreviewEvent::Step(by) => self.listing_mut().step(by as isize, false),
-            PreviewEvent::Close => {
-                let shows = match self.shows.big {
-                    true => Shows { big: false, ..self.shows },
-                    false => Shows { side: false, ..self.shows },
-                };
-                self.set_shows(ui, shows);
+            PreviewEvent::Close if self.shows.big => {
+                self.set_shows(ui, Shows { big: false, ..self.shows });
             }
+            PreviewEvent::Close => self.toggle_side(ui),
             PreviewEvent::Shown(_) => {}
         }
     }
@@ -695,15 +740,7 @@ impl Files {
                     // plain keys: Ctrl with them is the terminal's own size
                     '+' | '=' if grid => self.resize_grid(1),
                     '-' if grid => self.resize_grid(-1),
-                    'i' => {
-                        self.set_shows(ui, Shows { side: !shows.side, ..shows });
-                        self.settings.preview = if shows.side {
-                            settings::Preview::Off
-                        } else {
-                            settings::Preview::Right
-                        };
-                        self.save();
-                    }
+                    'i' => self.toggle_side(ui),
                     'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),
@@ -835,6 +872,21 @@ impl App for Files {
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::OpenSettings => self.open_settings(ui),
+            Msg::OpenWith(always) => self.open_with(ui, always),
+            Msg::Programs(found) => self.pick_program(ui, found),
+            Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
+            Msg::Extract => self.extract_here(ui),
+            Msg::Unlock(archive, into, word) => {
+                self.extract(ui, archive, into, Some(word.into()));
+            }
+            Msg::AskCompress => self.ask_compress(ui),
+            Msg::Compress(sources, folder, name) => self.compress(ui, sources, &folder, &name),
+            Msg::Permissions => self.open_permissions(ui),
+            Msg::Permit(bit, on) => self.permit(ui, bit, on),
+            Msg::Deep(deep) => self.set_deep(deep),
+            Msg::RenameRule(field, text) => self.rename_rule(ui, field, text),
+            Msg::RenameChip(chip) => self.rename_chip(ui, chip),
+            Msg::RenamePlanned(serial, plan) => self.rename_planned(serial, plan),
             Msg::Set(at, word) => self.set(ui, at, &word),
             Msg::EditSetting(at) => self.edit_setting(ui, at),
             Msg::TrashNow(modal, paths) => {
@@ -911,11 +963,17 @@ fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
 
 /// Under a previewed file's name: "3.0 kB · Today 12:44 · Picture".
 fn detail(facts: &crate::preview::Facts) -> String {
-    let mut said = vec![format::size(facts.size)];
+    // a folder's size is its list's, and its name's ending says nothing
+    let folder = facts.mime == "inode/directory";
+    let mut said = Vec::new();
+    if !folder {
+        said.push(format::size(facts.size));
+    }
     if let Some(time) = facts.modified {
         said.push(format::date(time, std::time::SystemTime::now()));
     }
-    let kind = facts.path.file_name().map(|name| kind::Kind::of(crate::read::Kind::File, name));
+    let of = if folder { crate::read::Kind::Folder } else { crate::read::Kind::File };
+    let kind = facts.path.file_name().map(|name| kind::Kind::of(of, name));
     said.extend(kind.map(|kind| kind.word().to_owned()));
     said.join(" · ")
 }
@@ -951,14 +1009,20 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let folder = ui.add(content, Pane::default());
     let side = ui.add(content, preview());
     let big = ui.add(page, preview());
-    let panes = Panes { split, side, big };
+    let panes = Panes { split, folder, side, big };
     for id in [folder.raw(), big.raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.grow = 1.0;
         }
     }
+    // half each, so that a narrow window keeps its names; a wide one gives the folder the rest
     if let Some(style) = ui.style_mut(side) {
-        style.width = Some(PREVIEW);
+        (style.grow, style.max_width) = (1.0, Some(PREVIEW));
+    }
+    for id in [folder.raw(), side.raw()] {
+        if let Some(style) = ui.style_mut(id) {
+            style.basis = Some(0.0);
+        }
     }
     for id in [side, big] {
         ui.on(id, |event| Some(Msg::Preview(event)));
@@ -986,6 +1050,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         cut_off: Vec::new(),
         saver: Saver::start(env.settings.clone(), ui.sender()),
         folders: Folders::load(&env.settings),
+        written: (said.clone(), Folders::load(&env.settings)),
         env,
         tabs: Vec::new(),
         current: 0,
@@ -1003,7 +1068,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         panes,
         shows,
         pictures,
-        previewing: None,
+        previewing: [None, None],
+        permissions: Default::default(),
+        renaming: None,
         across: 1,
     };
     let tab = files.tab_on(ui, start);
@@ -1031,19 +1098,22 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
     }
 }
 
+/// Settings and folder views, as they were and as they are now.
+type Kept = (Settings, Folders);
+
 /// Writes settings on a thread of its own, one after another; the last are written before the
 /// program ends.
 struct Saver {
-    send: Option<mpsc::Sender<(Settings, Folders)>>,
+    send: Option<mpsc::Sender<(Kept, Kept)>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Saver {
     fn start(config: PathBuf, sender: Sender<Files>) -> Saver {
-        let (send, got) = mpsc::channel::<(Settings, Folders)>();
+        let (send, got) = mpsc::channel::<(Kept, Kept)>();
         let thread = std::thread::spawn(move || {
-            for (settings, folders) in got {
-                if let Err(error) = settings.save(&config).and_then(|()| folders.save(&config)) {
+            for (before, now) in got {
+                if let Err(error) = keep(&config, &before, &now) {
                     sender.post(Msg::Say(format!("Settings not kept: {error}")));
                 }
             }
@@ -1051,11 +1121,27 @@ impl Saver {
         Saver { send: Some(send), thread: Some(thread) }
     }
 
-    fn save(&self, settings: Settings, folders: Folders) {
+    fn save(&self, before: Kept, now: Kept) {
         if let Some(send) = &self.send {
-            let _ = send.send((settings, folders));
+            let _ = send.send((before, now));
         }
     }
+}
+
+/// Puts what differs between `before` and `now` into the files as they are on the disk.
+fn keep(config: &Path, before: &Kept, now: &Kept) -> io::Result<()> {
+    std::fs::create_dir_all(config)?;
+    let mut settings = Settings::load(config).settings;
+    for option in settings::OPTIONS {
+        let new = (option.get)(&now.0);
+        if new != (option.get)(&before.0) {
+            (option.set)(&mut settings, &new);
+        }
+    }
+    settings.save(config)?;
+    let mut folders = Folders::load(config);
+    folders.take(&before.1, &now.1);
+    folders.save(config)
 }
 
 impl Drop for Saver {
@@ -1163,6 +1249,11 @@ mod tests {
         ui.dispatch_key(app, &key);
     }
 
+    fn key(ui: &mut Ui<Files>, app: &mut Files, key: Key) {
+        ui.dispatch_key(app, &KeyEvent::of(key));
+        ui.frame(app, &mut Vec::new());
+    }
+
     #[test]
     fn a_file_is_cut_pasted_and_put_back() {
         let (mut ui, mut app, home) = window("app-cut");
@@ -1261,5 +1352,56 @@ mod tests {
         until(&mut ui, &mut app, |app| app.across > 1);
         press(&mut ui, &mut app, ',', false);
         ui.frame(&mut app, &mut Vec::new());
+    }
+
+    #[test]
+    fn several_are_renamed_at_once_and_an_archive_is_made_and_unpacked() {
+        let (mut ui, mut app, home) = window("app-actions");
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(home.join(name), name).unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 4);
+        let pair = vec![home.join("one.txt"), home.join("two.txt")];
+        app.rename_many(&mut ui, pair.clone());
+        app.rename_rule(&mut ui, rename_many::Field::Template, "n{n}{ext}".into());
+        until(&mut ui, &mut app, |app| app.rename_chip_ready());
+        app.rename_chip(&mut ui, 0);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("n2.txt").exists());
+        assert!(!home.join("one.txt").exists());
+        let pair = vec![home.join("n1.txt"), home.join("n2.txt")];
+        app.compress(&mut ui, pair, &home, "both.zip");
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("both.zip").exists());
+        app.extract(&mut ui, home.join("both.zip"), home.join("box"), None);
+        until(&mut ui, &mut app, |app| {
+            app.jobs.is_empty() && home.join("box/both/n1.txt").exists()
+        });
+    }
+
+    #[test]
+    fn large_and_back_gives_the_keyboard_to_the_folder() {
+        let (mut ui, mut app, _) = window("app-focus");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        for _ in 0..2 {
+            key(&mut ui, &mut app, Key::Space);
+            assert!(app.shows.big);
+            key(&mut ui, &mut app, Key::Space);
+            assert!(!app.shows.big && !app.shows.side);
+        }
+    }
+
+    #[test]
+    fn a_hand_edit_outlives_the_next_save() {
+        let (mut ui, mut app, _) = window("app-hand-edit");
+        let config = app.env.settings.clone();
+        std::fs::create_dir_all(&config).unwrap();
+        let mut hand = Settings::load(&config).settings;
+        hand.ask_trash = false;
+        hand.save(&config).unwrap();
+        let at = settings::OPTIONS.iter().position(|option| option.name == "hidden").unwrap();
+        app.set(&mut ui, at, "on");
+        drop(app);
+        let kept = Settings::load(&config).settings;
+        assert!(kept.hidden && !kept.ask_trash);
     }
 }

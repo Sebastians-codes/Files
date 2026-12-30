@@ -23,6 +23,8 @@ pub struct Job {
     into: Option<PathBuf>,
     /// A tab touched after this keeps its cursor and marks.
     since: u64,
+    /// An archive being unpacked and where to, in case it asks for a passphrase.
+    sealed: Option<(PathBuf, PathBuf)>,
 }
 
 impl Job {
@@ -51,7 +53,7 @@ fn put_in(folder: &Path, steps: &[Step]) -> Vec<OsString> {
     here.filter_map(|path| path.file_name().map(OsStr::to_os_string)).collect()
 }
 
-fn shown(path: &Path) -> String {
+pub fn shown(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
@@ -68,8 +70,15 @@ impl Files {
             }
             Op::Make { path, .. } => ("Making", path.parent().map(Path::to_owned)),
             Op::Replay(_) => ("Undoing", None),
+            Op::Extract { into, .. } => ("Unpacking", Some(into.clone())),
+            Op::Compress { archive, .. } => ("Compressing", archive.parent().map(Path::to_owned)),
+            Op::SetMode { .. } => ("Changing permissions", None),
             Op::Resume(job) => ("Resuming", Some(job.into.clone())),
             _ => ("Working", None),
+        };
+        let sealed = match &op {
+            Op::Extract { archive, into, .. } => Some((archive.clone(), into.clone())),
+            _ => None,
         };
         self.last_job += 1;
         let id = self.last_job;
@@ -83,6 +92,7 @@ impl Files {
             answers: Vec::new(),
             for_all: false,
             into,
+            sealed,
             since: model::tick(),
         });
         let (sender, dirs) = (ui.sender(), self.env.ops.clone());
@@ -187,7 +197,12 @@ impl Files {
         if let Some(modal) = job.asking {
             ui.close(modal);
         }
-        if let Some((path, error)) = summary.failed.first() {
+        let locked = summary.failed.iter().any(|(_, error)| {
+            ["assphrase", "Wrong password", "encrypted"].iter().any(|why| error.contains(why))
+        });
+        if let Some((archive, into)) = job.sealed.filter(|_| locked) {
+            self.ask_passphrase(ui, archive, into);
+        } else if let Some((path, error)) = summary.failed.first() {
             let more = summary.failed.len() - 1;
             let others = if more > 0 { format!(" (and {more} more)") } else { String::new() };
             ui.toast(format!("{}: {error}{others}", shown(path)));
@@ -276,11 +291,10 @@ impl Files {
             return;
         }
         let jobs: Vec<String> = self.jobs.iter().map(Job::said).collect();
-        // a job is noted down once it has counted what there is to do
-        let noted = self.jobs.iter().all(|job| job.progress.bytes_total > 0);
+        let noted = self.jobs.iter().all(|job| job.progress.noted);
         let after = match noted {
             true => "A copy or move can be finished at the next start.",
-            false => "What is still being counted has not begun and will be forgotten.",
+            false => "What has not yet been noted down will be forgotten.",
         };
         let modal = ui.open(
             Modal::new("Quit while this is running?")
@@ -375,6 +389,10 @@ impl Files {
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {
         let listing = self.listing();
+        let targets = listing.targets();
+        if targets.len() > 1 {
+            return self.rename_many(ui, targets);
+        }
         let Some(entry) = listing.entry(listing.cursor) else { return };
         let Some(shown) = &listing.shown else { return };
         let from = shown.path_of(&entry);

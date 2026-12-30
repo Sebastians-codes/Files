@@ -7,6 +7,33 @@ use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView
 use super::{Files, Msg, Shows, format};
 use crate::settings::{OPTIONS, Preview, Values};
 
+/// Options that do nothing yet: each comes back with what it does.
+const NOT_YET: &[&str] = &[
+    "rows",
+    "cursor-details",
+    "git",
+    "grid-for-pictures",
+    "group",
+    "endings",
+    "open",
+    "middle-click",
+    "drag",
+    "split",
+    "follow-links",
+    "keys",
+    "start",
+    "start-folder",
+];
+
+/// Choices of the others that do nothing yet.
+const NOT_YET_CHOICES: &[(&str, &str)] = &[
+    ("view", "compact"),
+    ("view", "gallery"),
+    ("view", "columns"),
+    ("view", "tree"),
+    ("preview", "below"),
+];
+
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)
 }
@@ -20,7 +47,10 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
             move |on| Msg::Set(at, if on { "on" } else { "off" }.to_owned()),
         ),
         Values::Choice(choices) => {
-            let (words, said): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
+            let (words, said): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .filter(|(word, _)| !NOT_YET_CHOICES.contains(&(option.name, *word)))
+                .unzip();
             let get = words.clone();
             Setting::choice(
                 option.title,
@@ -45,6 +75,9 @@ impl Files {
     pub fn open_settings(&mut self, ui: &mut Ui<Self>) {
         let mut sections: Vec<(&str, Vec<Setting<Files>>)> = Vec::new();
         for (at, option) in OPTIONS.iter().enumerate() {
+            if NOT_YET.contains(&option.name) {
+                continue;
+            }
             let item = row(self, at);
             match sections.last_mut() {
                 Some((group, items)) if *group == option.group => items.push(item),

@@ -133,6 +133,8 @@ pub struct Progress {
     /// Bytes a second, lately.
     pub speed: u64,
     pub current: PathBuf,
+    /// It is in the journal: cut off from now on, it can be finished later.
+    pub noted: bool,
 }
 
 /// Something is where something else is to go.

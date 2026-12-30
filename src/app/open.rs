@@ -25,6 +25,19 @@ fn start(dirs: &desktop::Dirs, path: PathBuf) -> Result<(), String> {
     Ok(())
 }
 
+/// Opens the files with one program, by its id.
+pub fn with(dirs: &desktop::Dirs, id: &str, paths: Vec<PathBuf>) -> Result<(), String> {
+    let programs = Apps::load(dirs);
+    let program = programs.get(id).ok_or_else(|| format!("{id} is gone"))?;
+    let targets: Vec<_> = paths.into_iter().map(Target::Path).collect();
+    let commands =
+        apps::commands(dirs, program, &targets).ok_or_else(|| "No terminal found".to_owned())?;
+    for command in &commands {
+        run::detached(dirs, command).map_err(|e| e.to_string())?;
+    }
+    Ok(())
+}
+
 impl Files {
     pub fn open_file(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
         let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
