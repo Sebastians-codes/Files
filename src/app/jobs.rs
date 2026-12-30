@@ -324,6 +324,10 @@ impl Files {
 
     /// Quits, but asks first while a job runs: it would stop half way.
     pub fn quit(&mut self, ui: &mut Ui<Self>) {
+        #[cfg(test)]
+        {
+            self.asked_to_quit += 1;
+        }
         if self.jobs.is_empty() {
             ui.quit();
             return;

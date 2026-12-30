@@ -371,7 +371,7 @@ where
                 cx.ui.emit(ViewerEvent::Unreadable);
             }
             PreviewEvent::Step(by) => self.step(cx, *by),
-            PreviewEvent::Close => self.close(cx),
+            PreviewEvent::Close | PreviewEvent::Quit => self.close(cx),
             PreviewEvent::Whole => {
                 self.whole = !self.whole;
                 let whole = self.whole;

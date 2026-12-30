@@ -268,6 +268,9 @@ pub struct Files {
     cache: PathBuf,
     /// The disk use view that shows.
     viewing: Option<Id<UsageView>>,
+    /// A test can't ask the window whether it is going.
+    #[cfg(test)]
+    asked_to_quit: u32,
     folders: Folders,
     saver: Saver,
     /// Where the preview goes when it shows: beside the folder or under it.
@@ -778,6 +781,13 @@ impl Files {
         if was && !side {
             ui.with(self, self.panes.side, |preview, cx| preview.clear(cx));
             self.previewing = None;
+            // and keeps no keys
+            if ui.focused() == Some(self.panes.side.into()) {
+                match self.viewing {
+                    Some(view) => ui.focus(view),
+                    None => ui.focus(self.panes.folder),
+                }
+            }
         }
     }
 
@@ -845,7 +855,8 @@ impl Files {
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
         match event {
             PreviewEvent::Step(by) => self.listing_mut().step(by as isize, false),
-            PreviewEvent::Close => self.toggle_side(ui),
+            PreviewEvent::Close => ui.focus(self.panes.folder),
+            PreviewEvent::Quit => self.quit(ui),
             PreviewEvent::Whole => {
                 if let Some((path, _)) = self.here() {
                     self.view_file(ui, path);
@@ -1260,6 +1271,11 @@ impl App for Files {
     }
 
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        // a window made small folds the preview away, and what is not to be seen keeps no keys
+        let side = ui.rect(self.panes.side);
+        if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
+            ui.focus(self.panes.folder);
+        }
         self.rename_key(ui, key)
     }
 
@@ -1496,6 +1512,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         counts: disk::Counts::default(),
         cache,
         viewing: None,
+        #[cfg(test)]
+        asked_to_quit: 0,
     };
     let tab = files.tab_on(ui, start);
     files.tabs.push(tab);
@@ -2132,6 +2150,100 @@ mod tests {
             ui.frame(&mut app, &mut Vec::new());
             press(&mut ui, &mut app, 'i', false);
         }
+    }
+
+    #[test]
+    fn q_quits_from_wherever_the_keys_are() {
+        let (mut ui, mut app, _) = window("app-q");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        let q = |ui: &mut Ui<Files>, app: &mut Files, place: &str| {
+            let before = app.asked_to_quit;
+            press(ui, app, 'q', false);
+            ui.frame(app, &mut Vec::new());
+            assert_eq!(app.asked_to_quit, before + 1, "{place}");
+        };
+        let click = |ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32| {
+            for kind in [MouseKind::Press, MouseKind::Release] {
+                let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
+                let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+                ui.dispatch_mouse(app, &event);
+            }
+            ui.frame(app, &mut Vec::new());
+        };
+        q(&mut ui, &mut app, "the list");
+        app.set_view(ViewKind::Grid);
+        ui.frame(&mut app, &mut Vec::new());
+        q(&mut ui, &mut app, "the grid");
+        app.set_view(ViewKind::Details);
+        // an empty row of each
+        click(&mut ui, &mut app, 2, 18);
+        assert_ne!(ui.focused(), Some(app.panes.folder.into()));
+        q(&mut ui, &mut app, "the sidebar");
+        click(&mut ui, &mut app, 49, 1);
+        q(&mut ui, &mut app, "the path");
+        let setting = settings::OPTIONS.iter().position(|option| option.name == "preview").unwrap();
+        for place in ["right", "below"] {
+            app.set(&mut ui, setting, place);
+            if !app.side {
+                press(&mut ui, &mut app, 'i', false);
+            }
+            for _ in 0..3 {
+                ui.frame(&mut app, &mut Vec::new());
+            }
+            ui.focus(app.panes.side);
+            q(&mut ui, &mut app, place);
+            assert!(app.side, "q leaves it standing");
+            key(&mut ui, &mut app, Key::Escape);
+            assert!(app.side && ui.focused() == Some(app.panes.folder.into()), "{place}");
+            ui.focus(app.panes.side);
+            press(&mut ui, &mut app, 'i', false);
+            ui.frame(&mut app, &mut Vec::new());
+            assert!(!app.side && ui.focused() == Some(app.panes.folder.into()), "{place}");
+        }
+        for close in [Key::Char, Key::Escape] {
+            key(&mut ui, &mut app, Key::Space);
+            until(&mut ui, &mut app, |app| app.open.is_some());
+            let before = app.asked_to_quit;
+            match close {
+                Key::Char => press(&mut ui, &mut app, 'q', false),
+                _ => key(&mut ui, &mut app, close),
+            }
+            until(&mut ui, &mut app, |app| app.open.is_none());
+            assert_eq!(app.asked_to_quit, before, "{close:?} closes the viewer");
+        }
+        q(&mut ui, &mut app, "after the viewer");
+        press(&mut ui, &mut app, 's', false);
+        ui.frame(&mut app, &mut Vec::new());
+        let before = app.asked_to_quit;
+        typed(&mut ui, &mut app, "no");
+        typed(&mut ui, &mut app, "q");
+        assert_eq!(app.asked_to_quit, before, "a letter where one types");
+        key(&mut ui, &mut app, Key::Backspace);
+        until(&mut ui, &mut app, |app| app.listing().len() == 1);
+        ui.focus(app.panes.folder);
+        q(&mut ui, &mut app, "the hits");
+        press(&mut ui, &mut app, '3', true);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(app.tab().usage.is_some());
+        q(&mut ui, &mut app, "disk use");
+    }
+
+    #[test]
+    fn a_preview_folded_by_a_small_window_keeps_no_keys() {
+        let (mut ui, mut app, _) = window("app-folded");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        for _ in 0..3 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        ui.focus(app.panes.side);
+        ui.resize(40, 30);
+        for _ in 0..3 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        key(&mut ui, &mut app, Key::Space);
+        // the folder's Space, at the first press
+        until(&mut ui, &mut app, |app| app.open.is_some());
     }
 
     /// The folder's and the preview's rects once all is laid out.

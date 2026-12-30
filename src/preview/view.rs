@@ -79,8 +79,10 @@ pub enum PreviewEvent {
     Step(i32),
     /// The file asked for can't be read; what is wrong with it is on the screen.
     Failed,
-    /// Space, Escape or q.
+    /// Space or Escape: done with the preview.
     Close,
+    /// q: done with what the preview is part of.
+    Quit,
     /// The picture is to have all the room there is, or no longer.
     Whole,
     /// How much of what floats over the picture is to be seen, from 0 to 1.
@@ -873,7 +875,7 @@ where
             Key::Up | Key::Left if self.steps => PreviewEvent::Step(-1),
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
             Key::Space | Key::Escape => PreviewEvent::Close,
-            Key::Char if key.ch == 'q' => PreviewEvent::Close,
+            Key::Char if key.ch == 'q' => PreviewEvent::Quit,
             Key::Char if key.ch == '/' => return self.open_find(cx),
             _ => return false,
         };
