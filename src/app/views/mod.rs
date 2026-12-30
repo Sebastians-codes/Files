@@ -279,7 +279,7 @@ impl Widget<Files> for Pane {
         cx: &mut Cx<'_, Files, ()>,
         drag: &Drag,
         at: qxtui::Point,
-        effect: DropEffect,
+        _effect: DropEffect,
     ) {
         let placed = !drag.offer().is_some_and(Offer::is_pasted);
         if placed {
@@ -291,7 +291,7 @@ impl Widget<Files> for Pane {
             None => cx.app.tab().folder.path().to_owned(),
         };
         cx.app.aside.set(false);
-        cx.app.take_drop(&mut cx.ui, drag, into, effect);
+        cx.app.take_drop(&mut cx.ui, drag, into);
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {

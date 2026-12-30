@@ -13,7 +13,6 @@ const NOT_YET: &[&str] = &[
     "git",
     "grid-for-pictures",
     "endings",
-    "drag",
     "follow-links",
     "keys",
     "start",

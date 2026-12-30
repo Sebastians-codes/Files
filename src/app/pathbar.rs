@@ -253,12 +253,12 @@ impl Widget<Files> for PathBar {
         cx: &mut Cx<'_, Files, ()>,
         drag: &Drag,
         at: qxtui::Point,
-        effect: DropEffect,
+        _effect: DropEffect,
     ) {
         self.hover = None;
         if let Some((_, _, Act::Go(path))) = self.spot(at.x) {
             let path = path.clone();
-            cx.app.take_drop(&mut cx.ui, drag, path, effect);
+            cx.app.take_drop(&mut cx.ui, drag, path);
         }
     }
 

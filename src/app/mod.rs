@@ -157,8 +157,8 @@ pub enum Msg {
     /// Files another program dropped on a tab, into its folder.
     Dropped(Vec<PathBuf>, PathBuf, bool),
     /// What was dragged inside the window and dropped on a tab: into this folder, moved
-    /// there or copied.
-    Put(Vec<PathBuf>, PathBuf, bool),
+    /// there or copied, or asked at this place which.
+    Put(Vec<PathBuf>, PathBuf, carry::How, Point),
     /// A folder's news.
     Rows(Shown),
     Enter,
@@ -1219,9 +1219,7 @@ impl App for Files {
             Msg::HalvesSized => self.keep_halves_size(ui),
             Msg::Rested(path, side) => self.rested(ui, path, side),
             Msg::Dropped(sources, into, pasted) => self.take_files(ui, sources, into, pasted),
-            Msg::Put(sources, into, moving) => {
-                self.put(ui, sources, into, moving, self.settings.ask_trash);
-            }
+            Msg::Put(sources, into, how, at) => self.drop_carried(ui, sources, into, how, at),
             Msg::Rows(shown) => {
                 // two halves on one folder each have their own reading of it
                 let mut shown = Some(shown);
@@ -1527,8 +1525,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
     let posts = ui.sender();
-    let tabs = tabs.takes_on_tabs(Files::over_tab, move |app: &mut Files, drag, tab, effect| {
-        if let Some(msg) = app.tab_drop(drag, tab, effect) {
+    let tabs = tabs.takes_on_tabs(Files::over_tab, move |app: &mut Files, drag, tab, _| {
+        if let Some(msg) = app.tab_drop(drag, tab) {
             posts.post(msg);
         }
     });
@@ -3242,5 +3240,28 @@ mod tests {
         assert_eq!(app.listing().targets().len(), 3);
         mouse(&mut ui, &mut app, MouseKind::Release, note, false);
         assert_eq!(app.listing().targets().len(), 1);
+    }
+
+    #[test]
+    fn the_dragging_setting_and_the_held_keys_say_what_a_drag_does() {
+        use crate::settings::Drag as Rule;
+        let (mut ui, mut app, home) = carrying("app-carry-setting");
+        let onto = at(&mut ui, &mut app, "box");
+        app.settings.drag = Rule::Copy;
+        carry(&mut ui, &mut app, "note", onto, false);
+        assert!(ui.screen().row_text(29).contains("Copy note to box"));
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+        assert!(home.join("note").exists());
+
+        app.settings.drag = Rule::Ask;
+        carry(&mut ui, &mut app, "other", onto, false);
+        assert!(ui.screen().row_text(29).contains("Move or copy other to box"));
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        assert!(app.jobs.is_empty() && !home.join("box/other").exists());
+        let choice = at(&mut ui, &mut app, "Move here");
+        click(&mut ui, &mut app, choice.0, choice.1);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/other").exists());
+        assert!(!home.join("other").exists());
     }
 }

@@ -6,12 +6,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Point;
-use qxtui::core::{Drag, DragData, DropEffect, Ui};
+use qxtui::core::{ContextMenu, Drag, DragData, DropEffect, MenuItem, Ui};
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
 use super::{Files, Msg, peek};
 use crate::ops::Op;
+use crate::settings::Drag as Rule;
 
 /// How long a drag rests on a folder before it is opened.
 const REST: Duration = Duration::from_millis(700);
@@ -57,6 +58,15 @@ fn disk_of<'a>(mountinfo: &'a [u8], path: &Path) -> Option<&'a [u8]> {
         }
     }
     held.map(|(_, device)| device)
+}
+
+/// What letting go does with what is carried.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum How {
+    Move,
+    Copy,
+    /// Where it was let go, a menu asks which of the two.
+    Ask,
 }
 
 /// Where a drop would go, as the widget under the pointer last said.
@@ -147,14 +157,33 @@ impl Files {
         self.changed(ui);
     }
 
-    /// What a drag inside the window would do on `into`.
-    pub(super) fn carried_effect(&self, carried: &Carried, drag: &Drag, into: &Path) -> DropEffect {
+    /// What a drag inside the window would do on `into`. `None`: nothing.
+    fn how(&self, carried: &Carried, drag: &Drag, into: &Path) -> Option<How> {
         let sources = carried.sources(into);
-        match () {
-            () if sources.is_empty() => DropEffect::None,
-            () if self.is_trash(into) => DropEffect::Move,
-            () if drag.ctrl() || !carried.on_disk_of(&sources, into) => DropEffect::Copy,
-            () => DropEffect::Move,
+        let by_disk = || match carried.on_disk_of(&sources, into) {
+            true => How::Move,
+            false => How::Copy,
+        };
+        Some(match () {
+            () if sources.is_empty() => return None,
+            () if self.is_trash(into) => How::Move,
+            // a held key says it for this one drag
+            () if drag.ctrl() => How::Copy,
+            () if drag.shift() => How::Move,
+            () => match self.settings.drag {
+                Rule::Disk => by_disk(),
+                Rule::Ask => How::Ask,
+                Rule::Move => How::Move,
+                Rule::Copy => How::Copy,
+            },
+        })
+    }
+
+    pub(super) fn carried_effect(&self, carried: &Carried, drag: &Drag, into: &Path) -> DropEffect {
+        match self.how(carried, drag, into) {
+            None => DropEffect::None,
+            Some(How::Copy) => DropEffect::Copy,
+            Some(How::Move | How::Ask) => DropEffect::Move,
         }
     }
 
@@ -162,16 +191,31 @@ impl Files {
         &mut self,
         ui: &mut Ui<Self>,
         carried: &Carried,
+        drag: &Drag,
         into: PathBuf,
-        effect: DropEffect,
     ) {
-        self.put(
-            ui,
-            carried.sources(&into),
-            into,
-            effect == DropEffect::Move,
-            self.settings.ask_trash,
-        );
+        if let Some(how) = self.how(carried, drag, &into) {
+            self.drop_carried(ui, carried.sources(&into), into, how, drag.at());
+        }
+    }
+
+    /// Does what letting go at `at` asked for.
+    pub fn drop_carried(
+        &mut self,
+        ui: &mut Ui<Self>,
+        sources: Vec<PathBuf>,
+        into: PathBuf,
+        how: How,
+        at: Point,
+    ) {
+        if how != How::Ask {
+            return self.put(ui, sources, into, how == How::Move, self.settings.ask_trash);
+        }
+        let item = |label: &str, how| {
+            MenuItem::new(label, Msg::Put(sources.clone(), into.clone(), how, at))
+        };
+        let items = vec![item("Move here", How::Move), item("Copy here", How::Copy)];
+        ui.open(ContextMenu::new(items, at));
     }
 
     /// Moves or copies `sources` into `into`, which may be the trash.
@@ -212,7 +256,11 @@ impl Files {
                         if carried.folders { "items" } else { "files" }
                     ),
                 };
-                let verb = if drag.effect() == DropEffect::Copy { "Copy" } else { "Move" };
+                let verb = match self.how(carried, drag, &spot.into) {
+                    Some(How::Copy) => "Copy",
+                    Some(How::Ask) => "Move or copy",
+                    _ => "Move",
+                };
                 let to = match spot.into.file_name() {
                     _ if self.is_trash(&spot.into) => "the Trash".to_owned(),
                     Some(name) => name.to_string_lossy().into_owned(),
@@ -253,11 +301,11 @@ impl Files {
     }
 
     /// The message that does what a drop on a tab asks for.
-    pub fn tab_drop(&self, drag: &Drag, tab: usize, effect: DropEffect) -> Option<Msg> {
+    pub fn tab_drop(&self, drag: &Drag, tab: usize) -> Option<Msg> {
         let into = self.tabs.get(tab)?.folder.path().to_owned();
         if let Some(carried) = drag.payload().downcast_ref::<Carried>() {
-            let sources = carried.sources(&into);
-            return Some(Msg::Put(sources, into, effect == DropEffect::Move));
+            let how = self.how(carried, drag, &into)?;
+            return Some(Msg::Put(carried.sources(&into), into, how, drag.at()));
         }
         let offer = drag.offer()?;
         Some(Msg::Dropped(offer.paths(), into, offer.is_pasted()))

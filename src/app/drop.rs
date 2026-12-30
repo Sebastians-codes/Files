@@ -21,9 +21,9 @@ impl Files {
         if files && self.tab().find.is_none() { DropEffect::Copy } else { DropEffect::None }
     }
 
-    pub fn take_drop(&mut self, ui: &mut Ui<Self>, drag: &Drag, into: PathBuf, effect: DropEffect) {
+    pub fn take_drop(&mut self, ui: &mut Ui<Self>, drag: &Drag, into: PathBuf) {
         if let Some(carried) = drag.payload().downcast_ref::<Carried>() {
-            return self.put_carried(ui, carried, into, effect);
+            return self.put_carried(ui, carried, drag, into);
         }
         let pasted = drag.offer().is_some_and(Offer::is_pasted);
         let sources = drag.offer().map(Offer::paths).unwrap_or_default();

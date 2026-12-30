@@ -168,16 +168,16 @@ impl Widget<Files> for Sidebar {
         cx: &mut Cx<'_, Files, ()>,
         drag: &Drag,
         at: qxtui::Point,
-        effect: DropEffect,
+        _effect: DropEffect,
     ) {
         if drag.offer().is_some_and(Offer::is_pasted) {
             let into = cx.app.tab().folder.path().to_owned();
-            return cx.app.take_drop(&mut cx.ui, drag, into, effect);
+            return cx.app.take_drop(&mut cx.ui, drag, into);
         }
         let Some(at) = item_at(&cx.app.places, at.y) else { return };
         if let Item::Place { path, .. } = &cx.app.places[at] {
             let path = path.clone();
-            cx.app.take_drop(&mut cx.ui, drag, path, effect);
+            cx.app.take_drop(&mut cx.ui, drag, path);
         }
     }
 
