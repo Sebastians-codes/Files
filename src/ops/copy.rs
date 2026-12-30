@@ -49,9 +49,8 @@ impl Job<'_> {
                     // gone because it was moved, or because its drive is away
                     let target = self.chosen(source).map(|choice| choice.target.clone());
                     let target = target.unwrap_or_else(|| real_into.join(name));
-                    let moved = moving
-                        && fs::symlink_metadata(target).is_ok()
-                        && parent_of(source).is_dir();
+                    let left = self.journal.as_ref().is_some_and(|j| j.has_left(source));
+                    let moved = moving && left && fs::symlink_metadata(target).is_ok();
                     if !moved {
                         self.fail(source, "not there now: is its drive plugged in?");
                     }
@@ -137,6 +136,7 @@ impl Job<'_> {
                 }
                 if same_content(source, &here, target)? {
                     File::open(parent_of(target))?.sync_all()?;
+                    self.leaving(source);
                     fs::remove_file(source)?;
                     let from = source.to_owned();
                     self.record.push(Step::Moved { from, to: target.to_owned() });
@@ -149,6 +149,13 @@ impl Job<'_> {
             journal.note(source, to, false);
         }
         Ok(place)
+    }
+
+    /// All of `source` has arrived and it is about to go.
+    fn leaving(&mut self, source: &Path) {
+        if let Some(journal) = &mut self.journal {
+            journal.leaving(source);
+        }
     }
 
     fn chosen(&self, source: &Path) -> Option<&Choice> {
@@ -348,6 +355,7 @@ impl Job<'_> {
                 };
                 match rename_new(source, &target) {
                     Ok(()) => {
+                        job.leaving(source);
                         let from = source.to_owned();
                         job.record.push(Step::Moved { from, to: target });
                         return Ok(true);
@@ -387,6 +395,7 @@ impl Job<'_> {
             whole &= self.move_item(&source.join(&name), &target.join(&name));
         }
         if whole {
+            self.leaving(source);
             fs::remove_dir(source)?;
             let path = source.to_owned();
             self.record.push(Step::Unmade { path, what: New::Folder, mode });
@@ -413,6 +422,7 @@ impl Job<'_> {
                 }
                 sync_parent(target)?;
             }
+            self.leaving(source);
             // tried again by itself: the copy is already there
             if self.attempt(source, |_| fs::remove_file(source)).is_none() {
                 self.record.push(Step::Created(target.to_owned()));
@@ -441,6 +451,9 @@ impl Job<'_> {
             self.progress.items_done += 1;
         }
         finish_dir(&meta, target)?;
+        if whole {
+            self.leaving(source);
+        }
         if whole && self.attempt(source, |_| fs::remove_dir(source)).is_some() {
             // all of it went: one step undoes it
             self.record.truncate(mark);

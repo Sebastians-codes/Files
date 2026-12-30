@@ -646,18 +646,28 @@ fn an_owner_with_a_space_in_the_name_is_listed_all_the_same() {
 }
 
 #[test]
-fn a_job_whose_source_is_away_stays_to_be_taken_up() {
+fn a_source_that_is_not_there_is_done_with_only_when_it_is_known_to_have_left() {
     let p = place("resume-away");
+    // half of what a move was bringing over
     p.folder("into/d");
+    p.folder("drive");
     p.folder("data/files/jobs");
-    for (kind, note) in [("copy", "1-1"), ("move", "2-2")] {
-        let text =
-            format!("{kind}\0{}\01\0{}\0", p.at("into").display(), p.at("drive/d").display());
-        fs::write(p.at("data/files/jobs").join(note), text).unwrap();
-    }
+    let note = |kind: &str, name: &str, after: &str| {
+        let (into, source) = (p.at("into"), p.at("drive/d"));
+        let text = format!("{kind}\0{}\01\0{}\0{after}", into.display(), source.display());
+        fs::write(p.at("data/files/jobs").join(name), text).unwrap();
+    };
+    note("copy", "1-1", "");
+    note("move", "2-2", "");
     for job in unfinished(&p.dirs) {
         let (summary, _) = p.answering(Op::Resume(job), Answer::Skip);
         assert_eq!(summary.failed.len(), 1);
     }
     assert_eq!(unfinished(&p.dirs).len(), 2);
+    for job in unfinished(&p.dirs) {
+        job.forget();
+    }
+    note("move", "3-3", &format!("D\0{}\0\0", p.at("drive/d").display()));
+    p.done(Op::Resume(unfinished(&p.dirs).remove(0)));
+    assert_eq!(unfinished(&p.dirs), []);
 }
