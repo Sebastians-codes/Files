@@ -1933,6 +1933,25 @@ mod tests {
     }
 
     #[test]
+    fn narrow_halves_still_name_their_folders() {
+        let (mut ui, mut app, home) = window("app-two-narrow");
+        std::fs::create_dir_all(home.join("box/quite-a-folder")).unwrap();
+        app.go(&mut ui, "box/quite-a-folder");
+        until(&mut ui, &mut app, |app| app.tab().folder.path().ends_with("quite-a-folder"));
+        press(&mut ui, &mut app, 'v', false);
+        app.toggle_two(&mut ui);
+        app.changed(&mut ui);
+        ui.resize(72, 30);
+        for _ in 0..4 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        ui.invalidate_all();
+        ui.frame(&mut app, &mut Vec::new());
+        let top = ui.screen().row_text(1);
+        assert_eq!(top.matches("quite-a-folder").count(), 2, "{top}");
+    }
+
+    #[test]
     fn a_file_is_cut_pasted_and_put_back() {
         let (mut ui, mut app, home) = window("app-cut");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
