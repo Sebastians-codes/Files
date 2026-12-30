@@ -26,18 +26,24 @@ pub trait Choice: Copy + PartialEq + 'static {
     }
 }
 
-/// An enum that is a [`Choice`]; the first is the default.
+/// An enum that is a [`Choice`], offered in the order written; the default is the one after
+/// `starts`, else the first.
 macro_rules! choice {
-    ($(#[$doc:meta])* $name:ident {
+    ($(#[$doc:meta])* $name:ident $(starts $default:ident)? {
         $first:ident = $first_word:literal $first_said:literal,
         $($variant:ident = $word:literal $said:literal,)+
     }) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $name {
-            #[default]
             $first,
             $($variant,)+
+        }
+
+        impl Default for $name {
+            fn default() -> Self {
+                [$($name::$default,)? $name::$first][0]
+            }
         }
 
         impl Choice for $name {
@@ -57,16 +63,16 @@ choice!(View {
     Columns = "columns" "Columns",
     Tree = "tree" "Tree",
 });
-choice!(GridSize {
-    Medium = "medium" "Medium",
+choice!(GridSize starts Medium {
     Tiny = "tiny" "Tiny",
     Small = "small" "Small",
+    Medium = "medium" "Medium",
     Large = "large" "Large",
     Huge = "huge" "Huge",
 });
-choice!(Rows {
-    Normal = "normal" "Normal",
+choice!(Rows starts Normal {
     Tight = "tight" "Tight",
+    Normal = "normal" "Normal",
     Roomy = "roomy" "Roomy",
 });
 choice!(Preview {
@@ -298,11 +304,11 @@ pub const OPTIONS: &[Setting] = &[
     setting!(choice "Views", "rows", "Row height", rows: Rows),
     setting!(choice "Views", "preview", "Preview", preview: Preview),
     setting!(switch "Views", "cursor-details", "Details of the file under the cursor", cursor_details),
-    setting!(switch "Views", "thumbnails", "Small pictures of files", thumbnails),
+    setting!(switch "Views", "thumbnails", "Thumbnails", thumbnails),
     Setting {
         name: "thumbnail-limit",
         group: "Views",
-        title: "No small picture of files over (MB, 0: no limit)",
+        title: "No thumbnail for files over (MB)",
         values: || Values::Number,
         get: |s| s.thumbnail_limit.to_string(),
         set: |s, word| put(&mut s.thumbnail_limit, word.parse().ok()),
