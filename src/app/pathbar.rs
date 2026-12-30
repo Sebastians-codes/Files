@@ -17,6 +17,8 @@ enum Act {
     Forward,
     Up,
     Go(PathBuf),
+    Grid,
+    Size(isize),
 }
 
 #[derive(Default)]
@@ -91,13 +93,20 @@ impl Widget<Files> for PathBar {
         x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
         x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
         x += 2;
+        // how the folder shows, at the right
+        let grid = cx.app.is_grid();
+        let mut right = canvas.width() - 4;
+        self.chip(canvas, right, if grid { "≡" } else { "▦" }, Act::Grid, true);
+        if grid {
+            right -= 7;
+            let next = self.chip(canvas, right, "−", Act::Size(-1), true);
+            self.chip(canvas, next, "+", Act::Size(1), true);
+        }
         let parts = parts(tab.folder.path(), cx.app.home());
         // the folder itself matters most: drop from the front until the rest fits
         let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let mut first = 0;
-        while first + 1 < parts.len()
-            && x + parts[first..].iter().map(cells).sum::<i32>() > canvas.width()
-        {
+        while first + 1 < parts.len() && x + parts[first..].iter().map(cells).sum::<i32>() > right {
             first += 1;
         }
         let dim = ink(theme.dim, theme.panel_bg);
@@ -129,7 +138,10 @@ impl Widget<Files> for PathBar {
             Act::Forward => cx.app.forward(&mut cx.ui),
             Act::Up => cx.app.up(&mut cx.ui),
             Act::Go(path) => cx.app.open(&mut cx.ui, path),
+            Act::Grid => cx.app.toggle_grid(),
+            Act::Size(by) => cx.app.resize_grid(by),
         }
+        cx.app.changed(&mut cx.ui);
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {
