@@ -19,7 +19,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::time::SystemTime;
 
-pub use archive::{Member, list_archive};
+pub use archive::{Member, list_archive, read_member};
 pub use control::{Answer, Control};
 pub use job::run;
 pub use journal::{Unfinished, unfinished};
@@ -81,8 +81,9 @@ pub enum Op {
         group: Option<u32>,
         recursive: bool,
     },
-    /// Out of an archive into `into`: one thing as it is, several in a folder named after the
-    /// archive. `only` these members, all when empty.
+    /// Out of an archive into `into`. All of it: one thing as it is, several in a folder named
+    /// after the archive. `only` these [`Member::name`]s: each as it is, without the folders
+    /// they are all in.
     ///
     /// The passphrase goes to `bsdtar` on its command line, which other users of the machine can
     /// read while it runs: `bsdtar` takes it no other way without a terminal.

@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use files::ops::{
     Answer, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive, plan_rename,
-    run, trash_list, unfinished,
+    read_member, run, trash_list, unfinished,
 };
 
 struct Place {
@@ -439,7 +439,7 @@ fn an_archive_is_made_listed_and_taken_out_again() {
         let mut history = History::default();
         let op = Op::Compress { sources: vec![d, odd], archive: archive.clone() };
         history.add(p.done(op).record);
-        let listed = list_archive(&archive).unwrap();
+        let listed = list_archive(&archive, None).unwrap();
         let file = listed.iter().find(|m| m.path.ends_with("in")).unwrap();
         assert_eq!((file.kind, file.len), (Kind::File, 1), "{kind}: {listed:?}");
 
@@ -467,6 +467,59 @@ fn taking_out_of_an_archive_writes_over_nothing_unasked() {
     assert_eq!(p.tree("out"), ["/", "f=old"]);
     p.done(extract(&archive, &p.folder("one"), &["f"]));
     assert_eq!(p.tree("one"), ["/", "f=new"]);
+}
+
+#[test]
+fn one_entry_is_read_and_picked_out_without_the_way_to_it() {
+    for kind in ["zip", "tar.gz", "7z"] {
+        let p = place(&format!("member-{kind}"));
+        p.file("d/sub/a [1]", "hello");
+        p.file("d/sub/b", "2");
+        p.file("d/other", "3");
+        let archive = p.at(&format!("x.{kind}"));
+        p.done(Op::Compress { sources: vec![p.at("d")], archive: archive.clone() });
+        let listed = list_archive(&archive, None).unwrap();
+        let name = |path: &str| listed.iter().find(|m| m.path == Path::new(path)).unwrap();
+        let file = name("d/sub/a [1]").name.clone();
+        assert_eq!(read_member(&archive, &file, None, 100).unwrap(), b"hello", "{kind}");
+        assert_eq!(read_member(&archive, &file, None, 3).unwrap(), b"hel", "{kind}");
+        assert!(read_member(&archive, Path::new("not there"), None, 3).is_err(), "{kind}");
+
+        let only = vec![file, name("d/sub/b").name.clone()];
+        let into = p.folder("out");
+        p.done(Op::Extract { archive: archive.clone(), into, only, passphrase: None });
+        assert_eq!(p.tree("out"), ["/", "a [1]=hello", "b=2"], "{kind}");
+    }
+}
+
+#[test]
+fn an_encrypted_7z_is_read_by_7z_when_bsdtar_cannot() {
+    if std::process::Command::new("7z").arg("i").output().is_err() {
+        return;
+    }
+    for header in ["-mhe=off", "-mhe=on"] {
+        let p = place(&format!("sealed{header}"));
+        p.file("d/f", "secret text");
+        let made = std::process::Command::new("7z")
+            .current_dir(&p.root)
+            .args(["a", "-psesame", header, "a.7z", "d"])
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        let archive = p.at("a.7z");
+        let key = Some(OsStr::new("sesame"));
+        let listed = list_archive(&archive, key).unwrap();
+        let seen: Vec<_> = listed.iter().map(|m| (m.path.to_str().unwrap(), m.kind)).collect();
+        assert_eq!(seen, [("d", Kind::Folder), ("d/f", Kind::File)], "{header}");
+        assert_eq!(listed[1].len, 11);
+        assert!(listed[1].modified > 0);
+        assert_eq!(read_member(&archive, &listed[1].name, key, 6).unwrap(), b"secret");
+        assert!(read_member(&archive, &listed[1].name, Some(OsStr::new("no")), 6).is_err());
+        let into = p.folder("out");
+        let passphrase = key.map(OsStr::to_owned);
+        p.done(Op::Extract { archive, into, only: Vec::new(), passphrase });
+        assert_eq!(p.tree("out"), ["/", "d/", "d/f=secret text"], "{header}");
+    }
 }
 
 /// The files under `name` that are only there while something is under way.
@@ -599,12 +652,12 @@ fn members_named_like_options_are_only_names() {
         .map(|name| p.file(&format!("d/{name}"), "1"))
         .collect();
     p.done(Op::Compress { sources, archive: p.at("a.tar") });
-    let members = list_archive(&p.at("a.tar")).unwrap();
+    let members = list_archive(&p.at("a.tar"), None).unwrap();
     assert_eq!(members.len(), 4);
     let into = p.folder("out");
-    let only = members.iter().map(|member| member.path.clone()).collect();
+    let only = members.iter().map(|member| member.name.clone()).collect();
     p.done(Op::Extract { archive: p.at("a.tar"), into, only, passphrase: None });
-    assert_eq!(p.tree("out/a"), p.tree("d"));
+    assert_eq!(p.tree("out"), p.tree("d"));
 }
 
 #[test]
@@ -670,7 +723,7 @@ fn an_owner_with_a_space_in_the_name_is_listed_all_the_same() {
         .status()
         .unwrap();
     assert!(made.success());
-    let members = list_archive(&p.at("a.tar")).unwrap();
+    let members = list_archive(&p.at("a.tar"), None).unwrap();
     assert_eq!((members[0].path.as_os_str(), members[0].len), (OsStr::new("f"), 1));
 }
 
