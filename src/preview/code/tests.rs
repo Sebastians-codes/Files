@@ -1,0 +1,130 @@
+use qxtui::core::theme::Theme;
+use qxtui::render::CellBuffer;
+use qxtui::text::syntax;
+
+use super::*;
+
+/// What `code` looks like in `w` by `h` cells.
+fn painted(code: &mut Code, w: i32, h: i32) -> CellBuffer {
+    let mut buffer = CellBuffer::new(w, h);
+    let whole = Rect::new(0, 0, w, h);
+    let theme = Theme::NIGHT_RGB;
+    let mut canvas = Canvas::new(&mut buffer, whole, whole, &theme);
+    canvas.fill(theme.panel_bg);
+    code.paint(&mut canvas, whole, theme.panel_bg);
+    buffer
+}
+
+fn shown(code: &mut Code, w: i32, h: i32) -> Vec<String> {
+    let buffer = painted(code, w, h);
+    let row = |y| (0..w).map(|x| buffer.get(x, y).unwrap().ch()).collect::<String>();
+    // without the bar and the blank before it
+    (0..h)
+        .map(|y| row(y).chars().take(w as usize - 2).collect::<String>().trim_end().to_owned())
+        .collect()
+}
+
+fn plain(text: &str) -> Code {
+    let mut code = Code::new(Arc::new(Text::new(text.into())), None);
+    code.numbers = false;
+    code
+}
+
+fn mouse(kind: MouseKind, x: i32, y: i32) -> MouseEvent {
+    MouseEvent { x, y, button: 0, kind, px: -1, py: -1, shift: false, ctrl: false, alt: false }
+}
+
+#[test]
+fn lines_have_numbers_and_colours() {
+    let text = Text::new("fn main() {\n\tlet x = 1;\n}".into());
+    let mut code = Code::new(Arc::new(text), syntax::for_name("rust"));
+    assert_eq!(shown(&mut code, 30, 4), ["  1  fn main() {", "  2      let x = 1;", "  3  }", ""]);
+    let buffer = painted(&mut code, 30, 4);
+    let ink = |x, y| buffer.get(x, y).unwrap().fg;
+    let keyword = Theme::NIGHT_RGB.syntax_color(syntax::TokenKind::Keyword);
+    assert_eq!((ink(5, 0), ink(9, 1)), (keyword, keyword));
+    assert_ne!(ink(8, 0), keyword);
+}
+
+#[test]
+fn a_long_line_is_slid_or_wrapped() {
+    let mut code = plain("one two three four five\nend");
+    assert_eq!(shown(&mut code, 13, 4), ["", " one two th", " end", "", ""][1..]);
+    assert!(code.key(&KeyEvent { shift: true, ..KeyEvent::of(Key::Right) }, false));
+    assert_eq!(shown(&mut code, 13, 2), [" three four", ""]);
+    // a plain arrow is somebody else's
+    assert!(!code.key(&KeyEvent::of(Key::Right), false));
+
+    code.set_wrap(true);
+    assert_eq!(shown(&mut code, 13, 5), [" one two", " three four", " five", " end", ""]);
+    assert_eq!(breaks("abcdefgh", 3), [3, 6]);
+    assert_eq!(breaks("漢字漢", 3), [3, 6]);
+    assert_eq!(breaks("漢字", 1), [3]);
+}
+
+#[test]
+fn the_same_line_stays_when_the_width_changes() {
+    let text: String = (0..50).map(|i| format!("{i} and some more words\n")).collect();
+    let mut code = plain(&text);
+    code.set_wrap(true);
+    painted(&mut code, 60, 5);
+    code.go_to_line(20);
+    assert_eq!(shown(&mut code, 60, 5)[0], " 20 and some more words");
+    assert_eq!(shown(&mut code, 14, 5)[..2], [" 20 and some", " more words"]);
+    assert_eq!(code.top(), 20);
+}
+
+#[test]
+fn characters_that_would_do_something_are_shown_as_signs() {
+    let mut code = plain("a\u{1b}[31mb\u{7}");
+    assert_eq!(shown(&mut code, 20, 1), [" a␛[31mb␇"]);
+}
+
+#[test]
+fn the_pointer_selects() {
+    let mut code = plain("first line\nsécond\nthird");
+    painted(&mut code, 30, 4);
+    let origin = Point::new(10, 5);
+    code.mouse(&mouse(MouseKind::Press, 10 + 1 + 6, 5), origin, 0);
+    code.mouse(&mouse(MouseKind::Motion, 10 + 1 + 3, 6), origin, 0);
+    assert_eq!(code.selected_text().as_deref(), Some("line\nséc"));
+    code.mouse(&mouse(MouseKind::Release, 10 + 1 + 3, 6), origin, 0);
+    assert_eq!(code.selected_text().as_deref(), Some("line\nséc"));
+    let ground = |x, y| painted(&mut code, 30, 4).get(x, y).unwrap().bg;
+    let grounds = [(6, 0), (7, 0), (11, 0), (12, 0), (3, 1), (4, 1)].map({
+        let mut ground = ground;
+        move |(x, y)| ground(x, y) != Theme::NIGHT_RGB.panel_bg
+    });
+    assert_eq!(grounds, [false, true, true, false, true, false]);
+
+    code.select_word(Point::new(3, 1));
+    assert_eq!(code.selected_text().as_deref(), Some("sécond"));
+    // a click selects nothing
+    code.mouse(&mouse(MouseKind::Press, 12, 5), origin, 0);
+    code.mouse(&mouse(MouseKind::Release, 12, 5), origin, 0);
+    assert_eq!(code.selected_text(), None);
+    assert!(code.select_all());
+    assert_eq!(code.selected_text().as_deref(), Some("first line\nsécond\nthird"));
+}
+
+#[test]
+fn what_is_searched_is_found_and_brought_into_view() {
+    let text: String = (0..100).map(|i| format!("line {i} Über\n")).collect();
+    let text = Text::new(text);
+    let places = |what| find(&text, what, 1000, || false);
+    assert_eq!(places("LINE").len(), 0);
+    assert_eq!(places("line 9").len(), 11);
+    assert_eq!(places("über").len(), 100);
+    assert_eq!(places("Über")[0], Match { line: 0, bytes: 7..12 });
+    assert_eq!(find(&text, "line", 7, || false).len(), 7);
+    assert_eq!(find(&Text::new("aaaa".into()), "aa", 9, || false).len(), 2);
+
+    let mut code = Code::new(Arc::new(text), None);
+    painted(&mut code, 40, 10);
+    code.set_matches(find(code.text(), "line 7", 1000, || false));
+    assert_eq!(code.matches(), (1, 11));
+    code.next_match(1);
+    assert!(shown(&mut code, 40, 10).iter().any(|line| line.ends_with("line 70 Über")));
+    code.next_match(-2);
+    assert_eq!(code.matches(), (11, 11));
+}
