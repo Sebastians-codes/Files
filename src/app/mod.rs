@@ -2,6 +2,7 @@
 
 mod actions;
 mod disk;
+mod drop;
 mod find;
 mod folder_art;
 mod format;
@@ -1499,6 +1500,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     if let Some(problem) = loaded.problems.first() {
         ui.toast(format!("Settings: {problem}"));
     }
+    ui.accept_drops(true);
     let page = ui.root(Container::column());
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
@@ -1632,6 +1634,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         files.add_half(ui, path);
     }
     files.fit_halves(ui);
+    // what is pasted or dropped before the first key goes to the folder that has the keyboard
+    files.focus_folder(ui);
     files.titles(ui);
     files.status(ui);
     let (desktop, ops, sender) = (files.env.desktop.clone(), files.env.ops.clone(), ui.sender());
@@ -1769,6 +1773,8 @@ mod tests {
 
     use super::*;
     use crate::settings::GridSize;
+    use qxtui::Size;
+    use qxtui::terminal::{HeadlessHandle, HeadlessTerminal, Terminal, Waker};
 
     /// The window on a home of the test's own, with no terminal.
     fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
@@ -1869,6 +1875,177 @@ mod tests {
                 && app.listing().targets() == [home.join("box/deep/needle2.txt")]
         });
         assert_eq!(app.tab().folder.path(), home.join("box/deep"));
+    }
+
+    /// A test terminal that shares this machine's files, as the user's own does.
+    struct Local(HeadlessTerminal);
+
+    impl Terminal for Local {
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn size(&self) -> Size {
+            self.0.size()
+        }
+        fn enter(&mut self) -> io::Result<()> {
+            self.0.enter()
+        }
+        fn exit(&mut self, keep_screen: bool) -> io::Result<()> {
+            self.0.exit(keep_screen)
+        }
+        fn writer(&self) -> Box<dyn io::Write + Send> {
+            self.0.writer()
+        }
+        fn read(&mut self, into: &mut [u8]) -> usize {
+            self.0.read(into)
+        }
+        fn wait(&mut self, limit: Option<Duration>) {
+            self.0.wait(limit);
+        }
+        fn waker(&self) -> Waker {
+            self.0.waker()
+        }
+        fn take_resize(&mut self) -> bool {
+            self.0.take_resize()
+        }
+        fn resize_pending(&self) -> bool {
+            self.0.resize_pending()
+        }
+    }
+
+    /// A window with the folder `from` beside its home, holding a file of each name, and a
+    /// terminal to drop them through.
+    fn dropping(test: &str) -> (Ui<Files>, Files, PathBuf, PathBuf, HeadlessHandle) {
+        let (mut ui, mut app, home) = window_with(test, "view = details\n");
+        let from = home.parent().unwrap().join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        for name in ["a b", "c"] {
+            std::fs::write(from.join(name), name).unwrap();
+        }
+        let terminal = HeadlessTerminal::new(Size::new(100, 30)).unwrap();
+        let input = terminal.handle();
+        ui.connect(Local(terminal)).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.settings.ask_trash = false;
+        (ui, app, home, from, input)
+    }
+
+    /// The cell where `text` first shows.
+    fn cell_of(ui: &mut Ui<Files>, app: &mut Files, text: &str) -> (usize, usize) {
+        ui.turn(app);
+        ui.frame(app, &mut Vec::new());
+        ui.turn(app);
+        let screen: Vec<String> = (0..30).map(|y| ui.screen().row_text(y)).collect();
+        let y = screen.iter().position(|line| line.contains(text));
+        let y = y.unwrap_or_else(|| panic!("no {text} in:\n{}", screen.join("\n")));
+        (screen[y][..screen[y].find(text).unwrap()].chars().count(), y)
+    }
+
+    fn base64(bytes: &[u8]) -> String {
+        const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+        let mut said = String::new();
+        for chunk in bytes.chunks(3) {
+            let mut three = [0; 3];
+            three[..chunk.len()].copy_from_slice(chunk);
+            let all = u32::from_be_bytes([0, three[0], three[1], three[2]]);
+            for at in 0..4 {
+                let digit = ABC[(all >> (18 - 6 * at) & 63) as usize];
+                said.push(if at <= chunk.len() { char::from(digit) } else { '=' });
+            }
+        }
+        said
+    }
+
+    /// Drops `path` on the row that shows `text`, as a terminal with the drag protocol does.
+    fn drop_on(
+        ui: &mut Ui<Files>,
+        app: &mut Files,
+        input: &HeadlessHandle,
+        text: &str,
+        path: &Path,
+    ) {
+        let (x, y) = cell_of(ui, app, text);
+        let list = base64(format!("file://{}\r\n", path.display()).as_bytes());
+        for said in [
+            format!("t=M:x={x}:y={y}:o=3;text/uri-list"),
+            format!("t=r:x=1:m=1;{list}"),
+            "t=r:x=1:m=0".to_owned(),
+        ] {
+            input.input(format!("\x1b]72;{said}\x1b\\").as_bytes());
+            ui.turn(app);
+        }
+    }
+
+    /// Pastes `path` with the pointer last seen on the row that shows `text`.
+    fn paste_on(
+        ui: &mut Ui<Files>,
+        app: &mut Files,
+        input: &HeadlessHandle,
+        text: &str,
+        path: &Path,
+    ) {
+        let (x, y) = cell_of(ui, app, text);
+        input.input(format!("\x1b[<35;{};{}M", x + 1, y + 1).as_bytes());
+        input.input(format!("\x1b[200~'{}'\x1b[201~", path.display()).as_bytes());
+        ui.turn(app);
+    }
+
+    #[test]
+    fn files_dropped_on_a_folder_a_place_or_the_view_are_copied_there() {
+        let (mut ui, mut app, home, from, input) = dropping("app-drop");
+        drop_on(&mut ui, &mut app, &input, "box", &from.join("a b"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/a b").exists());
+        drop_on(&mut ui, &mut app, &input, "note", &from.join("c"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+        // copied, never moved
+        assert!(from.join("a b").exists() && from.join("c").exists());
+        assert!(!home.join("a b").exists());
+
+        std::fs::write(from.join("d"), "d").unwrap();
+        drop_on(&mut ui, &mut app, &input, "Trash", &from.join("d"));
+        let trashed = home.parent().unwrap().join("data/Trash/files/d");
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && trashed.exists());
+        assert!(!from.join("d").exists());
+    }
+
+    #[test]
+    fn a_pasted_path_goes_to_the_open_folder_wherever_the_pointer_was_seen() {
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-drop");
+        paste_on(&mut ui, &mut app, &input, "box", &from.join("a b"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("a b").exists());
+        paste_on(&mut ui, &mut app, &input, "Trash", &from.join("c"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+        assert!(from.join("c").exists() && !home.join("box/a b").exists());
+        // with the pointer never seen, as after a start
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-unseen");
+        cell_of(&mut ui, &mut app, "box");
+        input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
+        ui.turn(&mut app);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+    }
+
+    #[test]
+    fn a_pasted_path_is_trashed_from_the_open_trash_only_after_a_question() {
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-trash");
+        let trash = home.parent().unwrap().join("data/Trash/files");
+        std::fs::create_dir_all(&trash).unwrap();
+        app.open(&mut ui, trash.clone());
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == trash);
+        ui.turn(&mut app);
+        input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
+        ui.turn(&mut app);
+        let asked = (0..30).any(|y| ui.screen().row_text(y).contains("to the trash?"));
+        let screen: String = (0..30).map(|y| ui.screen().row_text(y) + "\n").collect();
+        assert!(asked && app.jobs.is_empty() && from.join("c").exists(), "{screen}");
+    }
+
+    #[test]
+    fn a_folder_dropped_onto_itself_is_said_and_left() {
+        let (mut ui, mut app, home, _, input) = dropping("app-drop-self");
+        drop_on(&mut ui, &mut app, &input, "box", &home.join("box"));
+        let said = (0..30).any(|y| ui.screen().row_text(y).contains("into itself"));
+        assert!(said && app.jobs.is_empty());
+        assert!(!home.join("box/box").exists());
     }
 
     #[test]
@@ -2374,6 +2551,8 @@ mod tests {
         app.set_view(ViewKind::Details);
         // an empty row of each
         click(&mut ui, &mut app, 2, 18);
+        ui.focus(app.panes.side);
+        ui.frame(&mut app, &mut Vec::new());
         assert_ne!(ui.focused(), Some(app.pane().into()));
         q(&mut ui, &mut app, "the sidebar");
         click(&mut ui, &mut app, 49, 1);
