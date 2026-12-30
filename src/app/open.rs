@@ -219,7 +219,7 @@ mod tests {
             fs::write(home.join(name), bytes).unwrap();
         }
         let count = files.len() + 2;
-        until(&mut ui, &mut app, |app| app.listing().len() == count);
+        until(&mut ui, &mut app, |app| app.listing().len() == count && app.before.is_none());
         go(&mut app, on);
         (ui, app, home)
     }

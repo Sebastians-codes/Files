@@ -52,7 +52,7 @@ impl Widget<Files> for Sidebar {
                     canvas.text(1, y, title, ink(theme.dim, theme.panel_bg));
                 }
                 Item::Place { name, path, sign, letter, tint, full } => {
-                    let current = *path == cx.app.tab().folder.path();
+                    let current = *path == cx.app.seen_in_use().path;
                     let hover = self.over == Some(at) || cx.hovered() && self.hover == Some(at);
                     let (fg, lit) = row_colors(canvas, current);
                     let bg = if current || hover { lit } else { theme.panel_bg };

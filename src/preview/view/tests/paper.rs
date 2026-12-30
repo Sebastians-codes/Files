@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use qxtui::terminal::{HeadlessHandle, HeadlessTerminal};
+use qxtui::terminal::HeadlessTerminal;
 
 use super::*;
 use crate::preview::Edge;
@@ -55,33 +55,19 @@ impl Rig {
         self.file(name, &pdf(BOOK, CHAPTERS, ""))
     }
 
-    /// Stands in for a terminal that shows pictures in all their colours, in cells of 10 by 20
-    /// pixels.
-    fn with_pictures(name: &str) -> (Self, HeadlessHandle) {
+    /// One in a terminal that keeps pictures.
+    fn with_pictures(name: &str) -> Self {
         let mut rig = Self::new(name);
         let terminal = HeadlessTerminal::new(rig.ui.size()).unwrap();
-        let handle = terminal.handle();
-        handle.input(b"\x1bP>|kitty(0.40)\x1b\\\x1b[6;20;10t");
+        rig.keeper = Some(Keeper::new(terminal.handle()));
         rig.ui.connect(terminal).unwrap();
-        for _ in 0..200 {
-            rig.ui.turn(&mut rig.shell);
-            rig.ui.drain();
-            if rig.ui.pictures_can().colors == Colors::Full && rig.ui.cell_pixels().w == 10 {
-                rig.frame();
-                return (rig, handle);
-            }
-            let said = String::from_utf8_lossy(&handle.take_output()).into_owned();
-            for ask in said.split("\x1b_G").skip(1).filter(|ask| ask.contains("a=q,t=d")) {
-                let number: String =
-                    ask.trim_start_matches("i=").chars().take_while(char::is_ascii_digit).collect();
-                handle.input(format!("\x1b_Gi={number};OK\x1b\\").as_bytes());
-            }
-            if said.contains("\x1b[c") {
-                handle.input(b"\x1b[?62c");
-            }
+        let begun = Instant::now();
+        while rig.ui.pictures_can().colors != Colors::Full || rig.ui.cell_pixels().w != 10 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "it never said what it can");
             thread::sleep(Duration::from_millis(2));
+            rig.frame();
         }
-        panic!("it never said what it can");
+        rig
     }
 
     fn pages(&self) -> &Pages {
@@ -98,7 +84,7 @@ impl Rig {
 
 #[test]
 fn a_paper_shows_its_pages_and_goes_to_the_one_that_is_typed() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-pages");
+    let mut rig = Rig::with_pictures("paper-pages");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();
@@ -137,7 +123,7 @@ fn a_paper_shows_its_pages_and_goes_to_the_one_that_is_typed() {
 
 #[test]
 fn the_row_under_the_pages_and_the_chapters_beside_them_take_clicks() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-clicks");
+    let mut rig = Rig::with_pictures("paper-clicks");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();
@@ -171,7 +157,7 @@ fn the_row_under_the_pages_and_the_chapters_beside_them_take_clicks() {
 
 #[test]
 fn two_clicks_select_a_word_of_a_paper_once_its_words_are_read() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-word");
+    let mut rig = Rig::with_pictures("paper-word");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();
@@ -186,7 +172,7 @@ fn two_clicks_select_a_word_of_a_paper_once_its_words_are_read() {
 
 #[test]
 fn words_are_found_in_a_paper_and_copied_from_it() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-find");
+    let mut rig = Rig::with_pictures("paper-find");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();
@@ -275,7 +261,7 @@ fn a_paper_that_cannot_be_read_says_why() {
 
 #[test]
 fn the_first_page_of_the_next_paper_is_there_at_once() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-ahead");
+    let mut rig = Rig::with_pictures("paper-ahead");
     let [one, two] = ["one.pdf", "two.pdf"].map(|name| rig.book(name));
     rig.show(&one);
     rig.with(|preview, cx| preview.ahead(cx, std::slice::from_ref(&two)));
@@ -284,8 +270,8 @@ fn the_first_page_of_the_next_paper_is_there_at_once() {
     rig.settle();
     assert_eq!(rig.widget().near.len(), 1);
     rig.show(&two);
-    assert!(rig.pages().has(0), "without a job being run");
     rig.frame();
+    assert!(rig.pages().has(0), "without a job being run");
     assert!(rig.row(0).starts_with("¶  two.pdf"));
     rig.settle();
     assert!(rig.pages().has(0) && rig.pages().has(1));
@@ -293,7 +279,7 @@ fn the_first_page_of_the_next_paper_is_there_at_once() {
 
 #[test]
 fn a_small_picture_of_the_first_page_stands_for_it_until_it_is_drawn() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-small");
+    let mut rig = Rig::with_pictures("paper-small");
     let book = rig.book("book.pdf");
     let thumbs = Thumbs::new(&rig.folder.join("cache"));
     thumbs.get(&book, "application/pdf", Edge::Normal, &Cancel::default()).unwrap();
@@ -307,7 +293,7 @@ fn a_small_picture_of_the_first_page_stands_for_it_until_it_is_drawn() {
 
 #[test]
 fn a_room_that_still_changes_is_not_drawn_for() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-room");
+    let mut rig = Rig::with_pictures("paper-room");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();
@@ -322,7 +308,7 @@ fn a_room_that_still_changes_is_not_drawn_for() {
 
 #[test]
 fn chapters_that_take_longer_come_beside_the_pages_later() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-chapters");
+    let mut rig = Rig::with_pictures("paper-chapters");
     rig.ui.resize(130, 14);
     rig.frame();
     let path = rig.book("book.pdf");
@@ -339,7 +325,7 @@ fn chapters_that_take_longer_come_beside_the_pages_later() {
 
 #[test]
 fn a_page_that_cannot_be_drawn_says_so() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-undrawn");
+    let mut rig = Rig::with_pictures("paper-undrawn");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();
@@ -363,7 +349,7 @@ fn anew(rig: &Rig, name: &str) {
 
 #[test]
 fn a_paper_written_anew_stays_where_it_was_read() {
-    let (mut rig, _terminal) = Rig::with_pictures("paper-anew");
+    let mut rig = Rig::with_pictures("paper-anew");
     let book = rig.book("book.pdf");
     rig.show(&book);
     rig.settle();

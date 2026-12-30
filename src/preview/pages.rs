@@ -121,8 +121,9 @@ struct Sheet {
     clean: Arc<[u8]>,
     /// Whether the paper was written anew since: it stands in until the page is drawn again.
     old: bool,
-    /// What is marked in the picture.
+    /// What is marked in the picture asked for last, and the number of the one that shows.
     marks: Vec<(Spot, [u8; 3])>,
+    number: u64,
     picture: Picture,
 }
 
@@ -148,6 +149,8 @@ pub struct Pages {
     /// The small picture there may be of the first page, until it is drawn.
     small: Option<Picture>,
     sheets: BTreeMap<usize, Sheet>,
+    /// Counts the pictures of pages.
+    pictures: u64,
     jobs: Vec<Job>,
     failed: BTreeSet<usize>,
     words: Option<Arc<Words>>,
@@ -168,7 +171,7 @@ impl Drop for Pages {
 }
 
 impl Pages {
-    pub fn new(paper: Arc<Paper>, zoom: Zoom, small: Option<Picture>) -> Self {
+    pub fn new(paper: Arc<Paper>, zoom: Zoom) -> Self {
         Self {
             paper,
             zoom,
@@ -178,8 +181,9 @@ impl Pages {
             begins: 0,
             fits: Default::default(),
             area: Rect::default(),
-            small,
+            small: None,
             sheets: BTreeMap::new(),
+            pictures: 0,
             jobs: Vec::new(),
             failed: BTreeSet::new(),
             words: None,
@@ -217,13 +221,35 @@ impl Pages {
     /// as they were stand in for the new ones until those are drawn.
     pub fn renew(&mut self, paper: Arc<Paper>) {
         self.paper = paper;
-        self.jobs.drain(..).for_each(|job| job.cancel.cancel());
+        self.leave_off();
         self.sheets.values_mut().for_each(|sheet| sheet.old = true);
         (self.words, self.found) = (None, Vec::new());
         (self.grip, self.selecting, self.selection) = (None, false, None);
         if !self.places.is_empty() {
             self.lay_out();
         }
+    }
+
+    /// Has no more pages drawn.
+    pub fn leave_off(&mut self) {
+        self.jobs.drain(..).for_each(|job| job.cancel.cancel());
+    }
+
+    /// Takes in the small picture there is of the first page.
+    pub fn set_small(&mut self, picture: Picture) {
+        if !self.sheets.contains_key(&0) {
+            self.small = Some(picture);
+        }
+    }
+
+    /// Whether there is something of every page that shows.
+    pub fn are_there(&self) -> bool {
+        let is_there = |page| {
+            self.sheets.contains_key(&page)
+                || self.failed.contains(&page)
+                || (page == 0 && self.small.is_some())
+        };
+        !self.places.is_empty() && self.shown().all(is_there)
     }
 
     // ---- where everything is ---------------------------------------------------------------
@@ -310,6 +336,17 @@ impl Pages {
         let last = self.places[self.places.len() - 1];
         let above = (self.area.h - last.top - last.cells.h).max(0) / 2;
         Rect::new(x, self.area.y + above + top - self.rows.first(), cells.w, cells.h)
+    }
+
+    /// How many cells a picture of the page covers, none before it has a place.
+    pub fn covers(&self, page: usize) -> Size {
+        self.places.get(page).map_or(Size::new(0, 0), |place| place.cells)
+    }
+
+    /// The same for the first one before that, as it will be in `area`.
+    pub fn will_cover(&self, area: Rect, cell: Size) -> Size {
+        let places = lay_out(&self.paper.pages, self.zoom, room(area), cell);
+        places.first().map_or(Size::new(0, 0), |place| place.cells)
     }
 
     fn slide(&mut self, by: i32) -> bool {
@@ -404,22 +441,16 @@ impl Pages {
         self.jobs.push(Job { page, print, cancel });
     }
 
-    /// Takes in a page's pixels, or that there are none; `add` makes a picture of them.
-    pub fn drawn(
-        &mut self,
-        page: usize,
-        print: Print,
-        pixels: Option<Vec<u8>>,
-        add: impl FnOnce(Still) -> Picture,
-    ) {
+    /// Takes in a page's pixels and their picture, or that there are none.
+    pub fn drawn(&mut self, page: usize, print: Print, drawn: Option<(Arc<[u8]>, Picture)>) {
         self.jobs.retain(|job| (job.page, job.print) != (page, print));
-        let Some(pixels) = pixels else {
+        let Some((clean, picture)) = drawn else {
             self.failed.insert(page);
             return;
         };
-        let clean: Arc<[u8]> = pixels.into();
-        let picture = add(Still::pixels(print.size, Format::Rgba, Arc::clone(&clean)));
-        let sheet = Sheet { print, clean, old: false, marks: Vec::new(), picture };
+        self.pictures += 1;
+        let number = self.pictures;
+        let sheet = Sheet { print, clean, old: false, marks: Vec::new(), number, picture };
         self.sheets.insert(page, sheet);
         if page == 0 {
             self.small = None;
@@ -427,9 +458,11 @@ impl Pages {
     }
 
     /// Marks what is found and selected in the pages that show. The marks are part of the
-    /// pictures: so they lie under the letters, in every terminal.
-    pub fn mark(&mut self, mut add: impl FnMut(Still) -> Picture) {
-        let Some(words) = self.words.as_deref() else { return };
+    /// pictures: so they lie under the letters, in every terminal. Says which pages need
+    /// another, each with its number for [`Pages::marked`].
+    pub fn mark(&mut self) -> Vec<(usize, u64, Still)> {
+        let mut new = Vec::new();
+        let Some(words) = self.words.as_deref() else { return new };
         for page in self.shown() {
             let mut marks = Vec::new();
             let on_page = words.page(page);
@@ -458,8 +491,18 @@ impl Pages {
                     tint(bytes, size, spot, scale, *tone);
                 }
             }
-            sheet.picture = add(Still::pixels(sheet.print.size, Format::Rgba, pixels));
             sheet.marks = marks;
+            self.pictures += 1;
+            let still = Still::pixels(sheet.print.size, Format::Rgba, pixels);
+            new.push((page, self.pictures, still));
+        }
+        new
+    }
+
+    /// Takes in the picture of a page with its marks, unless a later one shows.
+    pub fn marked(&mut self, page: usize, number: u64, picture: Picture) {
+        if let Some(sheet) = self.sheets.get_mut(&page).filter(|sheet| sheet.number < number) {
+            (sheet.number, sheet.picture) = (number, picture);
         }
     }
 

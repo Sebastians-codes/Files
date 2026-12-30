@@ -47,23 +47,26 @@ impl<T> Default for Lanes<T> {
 
 impl<T: Work> Lanes<T> {
     /// Starts the threads, `slow_ones` of them for the slow step. `quick` has an answer when it
-    /// was enough; `slow` is told when nobody wants one any more. `tell` gets the answers. It
-    /// is called with the work locked, so it may only pass them on.
+    /// was enough; `slow` is told when nobody wants one any more. `tell` gets the answers, and
+    /// `fetched` is called when no quick step is left to do. Both are called with the work
+    /// locked, so they may only pass it on.
     pub fn start<A>(
         self: &Arc<Self>,
         slow_ones: usize,
         quick: impl Fn(&T) -> Option<A> + Clone + Send + 'static,
         slow: impl Fn(&T, &Cancel) -> Option<A> + Clone + Send + 'static,
         tell: impl Fn(T, A) + Clone + Send + 'static,
+        fetched: impl Fn() + Clone + Send + 'static,
     ) {
         // they sleep until the program ends
         for _ in 0..QUICK {
             let (lanes, quick, tell) = (Arc::clone(self), quick.clone(), tell.clone());
+            let fetched = fetched.clone();
             std::thread::spawn(move || {
                 loop {
                     let one = lanes.quick();
                     let answer = quick(&one);
-                    lanes.after_quick(one, answer, &tell);
+                    lanes.after_quick(one, answer, &tell, &fetched);
                 }
             });
         }
@@ -119,7 +122,7 @@ impl<T: Work> Lanes<T> {
     }
 
     /// The quick step of `one` is over; with no answer the slow one is next.
-    fn after_quick<A>(&self, one: T, answer: Option<A>, tell: impl Fn(T, A)) {
+    fn after_quick<A>(&self, one: T, answer: Option<A>, tell: impl Fn(T, A), fetched: impl Fn()) {
         let mut wanted = self.wanted();
         // one that is not wanted any more is let be, and one that left the view and came back
         // may be a step ahead already
@@ -138,6 +141,16 @@ impl<T: Work> Lanes<T> {
                 self.unmade.notify_one();
             }
         }
+        if !left(&wanted) {
+            fetched();
+        }
+    }
+
+    /// Whether the quick step of something is still to be done, or an answer is on its way: who
+    /// has got it doesn't want it any more.
+    pub fn is_fetching(&self) -> bool {
+        let wanted = self.wanted();
+        left(&wanted) || wanted.iter().any(|(_, stage)| matches!(stage, Stage::Done))
     }
 
     /// The slow step of `one` is over.
@@ -184,6 +197,10 @@ impl<T: Work> Lanes<T> {
     }
 }
 
+fn left<T>(wanted: &[(T, Stage)]) -> bool {
+    wanted.iter().any(|(_, stage)| matches!(stage, Stage::New | Stage::Quick))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -208,7 +225,7 @@ mod tests {
 
     /// The quick step was not enough for `one`.
     fn unmade<T: Work>(lanes: &Lanes<T>, one: T) {
-        lanes.after_quick(one, None, |_, ()| {});
+        lanes.after_quick(one, None, |_, ()| {}, || {});
     }
 
     #[test]
@@ -248,7 +265,7 @@ mod tests {
             begun.send((*one, "given up")).unwrap();
             Some("late")
         };
-        lanes.start(2, quick, slow, move |one, answer| told.send((one, answer)).unwrap());
+        lanes.start(2, quick, slow, move |one, answer| told.send((one, answer)).unwrap(), || {});
         let next = |count: usize| {
             let next = |_| heard.recv_timeout(Duration::from_secs(10)).unwrap();
             let mut came: Vec<(i32, &str)> = (0..count).map(next).collect();
@@ -266,6 +283,27 @@ mod tests {
         assert_eq!(came[2..], [(21, "begun"), (22, "there"), (23, "begun")]);
         lanes.want(&[]);
         assert_eq!(next(2), [(21, "given up"), (23, "given up")]);
+    }
+
+    #[test]
+    fn it_is_said_once_when_all_that_is_quick_is_done() {
+        let lanes = Lanes::default();
+        let said = std::cell::Cell::new(0);
+        let end = |one, answer: Option<()>| {
+            lanes.after_quick(one, answer, |_, ()| {}, || said.set(said.get() + 1));
+        };
+        assert!(!lanes.is_fetching());
+        lanes.want(&[1, 2, 3]);
+        assert_eq!((lanes.quick(), lanes.quick()), (1, 2));
+        end(1, Some(()));
+        end(2, None);
+        assert!(lanes.is_fetching() && said.get() == 0, "3 hasn't begun");
+        assert_eq!(lanes.quick(), 3);
+        assert!(lanes.is_fetching());
+        end(3, Some(()));
+        assert!(lanes.is_fetching() && said.get() == 1, "nobody has got them");
+        lanes.want(&[2]);
+        assert!(!lanes.is_fetching(), "it still waits to be made");
     }
 
     #[test]
@@ -304,7 +342,7 @@ mod tests {
         assert!(!cancel.is_cancelled());
         assert_eq!(lanes.all(), [('a', 0), ('b', 0), ('c', 3)]);
         lanes.after_slow(slow, &cancel, Some(()), |_, ()| {});
-        lanes.after_quick(('b', 0), Some(()), |_, ()| {});
+        lanes.after_quick(('b', 0), Some(()), |_, ()| {}, || {});
         // the answers may still be on their way to who wants it
         lanes.want(&[('a', 3), ('b', 0), ('c', 3)]);
         assert_eq!((lanes.quick(), lanes.quick()), (('a', 3), ('c', 3)));
@@ -344,7 +382,7 @@ mod tests {
         unmade(&lanes, 1);
         let cancel = lanes.slow().1;
         unmade(&lanes, 1);
-        lanes.after_quick(1, Some(()), |_, ()| panic!("it is being made"));
+        lanes.after_quick(1, Some(()), |_, ()| panic!("it is being made"), || {});
         // it is still the one that is given up with the view
         lanes.want(&[]);
         assert!(cancel.is_cancelled());
@@ -355,7 +393,7 @@ mod tests {
         let lanes = Arc::new(Lanes::default());
         let (told, heard) = std::sync::mpsc::channel();
         let quick = |one: &(char, i32)| (one.0 == 'q').then_some(());
-        lanes.start(1, quick, |_, _| Some(()), move |one, ()| told.send(one).unwrap());
+        lanes.start(1, quick, |_, _| Some(()), move |one, ()| told.send(one).unwrap(), || {});
         for change in 0..50 {
             lanes.want(&[('q', change), ('s', change)]);
             let next = |_| heard.recv_timeout(Duration::from_secs(10)).unwrap();
