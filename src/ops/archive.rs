@@ -12,6 +12,7 @@ use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::os::unix::process::CommandExt;
 use std::path::{Component, Path, PathBuf};
 use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::Kind;
@@ -459,15 +460,16 @@ fn operand(name: &OsStr) -> OsString {
 
 /// A name nothing has beside `target`, ending as it does: `bsdtar` picks the format by that.
 fn passing(folder: &Path, suffix: &OsStr) -> PathBuf {
-    let mut number = 0u32;
+    // each name is handed out once, or two jobs that both find it free would share it
+    static NUMBER: AtomicU32 = AtomicU32::new(0);
     loop {
+        let number = NUMBER.fetch_add(1, Ordering::Relaxed);
         let mut name = OsString::from(format!(".files-part-{}-{number}-", std::process::id()));
         name.push(suffix);
         let path = folder.join(name);
         if fs::symlink_metadata(&path).is_err() {
             return path;
         }
-        number += 1;
     }
 }
 
@@ -671,6 +673,13 @@ mod tests {
 
     /// The arguments of every helper the tests of this crate's library start.
     pub(super) static STARTED: Mutex<Vec<Vec<OsString>>> = Mutex::new(Vec::new());
+
+    #[test]
+    fn two_jobs_are_never_given_the_same_passing_name() {
+        let folder = Path::new("/nowhere");
+        let unpacked = OsStr::new("unpacked");
+        assert_ne!(passing(folder, unpacked), passing(folder, unpacked));
+    }
 
     #[test]
     fn a_listing_line_gives_the_name_as_it_is() {

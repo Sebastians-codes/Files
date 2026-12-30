@@ -2,6 +2,7 @@
 //! permissions.
 
 use std::ffi::OsString;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 
 use qxtui::core::Ui;
@@ -117,8 +118,19 @@ impl Files {
         self.start(ui, Op::Extract { archive, into, only: Vec::new(), passphrase });
     }
 
-    pub fn ask_passphrase(&mut self, ui: &mut Ui<Self>, archive: PathBuf, into: PathBuf) {
-        let title = format!("Passphrase of “{}”", shown(&archive));
+    /// `wrong`: the one given did not open it.
+    pub fn ask_passphrase(
+        &mut self,
+        ui: &mut Ui<Self>,
+        archive: PathBuf,
+        into: PathBuf,
+        wrong: bool,
+    ) {
+        let name = shown(&archive);
+        let title = match wrong {
+            true => format!("Wrong passphrase for “{name}”"),
+            false => format!("Passphrase of “{name}”"),
+        };
         let prompt = ui.open(Prompt::new(title, "passphrase").secret());
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(word) => {
@@ -133,7 +145,11 @@ impl Files {
         let folder = self.tab().folder.path().to_owned();
         let name = match sources.as_slice() {
             [] => return,
-            [one] => one.file_stem().unwrap_or_default().to_string_lossy().into_owned(),
+            // a folder's dot is part of its name, not an ending
+            [one] if !self.is_folder(one) => {
+                one.file_stem().unwrap_or_default().to_string_lossy().into_owned()
+            }
+            [one] => shown(one),
             _ => folder.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
         let prompt = ui.open(
@@ -180,7 +196,7 @@ impl Files {
             [(one, _)] => format!("Permissions of “{}”", jobs::shown(one)),
             many => format!("Permissions of {} items", many.len()),
         };
-        self.permissions = Permissions { files, deep: false };
+        self.permissions = Permissions { files, ..Permissions::default() };
         let mut sections: Vec<_> = WHO
             .iter()
             .map(|&(who, shift)| {
@@ -217,12 +233,60 @@ impl Files {
         }
         let paths = self.permissions.files.iter().map(|(path, _)| path.clone()).collect();
         let (set, clear) = if on { (u32::from(bit), 0) } else { (0, u32::from(bit)) };
-        self.start(ui, Op::SetMode { paths, set, clear, recursive: self.permissions.deep });
+        let op = Op::SetMode { paths, set, clear, recursive: self.permissions.deep };
+        // two at once would read a mode before the other has written it
+        if self.jobs.iter().any(|job| job.permitting) {
+            self.mode_changes.push_back(op);
+        } else {
+            self.start(ui, op);
+        }
+    }
+
+    /// A change of permissions is over: the next one, or a look at what the files now have.
+    pub fn permitted(&mut self, ui: &mut Ui<Self>, stopped: bool) {
+        if stopped && !self.mode_changes.is_empty() {
+            self.mode_changes.clear();
+            ui.toast("The changes waiting after it were dropped");
+        }
+        if let Some(next) = self.mode_changes.pop_front() {
+            self.start(ui, next);
+            return;
+        }
+        let paths: Vec<PathBuf> =
+            self.permissions.files.iter().map(|(path, _)| path.clone()).collect();
+        let sender = ui.sender();
+        std::thread::spawn(move || {
+            let mode = |path: PathBuf| {
+                let found = std::fs::symlink_metadata(&path).ok()?;
+                Some((path, (found.permissions().mode() & 0o7777) as u16))
+            };
+            sender.post(Msg::Modes(paths.into_iter().filter_map(mode).collect()));
+        });
+    }
+
+    pub fn modes_are(&mut self, modes: Vec<(PathBuf, u16)>) {
+        // a change made since is not in them yet
+        if self.jobs.iter().any(|job| job.permitting) {
+            return;
+        }
+        for (path, mode) in &mut self.permissions.files {
+            if let Some((_, is)) = modes.iter().find(|(of, _)| of == path) {
+                *mode = *is;
+            }
+        }
+    }
+
+    fn is_folder(&self, path: &Path) -> bool {
+        let shown = self.listing().shown.as_ref();
+        shown.is_some_and(|shown| {
+            shown.iter().any(|entry| entry.is_folder() && shown.path_of(&entry) == path)
+        })
     }
 
     /// Those of the marked files that are archives.
     pub fn archives(&self) -> Vec<PathBuf> {
         let mut paths = self.listing().targets();
+        paths.retain(|path| !self.is_folder(path));
         paths.retain(|path| {
             path.file_name().is_some_and(|name| {
                 super::kind::Kind::of(crate::read::Kind::File, name) == super::kind::Kind::Archive

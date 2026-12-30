@@ -19,8 +19,8 @@ use crate::read::{Entry, Sort};
 /// The row of the column heads and the rule under them.
 const HEAD: i32 = 2;
 
-pub fn flow(width: i32) -> Flow {
-    let pitch = Size::new((width - 1).max(1), 1);
+pub fn flow(width: i32, step: i32) -> Flow {
+    let pitch = Size::new((width - 1).max(1), step);
     Flow { head: HEAD, left: 0, pitch, gap: Size::new(0, 0), across: 1 }
 }
 
@@ -100,6 +100,11 @@ impl Column {
             let column = Column::ALL.into_iter().find(|c| c.word() == word.trim())?;
             Some((column, wide.trim().parse().unwrap_or(column.wide()).clamp(4, 40)))
         })
+    }
+
+    /// Whether a list this wide has room for it.
+    pub fn is_shown(self, setting: &str, width: i32) -> bool {
+        columns(setting, width).shown.iter().any(|shown| shown.column == self)
     }
 
     pub fn is_in(self, setting: &str) -> bool {
@@ -287,13 +292,15 @@ pub fn paint(
     head(cx, canvas, &columns);
     let listing = cx.app.listing();
     let lit = |at: usize| listing.entry(at).is_some_and(|entry| lit(cx.app, &entry, at));
-    let y = |at: usize| HEAD + (at - shown.start) as i32;
+    let step = cx.app.step();
+    let y = |at: usize| HEAD + (at - shown.start) as i32 * step;
     let mut at = shown.start;
     while at < shown.end {
         if lit(at) {
             let rows = (at..shown.end).take_while(|&next| lit(next)).count();
             let state = PartState { focus: true, ..PartState::default() };
-            band(canvas, y(at), rows as i32, true, state);
+            // picked neighbours are one block, the air between them too
+            band(canvas, y(at), (rows as i32 - 1) * step + 1, true, state);
             at += rows;
             continue;
         }

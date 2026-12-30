@@ -9,7 +9,6 @@ use crate::settings::{OPTIONS, Preview, Values};
 
 /// Options that do nothing yet: each comes back with what it does.
 const NOT_YET: &[&str] = &[
-    "rows",
     "cursor-details",
     "git",
     "grid-for-pictures",
@@ -25,7 +24,14 @@ const NOT_YET: &[&str] = &[
 
 /// Choices of the others that do nothing yet.
 const NOT_YET_CHOICES: &[(&str, &str)] =
-    &[("view", "compact"), ("view", "gallery"), ("view", "columns"), ("view", "tree")];
+    // a cell has no half rows to take from the normal height
+    &[
+        ("rows", "tight"),
+        ("view", "compact"),
+        ("view", "gallery"),
+        ("view", "columns"),
+        ("view", "tree"),
+    ];
 
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)

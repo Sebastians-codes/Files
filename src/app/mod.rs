@@ -17,7 +17,7 @@ mod sidebar;
 mod thumbs;
 mod views;
 
-use std::collections::{HashMap, HashSet};
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -155,6 +155,8 @@ pub enum Msg {
     Permissions,
     Permit(u16, bool),
     Deep(bool),
+    /// The permissions files have after a change.
+    Modes(Vec<(PathBuf, u16)>),
     RenameRule(rename_many::Field, String),
     RenameChip(usize),
     RenamePlanned(u64, Result<Vec<ops::Renaming>, String>),
@@ -201,6 +203,8 @@ pub struct Files {
     /// The user's folders that carry a sign, by where they are.
     known: HashMap<PathBuf, PlaceKind>,
     permissions: actions::Permissions,
+    /// Changes of permissions asked for while one was still being made, of whatever files.
+    mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
     /// The file each preview, beside and large, was last given, as it was then.
     previewing: [Previewed; 2],
@@ -409,6 +413,11 @@ impl Files {
         self.tab().view.view == ViewKind::Grid
     }
 
+    /// The rows from one line of the list to the next.
+    fn step(&self) -> i32 {
+        if self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
+    }
+
     /// How the folder is drawn in a pane this wide.
     fn mode(&self, width: i32) -> Mode {
         self.width.set(width);
@@ -610,9 +619,10 @@ impl Files {
         ui.set_collapsed(panes.split, shows.big);
         ui.set_collapsed(panes.big, !shows.big);
         ui.set_collapsed(panes.side, !shows.side);
-        // what is put away must not play or read on
+        // what is put away, or lies under the large one, must not play or read on
+        let beside = |shows: Shows| shows.side && !shows.big;
         for (pane, shown, before) in
-            [(panes.side, shows.side, was.side), (panes.big, shows.big, was.big)]
+            [(panes.side, beside(shows), beside(was)), (panes.big, shows.big, was.big)]
         {
             if before && !shown {
                 ui.with(self, pane, |preview, cx| preview.clear(cx));
@@ -960,6 +970,10 @@ impl App for Files {
                 if let Some(at) = at {
                     self.set(ui, at, &word);
                 }
+                let columns = &self.settings.columns;
+                if column.is_in(columns) && !column.is_shown(columns, self.width.get()) {
+                    ui.toast(format!("No room for the {} column here", column.title()));
+                }
             }
             Msg::OpenWith(always) => self.open_with(ui, always),
             Msg::Programs(found) => self.pick_program(ui, found),
@@ -973,6 +987,7 @@ impl App for Files {
             Msg::Permissions => self.open_permissions(ui),
             Msg::Permit(bit, on) => self.permit(ui, bit, on),
             Msg::Deep(deep) => self.set_deep(deep),
+            Msg::Modes(modes) => self.modes_are(modes),
             Msg::RenameRule(field, text) => self.rename_rule(ui, field, text),
             Msg::RenameChip(chip) => self.rename_chip(ui, chip),
             Msg::RenamePlanned(serial, plan) => self.rename_planned(serial, plan),
@@ -999,6 +1014,10 @@ impl App for Files {
             }
         }
         self.changed(ui);
+    }
+
+    fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        self.rename_key(ui, key)
     }
 
     fn on_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) {
@@ -1227,6 +1246,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         known: HashMap::new(),
         previewing: [None, None],
         permissions: Default::default(),
+        mode_changes: VecDeque::new(),
         renaming: None,
         across: 1,
     };
@@ -1362,6 +1382,7 @@ pub fn run(start: Start) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use qxtui::terminal::{MouseEvent, MouseKind};
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1536,6 +1557,98 @@ mod tests {
     }
 
     #[test]
+    fn rename_many_is_worked_with_the_keyboard_alone() {
+        let (mut ui, mut app, home) = window("app-rename-keys");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.rename_many(&mut ui, vec![home.join("note")]);
+        ui.frame(&mut app, &mut Vec::new());
+        let find = ui.focused();
+        key(&mut ui, &mut app, Key::Tab);
+        press(&mut ui, &mut app, 'x', false);
+        assert!(ui.focused() != find);
+        key(&mut ui, &mut app, Key::Up);
+        assert_eq!(ui.focused(), find);
+        // past the last field a digit presses a button: 4 is Cancel
+        for _ in 0..3 {
+            key(&mut ui, &mut app, Key::Tab);
+        }
+        press(&mut ui, &mut app, '4', false);
+        assert!(app.renaming.is_none());
+    }
+
+    #[test]
+    fn a_locked_archive_asks_for_its_passphrase_at_once() {
+        let (mut ui, mut app, home) = window("app-locked");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let made = std::process::Command::new("7z")
+            .args(["a", "-psecret", "enc.zip", "note"])
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        app.extract(&mut ui, home.join("enc.zip"), home.join("box"), None);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        ui.frame(&mut app, &mut Vec::new());
+        for ch in "guess".chars() {
+            press(&mut ui, &mut app, ch, false);
+        }
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        ui.frame(&mut app, &mut Vec::new());
+        let rows = (0..30)
+            .map(|y| (0..100).map(|x| ui.screen().get(x, y).unwrap().ch()).collect::<String>());
+        assert!(rows.collect::<String>().contains("Wrong passphrase for"));
+        for ch in "secret".chars() {
+            press(&mut ui, &mut app, ch, false);
+        }
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+    }
+
+    #[test]
+    fn permissions_asked_for_in_a_burst_end_as_the_switches_say() {
+        let (mut ui, mut app, home) = window("app-burst");
+        std::fs::create_dir(home.join("pack.zip")).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        press(&mut ui, &mut app, 'a', true);
+        assert!(app.archives().is_empty(), "a folder is no archive");
+        app.open_permissions(&mut ui);
+        for (bit, on) in [(0o400, false), (0o040, false), (0o400, true), (0o100, false)] {
+            app.permit(&mut ui, bit, on);
+        }
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        let mode =
+            |name: &str| std::fs::metadata(home.join(name)).unwrap().permissions().mode() & 0o540;
+        assert_eq!((mode("note"), mode("box")), (0o400, 0o400));
+        std::fs::set_permissions(home.join("box"), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn changes_still_waiting_outlive_the_dialog_that_asked_for_them() {
+        let (mut ui, mut app, home) = window("app-waiting");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let mode = |name: &str| std::fs::metadata(home.join(name)).unwrap().permissions().mode();
+        for name in ["note", "box"] {
+            std::fs::set_permissions(home.join(name), PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        until(&mut ui, &mut app, |app| {
+            let shown = app.listing().shown.as_ref();
+            shown.is_some_and(|shown| {
+                shown.iter().all(|entry| entry.facts.is_some_and(|f| f.mode & 0o777 == 0o700))
+            })
+        });
+        press(&mut ui, &mut app, 'j', false);
+        app.open_permissions(&mut ui);
+        app.permit(&mut ui, 0o004, true);
+        app.permit(&mut ui, 0o040, true);
+        press(&mut ui, &mut app, 'k', false);
+        app.open_permissions(&mut ui);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        assert_eq!(mode("note") & 0o044, 0o044);
+        assert_eq!(mode("box") & 0o044, 0);
+    }
+
+    #[test]
     fn large_and_back_gives_the_keyboard_to_the_folder() {
         let (mut ui, mut app, _) = window("app-focus");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
@@ -1546,6 +1659,25 @@ mod tests {
             key(&mut ui, &mut app, Key::Space);
             assert!(!app.shows.big && !app.shows.side);
         }
+    }
+
+    #[test]
+    fn the_preview_beside_is_put_away_while_the_large_one_covers_it() {
+        let (mut ui, mut app, _) = window("app-covered");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'j', false);
+        press(&mut ui, &mut app, 'i', false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(app.shows.side);
+        let side = |ui: &mut Ui<Files>, app: &Files| {
+            ui.get_mut(app.panes.side).and_then(|preview| preview.path().map(Path::to_owned))
+        };
+        let shown = side(&mut ui, &app);
+        assert!(shown.is_some());
+        key(&mut ui, &mut app, Key::Space);
+        assert_eq!(side(&mut ui, &app), None);
+        key(&mut ui, &mut app, Key::Escape);
+        assert_eq!(side(&mut ui, &app), shown);
     }
 
     #[test]
@@ -1595,6 +1727,22 @@ mod tests {
         ui.frame(&mut app, &mut Vec::new());
         click(&mut ui, &mut app, 0);
         until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box"));
+    }
+
+    #[test]
+    fn roomy_rows_leave_air_and_are_still_clicked() {
+        let (mut ui, mut app, _) = window("app-roomy");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        let pane = ui.rect(app.panes.folder);
+        let rows = |app: &Files, at| {
+            (0..pane.h).filter(|&y| Pane::index(app, pane.w, 4, y) == Some(at)).count()
+        };
+        assert_eq!((rows(&app, 0), rows(&app, 1)), (1, 1));
+        let at = settings::OPTIONS.iter().position(|option| option.name == "rows").unwrap();
+        app.set(&mut ui, at, "roomy");
+        ui.frame(&mut app, &mut Vec::new());
+        assert_eq!((rows(&app, 0), rows(&app, 1)), (2, 2));
     }
 
     #[test]

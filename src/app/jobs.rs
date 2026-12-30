@@ -25,6 +25,12 @@ pub struct Job {
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
     sealed: Option<(PathBuf, PathBuf)>,
+    /// It was given a passphrase.
+    tried: bool,
+    /// It was stopped to ask for the passphrase.
+    locked: bool,
+    /// It changes permissions: the next such change waits for it.
+    pub permitting: bool,
 }
 
 impl Job {
@@ -53,12 +59,17 @@ fn put_in(folder: &Path, steps: &[Step]) -> Vec<OsString> {
     here.filter_map(|path| path.file_name().map(OsStr::to_os_string)).collect()
 }
 
+fn is_locked(error: &str) -> bool {
+    ["assphrase", "Wrong password", "encrypted"].iter().any(|why| error.contains(why))
+}
+
 pub fn shown(path: &Path) -> String {
     path.file_name().unwrap_or(path.as_os_str()).to_string_lossy().into_owned()
 }
 
 impl Files {
     pub fn start(&mut self, ui: &mut Ui<Self>, op: Op) {
+        let permitting = matches!(op, Op::SetMode { .. });
         let (verb, into) = match &op {
             Op::Copy { into, .. } => ("Copying", Some(into.clone())),
             Op::Move { into, .. } => ("Moving", Some(into.clone())),
@@ -80,6 +91,7 @@ impl Files {
             Op::Extract { archive, into, .. } => Some((archive.clone(), into.clone())),
             _ => None,
         };
+        let tried = matches!(&op, Op::Extract { passphrase: Some(_), .. });
         self.last_job += 1;
         let id = self.last_job;
         let control = Control::default();
@@ -93,6 +105,9 @@ impl Files {
             for_all: false,
             into,
             sealed,
+            tried,
+            locked: false,
+            permitting,
             since: model::tick(),
         });
         let (sender, dirs) = (ui.sender(), self.env.ops.clone());
@@ -109,6 +124,11 @@ impl Files {
         match event {
             Event::Progress(progress) => self.jobs[at].progress = progress,
             Event::Conflict(conflict) => self.ask_conflict(ui, at, &conflict),
+            Event::Problem { error, .. } if self.jobs[at].sealed.is_some() && is_locked(&error) => {
+                // no retry or skip helps: stop, and ask what opens it
+                self.jobs[at].locked = true;
+                self.jobs[at].control.answer(Answer::Cancel, false);
+            }
             Event::Problem { path, error } => {
                 let modal = Modal::new(format!("“{}” failed", shown(&path)))
                     .line(error)
@@ -197,15 +217,16 @@ impl Files {
         if let Some(modal) = job.asking {
             ui.close(modal);
         }
-        let locked = summary.failed.iter().any(|(_, error)| {
-            ["assphrase", "Wrong password", "encrypted"].iter().any(|why| error.contains(why))
-        });
+        let locked = job.locked || summary.failed.iter().any(|(_, error)| is_locked(error));
         if let Some((archive, into)) = job.sealed.filter(|_| locked) {
-            self.ask_passphrase(ui, archive, into);
+            self.ask_passphrase(ui, archive, into, job.tried);
         } else if let Some((path, error)) = summary.failed.first() {
             let more = summary.failed.len() - 1;
             let others = if more > 0 { format!(" (and {more} more)") } else { String::new() };
             ui.toast(format!("{}: {error}{others}", shown(path)));
+        }
+        if job.permitting {
+            self.permitted(ui, summary.cancelled);
         }
         let made = job.into.map(|folder| {
             let names = put_in(&folder, summary.record.steps());

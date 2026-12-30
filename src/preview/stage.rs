@@ -20,6 +20,8 @@ pub const LOUDER: i32 = 5;
 
 pub struct Stage {
     pub format: Format,
+    /// The picture stands at the top of its room, not in the middle of it.
+    pub top: bool,
     /// Its shape; the small picture's until the file itself was opened.
     pub look: Option<Look>,
     pub info: Option<Info>,
@@ -65,6 +67,7 @@ impl Stage {
         let nowhere = Rect::default();
         Self {
             format,
+            top: false,
             look,
             info: None,
             picture,
@@ -143,7 +146,7 @@ impl Stage {
         let Some((look, picture)) = self.look.zip(self.picture.as_ref()) else { return };
         let cells = self.takes(&look, room, cell);
         let x = area.x + (area.w - cells.w) / 2;
-        let y = area.y + (area.h - cells.h) / 2;
+        let y = if self.top { area.y } else { area.y + (area.h - cells.h) / 2 };
         self.image = Rect::new(x, y, cells.w, cells.h);
         let bg = canvas.color(ThemeRole::PanelBg);
         canvas.picture(self.image, picture.id(), area, bg);
@@ -188,6 +191,14 @@ impl Stage {
                 let cover = Rect { h: above, ..area };
                 self.paint_picture(canvas, cover, margins(cover), cell);
                 y = if self.image.is_empty() { cover.bottom() } else { self.image.bottom() } + 1;
+            }
+            // without a cover, a note stands for it where there is a row to spare
+            if !has_cover && y >= area.y + 2 {
+                let accent = canvas.color(ThemeRole::Accent);
+                let at = Rect::new(area.x + area.w / 2 - 1, y - 2, 2, 1);
+                let mark = Part::Mark { sign: Sign::Music, ink: accent, ground: bg };
+                canvas.part(mark, at, PartState::default());
+                canvas.text(at.x, at.y, "♪", TextStyle { fg: accent, ..dim });
             }
             Rect::new(area.x + (area.w - wide) / 2, y, wide, rows)
         };
