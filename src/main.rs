@@ -13,12 +13,17 @@ fn path(word: &OsStr) -> io::Result<PathBuf> {
     std::path::absolute(address.as_deref().unwrap_or(Path::new(word)))
 }
 
-/// One that does not say is taken for a folder: the window opens and reads it in its own time.
-fn is_folder(path: &Path) -> bool {
+/// The path without its `..`, and whether it is a folder. A disk that does not say is taken
+/// at its word: the window opens and reads it in its own time.
+fn look(path: &Path) -> (PathBuf, bool) {
     let (say, hear) = mpsc::channel();
-    let path = path.to_owned();
-    std::thread::spawn(move || say.send(path.is_dir()));
-    hear.recv_timeout(Duration::from_millis(200)).unwrap_or(true)
+    let asked = path.to_owned();
+    std::thread::spawn(move || {
+        let path = app::resolve(&asked).unwrap_or(asked);
+        let folder = path.is_dir();
+        say.send((path, folder))
+    });
+    hear.recv_timeout(Duration::from_millis(200)).unwrap_or_else(|_| (path.to_owned(), true))
 }
 
 fn start(words: &[OsString]) -> io::Result<Start> {
@@ -36,7 +41,9 @@ fn start(words: &[OsString]) -> io::Result<Start> {
         }
     }
     let Some(first) = paths.first() else { return Ok(Start::default()) };
-    if !select && is_folder(first) {
+    let (first, folder) = look(first);
+    let first = &first;
+    if !select && folder {
         return Ok(Start { folder: Some(first.clone()), select: Vec::new() });
     }
     let folder = first.parent().unwrap_or(first).to_path_buf();

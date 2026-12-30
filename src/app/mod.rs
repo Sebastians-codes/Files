@@ -17,7 +17,7 @@ mod thumbs;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use qxtui::Color;
@@ -114,7 +114,7 @@ pub enum Msg {
     Quit,
     Go(String),
     /// A path typed, and what turned out to be there.
-    Went(PathBuf, io::Result<bool>),
+    Went(PathBuf, io::Result<(PathBuf, bool)>),
     Preview(PreviewEvent),
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
@@ -159,6 +159,8 @@ pub struct Files {
     panes: Panes,
     shows: Shows,
     pictures: Pictures,
+    /// The file a preview was last given, as it was then.
+    previewing: Option<(PathBuf, Option<(u64, i64)>)>,
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
 }
@@ -247,6 +249,13 @@ impl Files {
             let above = above.to_owned();
             self.open(ui, above);
         }
+    }
+
+    /// The size and the time of change of the file under the cursor.
+    fn stamp(&self) -> Option<(u64, i64)> {
+        let listing = self.listing();
+        let facts = listing.entry(listing.cursor)?.facts?;
+        Some((facts.size, facts.modified))
     }
 
     /// The path under the cursor, and whether it is a folder.
@@ -343,20 +352,21 @@ impl Files {
         };
         let sender = ui.sender();
         std::thread::spawn(move || {
-            let found = std::fs::metadata(&path).map(|found| found.is_dir());
+            let found = resolve(&path)
+                .and_then(|path| std::fs::metadata(&path).map(|found| (path, found.is_dir())));
             sender.post(Msg::Went(path, found));
         });
     }
 
-    fn went(&mut self, ui: &mut Ui<Self>, path: PathBuf, found: io::Result<bool>) {
+    fn went(&mut self, ui: &mut Ui<Self>, typed: PathBuf, found: io::Result<(PathBuf, bool)>) {
         match found {
-            Ok(true) => self.open(ui, path.components().collect()),
-            Ok(false) => {
+            Ok((path, true)) => self.open(ui, path),
+            Ok((path, false)) => {
                 let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
-                self.open(ui, folder.components().collect());
+                self.open(ui, folder.to_owned());
                 self.listing_mut().seek(vec![name.to_owned()]);
             }
-            Err(error) => ui.toast(format!("{}: {error}", path.to_string_lossy())),
+            Err(error) => ui.toast(format!("{}: {error}", typed.to_string_lossy())),
         }
     }
 
@@ -472,10 +482,17 @@ impl Files {
             () if self.shows.side => panes.side,
             () => return,
         };
-        match self.here() {
-            Some((path, _)) => ui.with(self, pane, |preview, cx| preview.show(cx, &path)),
-            None => ui.with(self, pane, |preview, cx| preview.clear(cx)),
-        };
+        let now = self.here().map(|(path, _)| (path, self.stamp()));
+        // the preview keeps what it has of a path, so a changed file is put away first
+        let changed = matches!((&self.previewing, &now),
+            (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
+        self.previewing = now.clone();
+        if changed || now.is_none() {
+            ui.with(self, pane, |preview, cx| preview.clear(cx));
+        }
+        if let Some((path, _)) = now {
+            ui.with(self, pane, |preview, cx| preview.show(cx, &path));
+        }
     }
 
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
@@ -909,6 +926,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         panes,
         shows,
         pictures,
+        previewing: None,
         across: 1,
     };
     let tab = files.tab_on(ui, start, files.first_look());
@@ -924,6 +942,16 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         }
     });
     files
+}
+
+/// The path without its `..`: what stands above a link is above the folder it leads to, so only
+/// the disk can say. May wait for a disk.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    if path.components().any(|part| part == Component::ParentDir) {
+        path.canonicalize()
+    } else {
+        Ok(path.components().collect())
+    }
 }
 
 /// What the command line asked for.
@@ -1072,6 +1100,17 @@ mod tests {
         std::fs::write(home.join("box/deep"), "x").unwrap();
         app.go(&mut ui, "box/deep");
         until(&mut ui, &mut app, |app| app.listing().targets() == [home.join("box/deep")]);
+    }
+
+    #[test]
+    fn a_typed_path_with_two_dots_names_the_folder_above() {
+        let (mut ui, mut app, home) = window("app-dots");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.go(&mut ui, "box");
+        until(&mut ui, &mut app, |app| app.tab().folder.path().ends_with("box"));
+        app.go(&mut ui, "..");
+        let above = home.canonicalize().unwrap();
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == above);
     }
 
     #[test]

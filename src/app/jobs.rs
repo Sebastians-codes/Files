@@ -276,10 +276,16 @@ impl Files {
             return;
         }
         let jobs: Vec<String> = self.jobs.iter().map(Job::said).collect();
+        // a job is noted down once it has counted what there is to do
+        let noted = self.jobs.iter().all(|job| job.progress.bytes_total > 0);
+        let after = match noted {
+            true => "A copy or move can be finished at the next start.",
+            false => "What is still being counted has not begun and will be forgotten.",
+        };
         let modal = ui.open(
             Modal::new("Quit while this is running?")
                 .line(jobs.join(", "))
-                .line("A copy or move can be finished at the next start.")
+                .line(after)
                 .chip("Stay")
                 .chip("Quit"),
         );
