@@ -336,7 +336,7 @@ impl Job<'_> {
             return false;
         }
         // the folder it is in may be reached through a link; the item itself is never one
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC;
         let Some(parent) =
             self.attempt(parent, |_| Ok(rustix::fs::open(parent, flags, Mode::empty())?))
         else {
@@ -362,7 +362,7 @@ impl Job<'_> {
                 return Ok(true);
             }
             // opened through the parent's handle: a link put in its place meanwhile is refused
-            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+            let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
             let handle = match rustix::fs::openat2(
                 parent,
                 name,

@@ -7,7 +7,7 @@ use std::fs::{self, File, OpenOptions};
 use std::io::Write;
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Path, PathBuf};
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use rustix::fs::{FlockOperation, flock};
 
@@ -46,6 +46,18 @@ impl Locked {
         flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
         Some(Locked(file))
     }
+
+    /// For a job's own note: [`unfinished`] in another window holds it for the moment it takes
+    /// to read, which is waited out.
+    fn patiently(file: File) -> Option<Locked> {
+        for _ in 0..100 {
+            if flock(&file, FlockOperation::NonBlockingLockExclusive).is_ok() {
+                return Some(Locked(file));
+            }
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        None
+    }
 }
 
 impl Drop for Locked {
@@ -76,7 +88,10 @@ impl Journal {
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos();
         let path = folder.join(format!("{now}-{}", std::process::id()));
         let file = OpenOptions::new().append(true).create_new(true).open(&path).ok()?;
-        let mut file = Locked::new(file)?;
+        let Some(mut file) = Locked::patiently(file) else {
+            let _ = fs::remove_file(&path);
+            return None;
+        };
         let count = sources.len().to_string();
         let mut text = Vec::new();
         for field in
@@ -96,7 +111,7 @@ impl Journal {
     /// Takes over the note of a job that was cut off. None when another job has it already.
     pub fn take(job: &Unfinished) -> Option<Journal> {
         let file = OpenOptions::new().read(true).append(true).open(&job.journal).ok()?;
-        let file = Locked::new(file)?;
+        let file = Locked::patiently(file)?;
         let Note { choices, left, renamed, .. } = parse(&job.journal)?;
         Some(Journal { path: job.journal.clone(), file, choices, left, renamed, keep: false })
     }
@@ -249,6 +264,26 @@ mod tests {
         drop(journal);
         assert!(Journal::take(&found).is_some());
         drop(held);
+    }
+
+    #[test]
+    fn a_note_being_read_elsewhere_is_waited_for() {
+        let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-journal-read");
+        let _ = fs::remove_dir_all(&root);
+        let dirs = Dirs { data: root.join("data"), mounts: Vec::new() };
+        let sources = [root.join("d")];
+        let mut journal = Journal::open(&dirs, true, &sources, &root.join("into")).unwrap();
+        journal.keep = true;
+        drop(journal);
+        let found = unfinished(&dirs).remove(0);
+        let reading = Locked::new(File::open(&found.journal).unwrap()).unwrap();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                std::thread::sleep(Duration::from_millis(20));
+                drop(reading);
+            });
+            assert!(Journal::take(&found).is_some());
+        });
     }
 
     #[test]
