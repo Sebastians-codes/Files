@@ -82,7 +82,7 @@ impl Measure {
             |small: i32, large: i32| (small as f32 + (large - small) as f32 * near).round() as i32;
         let size =
             Size::new(between(self.small.w, self.large.w), between(self.small.h, self.large.h));
-        let first = ((self.small.w + self.large.w) / 2 + self.gap) as f32;
+        let first = (self.small.w + self.large.w) as f32 / 2.0 + self.gap as f32;
         let next = (self.small.w + self.gap) as f32;
         let far = off.abs().min(1.0) * first + (off.abs() - 1.0).max(0.0) * next;
         let middle = wide as f32 / 2.0 + far.copysign(off);

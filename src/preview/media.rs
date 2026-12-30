@@ -418,6 +418,8 @@ pub fn cover(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Fai
         format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=rgba");
     let arguments = |command: &mut Command| {
         command.args(["-v", "error", "-protocol_whitelist", "pipe", "-f", "png_pipe"]);
+        // thumbnails are upright, whatever still stands in them of how a photo was held
+        command.arg("-noautorotate");
         command.args(["-i", "pipe:0", "-vf", &filter, "-frames:v", "1"]);
         command.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
     };
@@ -542,6 +544,8 @@ mod tests {
         let thumbs = Thumbs::new(&folder.join("cache"));
         let small = thumbs.get(&path, "image/avif", Edge::Normal, &never).unwrap();
         assert_eq!(small.size, Size::new(64, 128));
+        let small = cover(small.png, Size::new(64, 128), &never).unwrap();
+        assert!(small[(32 * 64 + 16) * 4 + 2] > 127, "blue is still up on the left");
     }
 
     #[test]
