@@ -414,10 +414,9 @@ impl Files {
         if targets.len() > 1 {
             return self.rename_many(ui, targets);
         }
-        let Some(entry) = listing.entry(listing.cursor) else { return };
-        let Some(shown) = &listing.shown else { return };
-        let from = shown.path_of(&entry);
-        let old = entry.name.to_string_lossy().into_owned();
+        let Some(from) = targets.into_iter().next() else { return };
+        let Some(old) = from.file_name() else { return };
+        let old = old.to_string_lossy().into_owned();
         let prompt = ui.open(Prompt::new("Rename", "name").text(&old));
         ui.on(prompt, move |event| match event {
             // a name that is no text stays as it is unless another is typed

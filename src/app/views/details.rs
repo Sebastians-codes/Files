@@ -11,7 +11,7 @@ use qxtui::{Rect, Size};
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
-use super::{Files, Flow, cut, lit};
+use super::{Files, Flow, cut};
 use crate::read::{Entry, Sort};
 
 /// The row of the column heads and the rule under them.
@@ -277,7 +277,7 @@ pub fn paint(
     let columns = columns(&cx.app.settings.columns, canvas.width());
     head(cx, canvas, &columns);
     let listing = cx.app.listing();
-    let lit = |at: usize| listing.entry(at).is_some_and(|entry| lit(cx.app, &entry, at));
+    let lit = |at: usize| listing.is_selected(at);
     let step = cx.app.step();
     let y = |at: usize| HEAD + (at - shown.start) as i32 * step;
     let mut at = shown.start;
@@ -290,7 +290,7 @@ pub fn paint(
             at += rows;
             continue;
         }
-        if at == listing.cursor || hover == Some(at) {
+        if listing.cursor_row() == Some(at) || hover == Some(at) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
             band(canvas, y(at), 1, false, state);
         }
@@ -298,7 +298,8 @@ pub fn paint(
     }
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
-        let state = (lit(at), at == listing.cursor, hover == Some(at), cut(cx.app, &entry));
+        let state =
+            (lit(at), listing.cursor_row() == Some(at), hover == Some(at), cut(cx.app, &entry));
         row(canvas, y(at), &entry, state, &columns);
     }
 }
