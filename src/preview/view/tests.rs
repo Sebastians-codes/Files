@@ -7,6 +7,7 @@ use qxtui::anim::Clock;
 use qxtui::core::{Id, Ui};
 
 use super::*;
+use crate::preview::bar::Does;
 use crate::testing::Keeper;
 
 mod paper;
@@ -60,6 +61,7 @@ impl Rig {
                 ("svg", "image/svg+xml"),
                 ("wav", "audio/x-wav"),
                 ("pdf", "application/pdf"),
+                ("gif", "image/gif"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -157,6 +159,20 @@ impl Rig {
         self.ui.screen().row_text(y).trim().to_owned()
     }
 
+    /// The rows of the bar under what plays.
+    fn bar(&self) -> String {
+        let Content::Media(stage) = &self.widget().content else { return String::new() };
+        let bar = stage.placed().bar;
+        (bar.y..bar.bottom()).map(|y| self.row(y)).collect()
+    }
+
+    /// The cells of a piece of it.
+    fn cells(&self, does: Does) -> Rect {
+        let Content::Media(stage) = &self.widget().content else { panic!("a bar") };
+        let placed = stage.placed();
+        placed.plan.cells(does, placed.bar).unwrap()
+    }
+
     /// A row without the bar beside it.
     fn words(&self, y: i32) -> String {
         self.row(y).chars().take(50).collect::<String>().trim_end().to_owned()
@@ -182,6 +198,11 @@ impl Rig {
             thread::sleep(Duration::from_millis(5));
             self.frame();
         }
+    }
+
+    fn click(&mut self, x: i32, y: i32) {
+        self.mouse(MouseKind::Press, x, y);
+        self.mouse(MouseKind::Release, x, y);
     }
 
     fn mouse(&mut self, kind: MouseKind, x: i32, y: i32) {
@@ -410,6 +431,26 @@ fn a_picture_that_takes_long_does_not_hold_the_one_before_for_ever() {
 }
 
 #[test]
+fn a_video_keeps_its_own_size_when_its_thumbnail_comes() {
+    let mut rig = Rig::with_pictures("view-small-video");
+    let clip = rig.ffmpeg("a.gif", &["testsrc=s=300x200:d=0.2"]);
+    let thumbs = Thumbs::new(&rig.folder.join("cache"));
+    thumbs.get(&clip, "image/gif", Edge::Large, &Cancel::default()).unwrap();
+    rig.with(|preview, cx| preview.ahead(cx, std::slice::from_ref(&clip)));
+    rig.settle();
+    rig.pass(SETTLE);
+    rig.settle();
+    rig.show(&clip);
+    // the thumbnail is there, the first frame not yet
+    rig.frame();
+    let Content::Media(stage) = &rig.widget().content else { panic!("no stage") };
+    assert!(stage.picture.is_some() && stage.fit.is_none(), "not the thumbnail");
+    let picture = stage.placed().picture;
+    assert_eq!((picture.w, picture.h, stage.is_small), (30, 10, false));
+    assert!(stage.small.is_some(), "nothing to show beside the bar's round ends");
+}
+
+#[test]
 fn what_is_next_is_there_at_once() {
     let mut rig = Rig::new("view-ahead");
     let files = ["one", "two", "three"].map(|name| rig.file(name, &format!("this is {name}")));
@@ -493,6 +534,28 @@ fn words_are_found_in_a_text_and_the_field_goes_with_the_file() {
 }
 
 #[test]
+fn two_clicks_select_a_word_wherever_the_file_has_it() {
+    let mut rig = Rig::new("view-word");
+    let code = rig.file("code", "a bee\na bean\na bed\nnothing\n");
+    rig.show(&code);
+    rig.settle();
+    let y = (0..14).find(|&y| rig.row(y).ends_with("a bean")).unwrap();
+    let x = rig.ui.screen().row_text(y).find("bean").unwrap() as i32 + 1;
+    let selected = |rig: &Rig| match &rig.widget().content {
+        Content::Code(code) => code.selected_text().map(Cow::into_owned),
+        _ => panic!("a text"),
+    };
+    rig.click(x, y);
+    assert_eq!(selected(&rig), None);
+    rig.click(x, y);
+    assert_eq!(selected(&rig).as_deref(), Some("bean"));
+    // two on different lines are not a pair
+    rig.click(x, y);
+    rig.click(x, y + 1);
+    assert_eq!(selected(&rig), None);
+}
+
+#[test]
 fn a_picture_waits_until_nobody_walks_on() {
     let mut rig = Rig::new("view-picture");
     let [one, two] = ["one.png", "two.png"]
@@ -532,28 +595,28 @@ fn a_sound_is_steered_with_keys_and_pointer_and_ends_with_its_file() {
     rig.show(&sound);
     rig.wait_for("it plays", |rig| at(rig) > 0.1);
     assert!(rig.all().contains("48 kHz · 16 bit · stereo"), "{}", rig.all());
-    let bar = rig.row(13);
-    assert!(bar.starts_with("❚❚") && bar.contains("1:00") && bar.ends_with("♪ 100 %"), "{bar}");
+    let bar = rig.bar();
+    assert!(bar.contains("▐▐") && bar.contains("1:00"), "{bar}");
 
     rig.write("p");
-    assert!(standing(&rig).unwrap().paused && rig.row(13).starts_with('▶'));
+    assert!(standing(&rig).unwrap().paused && rig.bar().contains('▶'), "{}", rig.bar());
     assert!(rig.widget().clock.is_none());
     rig.press(KeyEvent { shift: true, ..KeyEvent::of(Key::Right) });
-    assert!((5.0..6.0).contains(&at(&rig)), "{}", at(&rig));
+    assert!((10.0..11.0).contains(&at(&rig)), "{}", at(&rig));
     rig.write("m");
-    assert!(rig.row(13).ends_with("♪  off"));
+    assert!(rig.bar().contains('×') && !rig.widget().volume().1, "{}", rig.bar());
     rig.write("-");
-    assert!(rig.row(13).ends_with("♪  95 %"));
+    assert_eq!(rig.widget().volume(), (95, true));
 
     // dragged along the line it goes on only once it is let go
     rig.write("p");
-    let Content::Media(stage) = &rig.widget().content else { panic!("a sound") };
-    let line = stage.line;
-    rig.mouse(MouseKind::Press, line.x, 13);
+    let line = rig.cells(Does::Line);
+    rig.mouse(MouseKind::Press, line.x, line.y);
     assert!(at(&rig) < 2.0 && standing(&rig).unwrap().paused);
-    rig.mouse(MouseKind::Motion, line.x + line.w / 2, 13);
-    assert!((at(&rig) - 30.0).abs() < 2.0, "{}", at(&rig));
-    rig.mouse(MouseKind::Release, line.x + line.w / 2, 13);
+    rig.mouse(MouseKind::Motion, line.x + line.w / 2, line.y);
+    // to the cell, of the few there are
+    assert!((at(&rig) - 30.0).abs() < 60.0 / f64::from(line.w), "{}", at(&rig));
+    rig.mouse(MouseKind::Release, line.x + line.w / 2, line.y);
     assert!(!standing(&rig).unwrap().paused);
 
     let Content::Media(stage) = &rig.widget().content else { panic!("a sound") };
@@ -571,8 +634,47 @@ fn what_does_not_begin_by_itself_begins_when_asked() {
     let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
     rig.ui.get_mut(rig.preview).unwrap().plays = false;
     rig.show(&sound);
-    rig.wait_for("the bar", |rig| rig.row(13).contains("1:00"));
-    assert!(rig.widget().run().is_none() && rig.row(13).starts_with('▶'));
+    rig.wait_for("the bar", |rig| rig.bar().contains("1:00"));
+    assert!(rig.widget().run().is_none_or(|run| run.standing().paused));
+    assert!(rig.bar().contains('▶'), "{}", rig.bar());
     rig.press(KeyEvent::of(Key::Enter));
     rig.wait_for("it plays", |rig| rig.widget().run().is_some_and(|run| run.standing().at > 0.1));
+}
+
+#[test]
+fn what_a_sign_is_for_is_told_once_the_pointer_rests_on_it() {
+    let mut rig = Rig::live("view-told");
+    let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    let preview = rig.ui.get_mut(rig.preview).unwrap();
+    (preview.plays, preview.viewer) = (false, true);
+    rig.show(&sound);
+    rig.wait_for("the bar", |rig| rig.bar().contains("1:00"));
+    let point = |rig: &mut Rig, does| {
+        let cells = rig.cells(does);
+        rig.mouse(MouseKind::Motion, cells.x, cells.y);
+    };
+    point(&mut rig, Does::Whole);
+    rig.pass(Duration::from_millis(300));
+    assert!(!rig.all().contains("Fill"), "{}", rig.all());
+    rig.pass(Duration::from_millis(300));
+    assert!(rig.all().contains("Fill the window  F"), "{}", rig.all());
+    // from one to the next there is nothing to wait for
+    point(&mut rig, Does::Toggle);
+    assert!(rig.all().contains("Play  P") && !rig.all().contains("Fill"), "{}", rig.all());
+    rig.mouse(MouseKind::Motion, 0, 0);
+    rig.pass(Duration::from_secs(1));
+    assert!(!rig.all().contains("Play  P"), "{}", rig.all());
+}
+
+#[test]
+fn what_nobody_can_hear_says_why() {
+    const NONE: &[Player] = &[Player { program: "no-such-player", arguments: &[] }];
+    let mut rig = Rig::live("view-unheard");
+    let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
+    rig.ui.get_mut(rig.preview).unwrap().players = NONE;
+    rig.show(&sound);
+    let says = |rig: &Rig| rig.widget().says(Does::Sound).unwrap_or_default();
+    rig.wait_for("the reason", |rig| says(rig).starts_with("No sound: "));
+    assert!(says(&rig).contains("no-such-player"), "{}", says(&rig));
 }

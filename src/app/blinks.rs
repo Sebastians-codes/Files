@@ -95,6 +95,7 @@ impl Film {
             ops: ops::Dirs { data: at.join("data"), mounts: Vec::new() },
             cache: at.join("cache"),
             settings: at.join("config/files"),
+            runtime: at.join("run"),
         };
         let mut ui = Ui::new(SCREEN.w, SCREEN.h);
         let app = build(&mut ui, env, home.clone());
@@ -200,7 +201,7 @@ fn of(key: Key) -> KeyEvent {
 #[test]
 fn a_folder_seen_before_comes_in_one_frame() {
     let mut film = Film::new("blinks-folders", false);
-    film.app.set_shows(&mut film.ui, Shows::default());
+    film.app.set_side(&mut film.ui, false);
     let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
     film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
     // z.png and those "a photos" shows, then all in there, then those of the two in "b trips"
@@ -233,7 +234,7 @@ fn a_folder_seen_before_comes_in_one_frame() {
 #[test]
 fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
     let mut film = Film::new("blinks-halves", false);
-    film.app.set_shows(&mut film.ui, Shows::default());
+    film.app.set_side(&mut film.ui, false);
     let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
     film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
     film.made(4, &["a photos"]);
@@ -251,6 +252,10 @@ fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
         (Key::Backspace, true, "home"),
         (Key::F3, false, "home"),
         (Key::F3, true, "home"),
+        // back to the left half: the right one folds away otherwise than the left did
+        (Key::Tab, true, "home"),
+        (Key::F3, false, "home"),
+        (Key::F3, true, "home"),
     ] {
         film.ui.dispatch_key(&mut film.app, &of(key));
         let frames = film.watch(folder, |film| film.app.before.is_none());
@@ -258,6 +263,10 @@ fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
         assert_eq!((tab.other.is_some(), tab.folder.path().ends_with(folder)), (two, true));
         assert!(frames.len() > 1, "{key:?} did nothing");
         all.push((key, folder, blinks(&frames)));
+        // half a change blinks nowhere, and is seen all the same
+        if key == Key::F3 {
+            assert_eq!(frames.len(), 2, "F3 took more than a frame, to {two}");
+        }
     }
     all.retain(|(.., blinks)| *blinks != NONE);
     assert!(all.is_empty(), "{all:#?}");
@@ -266,7 +275,7 @@ fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
 #[test]
 fn photos_in_one_half_stay_while_folders_open_in_the_other() {
     let mut film = Film::new("blinks-beside", false);
-    film.app.set_shows(&mut film.ui, Shows::default());
+    film.app.set_side(&mut film.ui, false);
     let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
     film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
     film.made(4, &["a photos"]);
@@ -323,7 +332,7 @@ fn photos_in_one_half_stay_while_folders_open_in_the_other() {
 #[test]
 fn a_key_that_scrolls_photos_brings_them_in_one_frame() {
     let mut film = Film::new("blinks-keys", false);
-    film.app.set_shows(&mut film.ui, Shows::default());
+    film.app.set_side(&mut film.ui, false);
     for (name, word) in [("view", "grid"), ("grid-size", "huge")] {
         let at = settings::OPTIONS.iter().position(|option| option.name == name).unwrap();
         film.app.update(&mut film.ui, Msg::Set(at, word.to_owned()));
@@ -374,7 +383,7 @@ fn a_preview_stays_until_the_next_one_is_there() {
     let mut film = Film::new("blinks-preview", false);
     let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
     film.app.update(&mut film.ui, Msg::Set(view, "details".to_owned()));
-    film.app.set_shows(&mut film.ui, Shows { side: true, big: false });
+    film.app.set_side(&mut film.ui, true);
     film.watch("folder", |film| film.words().contains("4 items"));
     // the size is known once the whole picture is there
     film.press(of(Key::Enter), "1.png  400");
@@ -399,7 +408,7 @@ fn a_preview_stays_until_the_next_one_is_there() {
 #[test]
 fn a_folders_sign_stays_until_the_next_one_is_there() {
     let mut film = Film::new("blinks-signs", true);
-    film.app.set_shows(&mut film.ui, Shows::default());
+    film.app.set_side(&mut film.ui, false);
     let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
     film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
     film.made(4, &["a photos"]);
@@ -416,4 +425,44 @@ fn a_folders_sign_stays_until_the_next_one_is_there() {
     film.watch("smaller signs", |_| true);
     film.press(of(Key::Backspace), "4 items");
     assert_eq!(film.missing, 0);
+}
+
+#[test]
+fn folders_keep_their_signs_until_their_tiles_change_size() {
+    let mut film = Film::new("blinks-sizes", true);
+    film.app.set_side(&mut film.ui, false);
+    for (name, word) in [("view", "grid"), ("grid-size", "large")] {
+        let at = settings::OPTIONS.iter().position(|option| option.name == name).unwrap();
+        film.app.update(&mut film.ui, Msg::Set(at, word.to_owned()));
+    }
+    film.made(4, &["a photos"]);
+    film.watch("the last step of the photos up", |_| true);
+    let width = |film: &Film| {
+        let path = film.home.join("a photos");
+        film.app.peeks.held[&path].made.as_ref().unwrap().0.size.w
+    };
+    let mut widths = vec![width(&film)];
+    let signs = |film: &Film| -> Vec<Option<u32>> {
+        views::signs(&film.app, &film.ui).into_iter().map(|sign| sign.map(number)).collect()
+    };
+    for _ in 0..2 {
+        let before = signs(&film);
+        film.ui.dispatch_key(&mut film.app, &of(Key::F3));
+        let begun = Instant::now();
+        while film.app.before.is_some() {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{}", film.words());
+            assert_eq!(signs(&film), before, "another picture in the tiles from before");
+            // no time passes, so that it waits for the pictures however long they take here
+            film.ui.turn(&mut film.app);
+            film.ui.drain();
+            film.look_for_pictures();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        let after = signs(&film);
+        assert_ne!(after, before);
+        film.watch("the same signs", |_| true);
+        assert_eq!(signs(&film), after, "painted once more after the change");
+        widths.push(width(&film));
+    }
+    assert!(widths[1] < widths[0] && widths[2] == widths[0], "{widths:?}");
 }

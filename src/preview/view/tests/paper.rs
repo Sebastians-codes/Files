@@ -56,7 +56,7 @@ impl Rig {
     }
 
     /// One in a terminal that keeps pictures.
-    fn with_pictures(name: &str) -> Self {
+    pub(super) fn with_pictures(name: &str) -> Self {
         let mut rig = Self::new(name);
         let terminal = HeadlessTerminal::new(rig.ui.size()).unwrap();
         rig.keeper = Some(Keeper::new(terminal.handle()));
@@ -153,6 +153,21 @@ fn the_row_under_the_pages_and_the_chapters_beside_them_take_clicks() {
     assert_eq!(rig.pages().page(), 4);
     rig.write("t");
     assert!(!rig.all().contains("On bees"));
+}
+
+#[test]
+fn two_clicks_select_a_word_of_a_paper_once_its_words_are_read() {
+    let mut rig = Rig::with_pictures("paper-word");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.click(20, 4);
+    assert!(rig.pages().words().is_none());
+    rig.click(20, 4);
+    assert!(rig.pages().words().is_none() && rig.pages().selected_text().is_none());
+    rig.settle();
+    let words = rig.pages().selected_text();
+    assert!(words.as_deref().is_some_and(|word| "The first page".contains(word)), "{words:?}");
 }
 
 #[test]

@@ -206,8 +206,12 @@ fn watch(run: &Run, source: &Source, folder: &Path, meanwhile: impl FnOnce(&dyn 
     });
 }
 
-const FIT: Fit =
-    Fit { cells: Size { w: 4, h: 2 }, pixels: Size { w: 32, h: 24 }, image: Size { w: 32, h: 24 } };
+const FIT: Fit = Fit {
+    cells: Size { w: 4, h: 2 },
+    pixels: Size { w: 32, h: 24 },
+    image: Size { w: 32, h: 24 },
+    at: qxtui::Point { x: 0, y: 0 },
+};
 
 /// Whether the frames on the screen are the clock's, but for a busy moment.
 fn keeps_time(run: &Run, shown: &dyn Fn() -> f64) -> bool {
@@ -286,4 +290,47 @@ fn what_is_no_video_is_said_to_be_none() {
     let source = Source { path, format: Format::Matroska };
     let said = run.play(&source, Some(Screen { frames, rate: 25.0 }), &[], &|_| ());
     assert_eq!(said, Err(Failed::Because(UNREADABLE.into())));
+}
+
+#[test]
+fn what_is_laid_over_a_video_shows_while_it_stands_still_too() {
+    let folder = folder("play-laid");
+    let source = dawn(&folder, false);
+    let run = Run::new(Some(FIT), false, 0.0, false);
+    watch(&run, &source, &folder, |shown| {
+        wait_for("it plays", || shown() > 10.0);
+        run.pause(true);
+        thread::sleep(Duration::from_millis(100));
+        let still = shown();
+        let bar = Some(([-40.0, -40.0, 72.0, 64.0], 1.0));
+        let body = Color::rgb(0, 251, 0);
+        run.lay(Laid { of: FIT.pixels, bar, body, ..Laid::default() });
+        wait_for("the bar", || shown() == 251.0);
+        run.lay(Laid { of: FIT.pixels, ..Laid::default() });
+        wait_for("the picture again", || shown() == still);
+        assert!(run.standing().paused);
+    });
+}
+
+#[test]
+fn a_frame_of_the_size_before_is_not_put_while_those_of_a_new_one_are_to_come() {
+    let pictures = Pictures::default();
+    pictures.give_up_waiting();
+    let old = Size::new(2, 2);
+    let (_, mut frames) = pictures.video(old, Pixels::Rgba);
+    let run = Run::new(None, false, 0.0, true);
+    let mut plate = Plate { asked: old, ..Plate::default() };
+    plate.take(&mut vec![255; 16], old);
+    assert!(plate.put(&run, &mut frames));
+
+    let laid = |bar| Laid { of: old, bar: Some(([0.0, 0.0, 2.0, 2.0], bar)), ..Laid::default() };
+    run.lay(laid(0.5));
+    plate.rest(&run, &mut frames);
+    assert!(plate.laid == laid(0.5));
+
+    plate.asked = Size::new(64, 48);
+    frames.resize(plate.asked);
+    run.lay(laid(1.0));
+    plate.rest(&run, &mut frames);
+    assert!(plate.laid == laid(0.5), "it has too few pixels for that");
 }

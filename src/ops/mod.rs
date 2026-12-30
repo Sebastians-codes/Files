@@ -25,7 +25,7 @@ pub use control::{Answer, Control};
 pub use job::run;
 pub use journal::{Unfinished, unfinished};
 pub use rename::{Case, Problem, Renaming, Rule, plan_rename};
-pub use trash::{Trashed, trash_list};
+pub use trash::{Trashed, in_drive_trash, trash_list};
 pub use undo::{History, Record, Step};
 
 /// The folders a job works with. Tests make their own.

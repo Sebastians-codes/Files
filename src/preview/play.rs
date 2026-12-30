@@ -12,9 +12,11 @@ use std::sync::{Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use qxtui::Size;
 use qxtui::terminal::pictures::{Frames, Wait};
 use rustix::io::ioctl_fionread;
 
+use super::blend::{Laid, Pixels};
 use super::kind::Format;
 use super::media::{self, Fit, UNREADABLE};
 use super::tool::{self, Failed};
@@ -131,6 +133,9 @@ struct State {
     patience: Instant,
     parts: [Part; 2],
     fit: Option<Fit>,
+    /// What is laid over its frames, and whether that is new.
+    laid: Laid,
+    relaid: bool,
     /// Of 100.
     volume: i32,
     muted: bool,
@@ -156,6 +161,56 @@ struct Leg {
     number: u32,
     from: f64,
     fit: Option<Fit>,
+}
+
+/// The frame on the screen: as it was decoded, and with what is laid over it.
+#[derive(Default)]
+struct Plate {
+    size: Size,
+    /// Of the frames to come, and of all that are put from now on.
+    asked: Size,
+    frame: Vec<u8>,
+    covered: Vec<u8>,
+    laid: Laid,
+}
+
+impl Plate {
+    /// Takes the next frame, and gives the memory of this one for the one after.
+    fn take(&mut self, next: &mut Vec<u8>, size: Size) {
+        if self.size != size {
+            self.frame = vec![0; next.len()];
+            self.size = size;
+        }
+        std::mem::swap(next, &mut self.frame);
+    }
+
+    /// Puts it on the screen; `false` while there is no memory free for that.
+    fn put(&mut self, run: &Run, frames: &mut Frames) -> bool {
+        let laid = run.state().laid;
+        let stride = self.size.w as usize * 4;
+        let shown = if laid.of == self.size {
+            self.covered.clone_from(&self.frame);
+            laid.paint(&mut Pixels { bytes: &mut self.covered, size: self.size });
+            &self.covered
+        } else {
+            &self.frame
+        };
+        let is_put = frames.put(shown, stride);
+        if is_put {
+            self.laid = laid;
+        }
+        is_put
+    }
+
+    /// While it stands still: here it is noticed when the terminal lost the frame it had, and
+    /// when something else is to lie over it.
+    fn rest(&mut self, run: &Run, frames: &mut Frames) {
+        _ = frames.wait(Duration::ZERO);
+        let laid = run.state().laid;
+        if laid != self.laid && laid.of == self.size && self.asked == self.size {
+            self.put(run, frames);
+        }
+    }
 }
 
 /// What a part does next.
@@ -239,6 +294,8 @@ impl Run {
             patience: Instant::now() + PATIENCE,
             parts: [part(fit.is_some()), part(sound)],
             fit,
+            laid: Laid::default(),
+            relaid: false,
             volume: 100,
             muted: false,
             player: None,
@@ -311,6 +368,13 @@ impl Run {
                 kill(&mut state.parts[VIDEO].decoder);
             }
         });
+    }
+
+    /// Lays something else over its frames from now on, also over the one that stands still.
+    pub fn lay(&self, laid: Laid) {
+        if self.state().laid != laid {
+            self.with(|state| (state.laid, state.relaid) = (laid, true));
+        }
     }
 
     /// `volume` is of 100.
@@ -406,7 +470,7 @@ impl Run {
                 None => state.patience.saturating_duration_since(now),
             };
             state = self.sleep(state, limit.min(REST));
-            if state.since.is_none() {
+            if state.since.is_none() || std::mem::take(&mut state.relaid) {
                 drop(state);
                 idle();
                 state = self.state();
@@ -477,24 +541,24 @@ impl Run {
         Screen { mut frames, rate }: Screen,
         notice: &(dyn Fn(Note) + Sync),
     ) -> Result<(), Failed> {
-        let (mut last, mut seen, mut size) = (None, false, None);
+        let (mut last, mut seen) = (None, false);
+        let mut plate = Plate::default();
         loop {
-            // here it is noticed when the terminal lost the frame it had
-            let Some(leg) = self.leg(VIDEO, last, || _ = frames.wait(Duration::ZERO)) else {
+            let Some(leg) = self.leg(VIDEO, last, || plate.rest(self, &mut frames)) else {
                 return Ok(());
             };
             last = Some(leg.number);
             let Some(fit) = leg.fit else { return Ok(()) };
-            if size.replace(fit.pixels) != Some(fit.pixels) {
-                frames.resize(fit.pixels);
-            }
+            plate.asked = fit.pixels;
+            frames.resize(fit.pixels);
             let mut from = leg.from;
             let count = loop {
-                let count = self.show_leg(source, &mut frames, rate, &leg, fit, from, || {
-                    if !std::mem::replace(&mut seen, true) {
-                        notice(Note::Seen);
-                    }
-                });
+                let count =
+                    self.show_leg(source, &mut frames, &mut plate, rate, &leg, fit, from, || {
+                        if !std::mem::replace(&mut seen, true) {
+                            notice(Note::Seen);
+                        }
+                    });
                 match count {
                     // there is no frame so close to the end
                     Ok(0) if from > 0.0 && self.is_on(VIDEO, leg.number) => {
@@ -527,6 +591,7 @@ impl Run {
         &self,
         source: &Source,
         frames: &mut Frames,
+        plate: &mut Plate,
         rate: f64,
         leg: &Leg,
         fit: Fit,
@@ -535,29 +600,28 @@ impl Run {
     ) -> Result<u32, Failed> {
         let command = media::decoder(source.format, &source.path, None, fit, from, Some(rate));
         let mut out = self.decode(VIDEO, leg.number, command)?;
-        let stride = fit.pixels.w as usize * 4;
-        let mut next = vec![0; stride * fit.pixels.h as usize];
-        let mut shown = next.clone();
+        let mut next = vec![0; fit.pixels.w as usize * 4 * fit.pixels.h as usize];
         let (mut count, mut put, mut unshown) = (0u32, Instant::now(), false);
         while out.read_exact(&mut next).is_ok() {
-            std::mem::swap(&mut next, &mut shown);
             count += 1;
             if count == 1 {
-                self.insist(frames, &shown, stride);
+                plate.take(&mut next, fit.pixels);
+                self.insist(frames, plate);
                 first();
                 self.ready(VIDEO, leg.number);
                 continue;
             }
             let when = from + f64::from(count - 1) / rate;
-            let late = match self.until(VIDEO, leg.number, when, || _ = frames.wait(Duration::ZERO))
-            {
+            let late = match self.until(VIDEO, leg.number, when, || plate.rest(self, frames)) {
                 Next::Due(at) => at - when,
                 Next::GetReady | Next::Leave => return Ok(count),
             };
+            // not before it is due: a pause shows again what is on the screen
+            plate.take(&mut next, fit.pixels);
             // a late frame is left out, but never all of them
             unshown = late > 2.0 / rate && put.elapsed() < Duration::from_millis(100);
             if !unshown {
-                unshown = !frames.put(&shown, stride);
+                unshown = !plate.put(self, frames);
                 put = Instant::now();
             }
             if late > LOST {
@@ -565,7 +629,7 @@ impl Run {
             }
         }
         if unshown {
-            self.insist(frames, &shown, stride);
+            self.insist(frames, plate);
         }
         Ok(count)
     }
@@ -585,8 +649,8 @@ impl Run {
     }
 
     /// Shows a frame that has to get there: the first, and the one that stays.
-    fn insist(&self, frames: &mut Frames, pixels: &[u8], stride: usize) {
-        while !frames.put(pixels, stride) && !self.state().stopped {
+    fn insist(&self, frames: &mut Frames, plate: &mut Plate) {
+        while !plate.put(self, frames) && !self.state().stopped {
             if frames.wait(Duration::from_millis(20)) == Wait::Over {
                 return;
             }

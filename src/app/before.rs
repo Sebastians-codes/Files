@@ -13,6 +13,7 @@ use qxtui::core::{Id, Ui};
 
 use super::halves::Sides;
 use super::model::Listing;
+use super::places::ShelfKind;
 use super::views::{self, Mode, Wanted};
 use super::{Files, Msg};
 use crate::read::State;
@@ -43,6 +44,7 @@ struct Left {
     listing: Listing,
     view: FolderView,
     step: i32,
+    shelf: Option<ShelfKind>,
     note: Option<String>,
     back: bool,
     forward: bool,
@@ -59,6 +61,8 @@ pub struct Seen<'a> {
     pub view: FolderView,
     /// The rows from one line of the list to the next.
     pub step: i32,
+    /// The shelf it is, where it shows no folder.
+    pub shelf: Option<ShelfKind>,
     /// Its disk use, which is then painted in place of the listing.
     pub usage: Option<Id<UsageView>>,
     /// Whether there is a folder to go back to, and one to go forward to.
@@ -97,6 +101,7 @@ impl Files {
                 listing: &left.listing,
                 view: left.view,
                 step: left.step,
+                shelf: left.shelf,
                 usage: left.usage,
                 back: left.back,
                 forward: left.forward,
@@ -109,6 +114,7 @@ impl Files {
             listing: &tab.listing,
             view: tab.view,
             step: self.step_of(tab),
+            shelf: tab.shelf.as_ref().map(|shelf| shelf.kind),
             usage: tab.usage.as_ref().map(|usage| usage.view()),
             back: !tab.back.is_empty(),
             forward: !tab.forward.is_empty(),
@@ -158,6 +164,7 @@ impl Files {
                 listing: seen.listing.clone(),
                 view: seen.view,
                 step: seen.step,
+                shelf: seen.shelf,
                 note: views::note(self.half(right)),
                 back: seen.back,
                 forward: seen.forward,
@@ -234,6 +241,7 @@ impl Files {
 
     pub fn go_over(&mut self, ui: &mut Ui<Self>) {
         let Some(before) = self.before.take() else { return };
+        self.peeks.left();
         if let Some(limit) = before.limit {
             ui.cancel(limit);
         }
@@ -292,12 +300,18 @@ impl Files {
             return None;
         }
         self.tab_mut().across = flow.shape.across as isize;
+        // a line dragged or a smaller window takes no row from sight that was in it
+        let squeezed =
+            self.tab().laid.is_some_and(|(w, h, seen)| seen && (w, h) != (room.w, room.h));
         let listing = self.listing_mut();
         let mut offset = listing.offset;
-        if std::mem::take(&mut listing.reveal) {
+        if std::mem::take(&mut listing.reveal) || squeezed {
             offset = flow.reveal(offset, listing.cursor, room.h);
         }
         listing.scroll_to(&flow, room.h, offset);
+        let seen = flow.sees(listing.offset, listing.cursor, room.h);
+        self.tab_mut().laid = Some((room.w, room.h, seen));
+        let listing = self.listing();
         let shown = flow.shown(listing.offset, room.h);
         // the rows of a search are not the folder's
         if self.tab().find.is_none() {

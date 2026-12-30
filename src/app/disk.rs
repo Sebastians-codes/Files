@@ -109,6 +109,11 @@ impl Files {
     }
 
     pub(super) fn show_usage(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        // what is in an archive takes no room of its own on the disk
+        if super::inside::split(&path).is_some() {
+            ui.toast("Disk use is counted in a folder");
+            return;
+        }
         self.go_to(ui, Spot { path, usage: true });
     }
 
@@ -126,8 +131,7 @@ impl Files {
             return;
         }
         self.go_to(ui, Spot { path: folder.to_owned(), usage: false });
-        // a list that leaves it out would have the cursor on another, which the next key hits;
-        // both changed in one look: news of a half changed one ends the search for the name
+        // a list that leaves it out would have the cursor on another, which the next key hits
         let unfiltered = !std::mem::take(&mut self.listing_mut().look.filter).is_empty();
         if name.as_bytes().starts_with(b".") && !self.hidden {
             self.toggle_hidden(ui);
@@ -267,13 +271,13 @@ impl Files {
         // what played or read beside the list stops, and is shown anew on the way back
         if current.is_some() && self.viewing.is_none() {
             ui.with(self, panes.side, |preview, cx| preview.clear(cx));
-            self.previewing[0] = None;
+            self.previewing = None;
         }
         ui.set_collapsed(panes.folder[right], current.is_some());
         ui.set_collapsed(panes.folder[1 - right], beside.is_some());
-        let side = self.shows.side && current.is_none();
+        let side = self.side && current.is_none();
         ui.set_collapsed(panes.side, !side);
-        if std::mem::replace(&mut self.viewing, current) != current && !self.shows.big {
+        if std::mem::replace(&mut self.viewing, current) != current && self.open.is_none() {
             match current {
                 Some(view) => ui.focus(view),
                 None => ui.focus(self.pane()),

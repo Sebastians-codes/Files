@@ -94,6 +94,10 @@ impl Listing {
         }
     }
 
+    pub fn picked(&self) -> &HashSet<Id> {
+        &self.picked
+    }
+
     pub fn picked_count(&self) -> usize {
         self.picked.len()
     }
@@ -103,6 +107,15 @@ impl Listing {
         let Some(shown) = &self.shown else { return 0 };
         let entries = self.picked.iter().filter_map(|&id| shown.entry(id));
         entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
+    }
+
+    /// Whether there is a folder among [`Listing::targets`].
+    pub fn targets_hold_folder(&self) -> bool {
+        let Some(shown) = &self.shown else { return false };
+        if self.picked.is_empty() {
+            return self.lone_row().and_then(|at| shown.get(at)).is_some_and(|e| e.is_folder());
+        }
+        shown.iter().any(|e| self.picked.contains(&e.id) && e.is_folder())
     }
 
     /// What an action takes: the rows shown as selected, in the order shown.
@@ -139,11 +152,12 @@ impl Listing {
     }
 
     /// Selects nothing until `name` is there, so that no key acts on what the cursor was on
-    /// before: for one asked for by name whose rows are still to come.
+    /// before: for one asked for by name whose rows are still to come. It is on the disk, so a
+    /// reading without it is an old one and it is awaited until the user goes on.
     pub fn await_name(&mut self, name: OsString) {
         self.picked.clear();
         (self.held, self.bare) = (false, true);
-        self.seek(vec![name]);
+        self.seek_made(vec![name]);
     }
 
     fn find_sought(&mut self) {
@@ -565,6 +579,19 @@ mod tests {
         listing.pick_all();
         listing.update(new);
         assert_eq!(listing.targets(), [at.join("b")]);
+    }
+
+    #[test]
+    fn a_name_awaited_outlasts_a_reading_from_before_it_was_there() {
+        let at = made("app-await", &["b"]);
+        let old = read(&at, Look::default());
+        std::fs::write(at.join("c"), "").unwrap();
+        let mut listing = Listing::new(Look::default());
+        listing.await_name("c".into());
+        listing.update(old);
+        assert!(listing.targets().is_empty());
+        listing.update(read(&at, Look::default()));
+        assert_eq!(listing.targets(), [at.join("c")]);
     }
 
     #[test]

@@ -158,6 +158,8 @@ pub struct Pages {
     at: usize,
     /// Where selecting began and where it is: a page, and a place on it in points.
     grip: Option<[(usize, f32, f32); 2]>,
+    /// Where the word is that was asked for before the words were there.
+    word: Option<Point>,
     selecting: bool,
     selection: Option<Range<usize>>,
 }
@@ -188,6 +190,7 @@ impl Pages {
             found: Vec::new(),
             at: 0,
             grip: None,
+            word: None,
             selecting: false,
             selection: None,
         }
@@ -204,7 +207,10 @@ impl Pages {
     /// Takes in its words; what was selected without them is now seen.
     pub fn set_words(&mut self, words: Words) {
         self.words = Some(Arc::new(words));
-        self.select();
+        match self.word.take() {
+            Some(at) => self.select_word(at),
+            None => self.select(),
+        }
     }
 
     pub fn zoom(&self) -> Zoom {
@@ -583,6 +589,7 @@ impl Pages {
             MouseKind::WheelLeft => _ = self.slide(-4),
             MouseKind::WheelRight => _ = self.slide(4),
             MouseKind::Press if event.button == 0 => {
+                self.word = None;
                 let on = self.on_page(event, origin, cell);
                 let from = self.grip.filter(|_| event.shift && self.selection.is_some());
                 self.grip = Some([from.map_or(on, |[from, _]| from), on]);
@@ -603,7 +610,11 @@ impl Pages {
                     self.select();
                 }
             }
-            MouseKind::Release if self.selecting => self.selecting = false,
+            MouseKind::Release if self.selecting => {
+                self.selecting = false;
+                // a click otherwise: one of two, maybe
+                return self.selection.is_some();
+            }
             _ => return false,
         }
         true
@@ -647,14 +658,19 @@ impl Pages {
 
     /// Whether the words of the paper are needed for what was begun with the pointer.
     pub fn needs_words(&self) -> bool {
-        self.words.is_none() && self.grip.is_some_and(|[from, to]| from != to)
+        let is_far = || self.grip.is_some_and(|[from, to]| from != to);
+        self.words.is_none() && (self.word.is_some() || is_far())
     }
 
     /// Selects the word at a point of the widget, as a double click does.
     pub fn select_word(&mut self, at: Point) {
-        let (page, x, y) = self.points_at(at.x as f32 + 0.5, at.y as f32 + 0.5);
-        self.selection = self.words.as_deref().and_then(|words| words.near(page, x, y));
         self.selecting = false;
+        let Some(words) = self.words.as_deref() else {
+            self.word = Some(at);
+            return;
+        };
+        let (page, x, y) = self.points_at(at.x as f32 + 0.5, at.y as f32 + 0.5);
+        self.selection = words.near(page, x, y);
     }
 
     /// Selects everything there is on the page one reads.

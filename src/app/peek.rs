@@ -80,6 +80,10 @@ pub struct Held {
     pub rise: f32,
     /// The folder's own picture, and what it was painted for; the latest asked for.
     pub made: Option<(Look, Picture)>,
+    /// The one before it at another size, while the rows left on the screen still show that.
+    left: Option<(Look, Picture)>,
+    /// It has been painted since the photos were last found.
+    fresh: bool,
     asked: Option<Look>,
     watch: Option<Watch>,
     /// When it was last in view, by [`Peeks::turn`].
@@ -88,9 +92,22 @@ pub struct Held {
 
 impl Held {
     fn bytes(&self) -> usize {
-        let made =
-            self.made.as_ref().map_or(0, |(look, _)| 4 * (look.size.w * look.size.h) as usize);
-        made + self.photos.iter().map(|photo| photo.rgba.len()).sum::<usize>()
+        let own = self.made.iter().chain(&self.left);
+        let own: usize = own.map(|(look, _)| 4 * (look.size.w * look.size.h) as usize).sum();
+        own + self.photos.iter().map(|photo| photo.rgba.len()).sum::<usize>()
+    }
+
+    /// The folder's own picture, the one of this size if there is one.
+    pub fn picture(&self, size: Size) -> Option<&Picture> {
+        let mut all = self.made.iter().chain(&self.left);
+        let fits = all.find(|(look, _)| look.size == size);
+        fits.or(self.made.as_ref()).map(|(_, picture)| picture)
+    }
+
+    /// Whether its picture shows these photos, in the size last asked for.
+    pub fn is_painted(&self) -> bool {
+        let made = self.made.as_ref().map(|(look, _)| look.size);
+        self.fresh && made.is_some() && made == self.asked.map(|look| look.size)
     }
 }
 
@@ -208,6 +225,8 @@ impl Peeks {
                 photos: [].into(),
                 rise: 1.0,
                 made: None,
+                left: None,
+                fresh: false,
                 asked: None,
                 watch: None,
                 seen: 0,
@@ -249,16 +268,32 @@ impl Peeks {
         held.known = held.of == *of;
         held.watch = watch;
         held.photos = photos.into();
-        held.asked = None;
+        (held.asked, held.fresh) = (None, false);
         if held.photos.is_empty() {
-            held.made = None;
+            (held.made, held.left) = (None, None);
         }
         first
     }
 
-    /// The folder, while it has something to show: it may have lost that since it was asked to be
-    /// painted.
-    pub fn with_photos(&mut self, path: &Path) -> Option<&mut Held> {
+    /// Takes in a folder's own picture. With `leaving` rows on the screen, the one of another
+    /// size stays for them.
+    pub fn painted(&mut self, path: &Path, look: Look, picture: Picture, leaving: bool) {
+        // the folder may have lost what it shows since this was asked for
+        let Some(held) = self.with_photos(path) else { return };
+        held.fresh = true;
+        let before = held.made.replace((look, picture));
+        if leaving && before.as_ref().is_some_and(|(before, _)| before.size != look.size) {
+            held.left = before;
+        }
+    }
+
+    /// The rows that were left on the screen are gone.
+    pub fn left(&mut self) {
+        self.held.values_mut().for_each(|held| held.left = None);
+    }
+
+    /// The folder, while it has something to show.
+    fn with_photos(&mut self, path: &Path) -> Option<&mut Held> {
         self.held.get_mut(path).filter(|held| !held.photos.is_empty())
     }
 
@@ -475,7 +510,7 @@ fn far_kind(kind: &[u8]) -> bool {
 }
 
 /// A mount point as the table writes it, with a blank and its like as three octal digits.
-fn unescaped(field: &[u8]) -> Vec<u8> {
+pub(super) fn unescaped(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut rest = field;
     while let Some((&first, after)) = rest.split_first() {
