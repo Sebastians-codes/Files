@@ -93,9 +93,9 @@ impl Package {
     pub fn open(path: &Path) -> Result<Self, Wrong> {
         let zip = Zip::open(File::open(path)?, Limits::default())?;
         let container = text(&zip, "META-INF/container.xml")?;
-        let mut tags = Tags::new(&container);
+        let tags = Tags::new(&container);
         let mut rootfile = None;
-        while let Some(token) = tags.next() {
+        for token in tags {
             if let Token::Open { name, attributes, .. } = token
                 && name == "rootfile"
             {
@@ -111,10 +111,10 @@ impl Package {
         let mut items: HashMap<String, Item> = HashMap::new();
         let mut order = Vec::new();
         let mut ncx = None;
-        let mut tags = Tags::new(&opf);
+        let tags = Tags::new(&opf);
         // the element whose text is wanted
         let mut within = "";
-        while let Some(token) = tags.next() {
+        for token in tags {
             match token {
                 Token::Open { name, attributes, empty } => match name.as_ref() {
                     "title" if title.is_empty() && !empty => within = "title",
@@ -195,8 +195,8 @@ fn text(zip: &Zip, name: &str) -> Result<String, Wrong> {
 /// Whether chapters are encrypted: fonts alone often are, and the book is still readable.
 fn locked(zip: &Zip, spine: &[String]) -> bool {
     let Ok(said) = text(zip, "META-INF/encryption.xml") else { return false };
-    let mut tags = Tags::new(&said);
-    while let Some(token) = tags.next() {
+    let tags = Tags::new(&said);
+    for token in tags {
         if let Token::Open { name, attributes, .. } = token
             && name == "cipherreference"
             && let Some(uri) = attribute(attributes, "URI")
@@ -218,10 +218,10 @@ fn target(from: &str, href: &str) -> Option<String> {
 
 /// EPUB 3: the `nav` element of type `toc`, lists within lists.
 fn read_nav(said: &str, from: &str) -> Vec<(String, usize, String)> {
-    let mut tags = Tags::new(said);
+    let tags = Tags::new(said);
     let (mut out, mut depth, mut is_toc) = (Vec::new(), 0usize, false);
     let mut link: Option<(String, String)> = None;
-    while let Some(token) = tags.next() {
+    for token in tags {
         match token {
             Token::Open { name, attributes, empty } => match name.as_ref() {
                 "nav" => {
@@ -259,10 +259,10 @@ fn read_nav(said: &str, from: &str) -> Vec<(String, usize, String)> {
 
 /// EPUB 2: points within points, each with a label and what it leads to.
 fn read_ncx(said: &str, from: &str) -> Vec<(String, usize, String)> {
-    let mut tags = Tags::new(said);
+    let tags = Tags::new(said);
     let (mut out, mut depth) = (Vec::new(), 0usize);
     let (mut label, mut in_label) = (String::new(), false);
-    while let Some(token) = tags.next() {
+    for token in tags {
         match token {
             Token::Open { name, attributes, .. } => match name.as_ref() {
                 "navpoint" => {
