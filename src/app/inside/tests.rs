@@ -3,9 +3,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 
 use qxtui::core::{App, Ui};
-use qxtui::terminal::Key;
+use qxtui::terminal::{Key, MouseKind};
 
-use super::super::tests::{key, press, until, window};
+use super::super::tests::{at, carry, key, mouse, press, until, window};
 use super::super::{Files, Msg};
 use super::*;
 use crate::settings;
@@ -198,4 +198,51 @@ fn only_what_holds_files_is_looked_into() {
     for name in ["a.gz", "a.txt", "zip"] {
         assert!(!browsable(Path::new(name)), "{name}");
     }
+}
+
+#[test]
+fn what_is_dragged_out_of_an_archive_is_unpacked_and_nothing_is_dropped_into_one() {
+    let (mut ui, mut app, home) = packed("app-inside-drag");
+    inside(&mut ui, &mut app, &home);
+    // onto a folder of the archive: said, and not done
+    let folder = at(&mut ui, &mut app, " d ");
+    let folder = (folder.0 + 1, folder.1);
+    carry(&mut ui, &mut app, "top", folder, false);
+    assert!(ui.screen().row_text(29).contains(ONLY_LOOKED_INTO));
+    mouse(&mut ui, &mut app, MouseKind::Release, folder, false);
+    assert!(app.jobs.is_empty());
+    // onto the folder the archive is in, in the line of where we are: moved by no key
+    let onto = at(&mut ui, &mut app, "box");
+    carry(&mut ui, &mut app, "top", onto, false);
+    assert!(ui.screen().row_text(29).contains("Copy top to box"));
+    mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+    until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/top").exists());
+    assert_eq!(std::fs::read_to_string(home.join("box/top")).unwrap(), "one");
+}
+
+#[test]
+fn an_archive_that_hides_its_names_asks_for_the_passphrase() {
+    let (mut ui, mut app, home) = window("app-inside-sealed");
+    let made = Command::new("7z")
+        .args(["a", "-psecret", "-mhe=on", "box/h.7z", "note"])
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    app.open(&mut ui, home.join("box/h.7z"));
+    until(&mut ui, &mut app, |app| {
+        app.tab().shelf.as_ref().is_some_and(|shelf| shelf.failed.is_some())
+    });
+    for word in ["guess", "secret"] {
+        until(&mut ui, &mut app, |app| app.keys.is_empty());
+        ui.frame(&mut app, &mut Vec::new());
+        for ch in word.chars() {
+            press(&mut ui, &mut app, ch, false);
+        }
+        key(&mut ui, &mut app, Key::Enter);
+    }
+    lists(&mut ui, &mut app, &["note"]);
+    go_to(&mut ui, &mut app, &home.join("box/h.7z/note"));
+    key(&mut ui, &mut app, Key::Space);
+    until(&mut ui, &mut app, |app| app.open.is_some());
 }

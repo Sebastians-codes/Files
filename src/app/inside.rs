@@ -1,6 +1,7 @@
 //! An archive looked into as a folder. Its rows are read from the listing, and nothing in it is
 //! changed: a file is taken out to be opened, and copies are unpacked where they are pasted.
 
+use std::ffi::OsStr;
 use std::io;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,14 @@ const LARGEST: usize = 256 << 20;
 /// The last archive listed, so going about in it does not read it again each time.
 pub type Listed = Arc<Mutex<Option<(PathBuf, SystemTime, u64, Arc<Vec<Member>>)>>>;
 
+/// What is said where something was to go into one.
+pub const ONLY_LOOKED_INTO: &str = "An archive is only looked into";
+
+/// Whether `path` is an archive or lies in one. The disk is asked only where a name says so.
+pub fn within(path: &Path) -> bool {
+    path.ancestors().any(browsable) && split(path).is_some()
+}
+
 pub fn browsable(path: &Path) -> bool {
     let name = path.file_name().unwrap_or_default().to_ascii_lowercase();
     let name = name.as_encoded_bytes();
@@ -44,7 +53,11 @@ pub fn split(path: &Path) -> Option<(&Path, &Path)> {
         .then(|| (archive, path.strip_prefix(archive).unwrap_or(Path::new(""))))
 }
 
-fn members(archive: &Path, listed: &Listed) -> io::Result<Arc<Vec<Member>>> {
+fn members(
+    archive: &Path,
+    listed: &Listed,
+    passphrase: Option<&OsStr>,
+) -> io::Result<Arc<Vec<Member>>> {
     let found = std::fs::metadata(archive)?;
     let (changed, len) = (found.modified()?, found.len());
     let mut last = listed.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -53,19 +66,19 @@ fn members(archive: &Path, listed: &Listed) -> io::Result<Arc<Vec<Member>>> {
     {
         return Ok(members.clone());
     }
-    let members = Arc::new(ops::list_archive(archive, None)?);
+    let members = Arc::new(ops::list_archive(archive, passphrase)?);
     *last = Some((archive.to_owned(), changed, len, members.clone()));
     Ok(members)
 }
 
 /// The rows of the folder `path` in an archive.
-pub fn read(path: &Path, listed: &Listed) -> Loaded {
+pub fn read(path: &Path, listed: &Listed, passphrase: Option<&OsStr>) -> Loaded {
     let mut loaded = Loaded::default();
     let Some((archive, inner)) = split(path) else {
         loaded.failed = Some("it is gone".to_owned());
         return loaded;
     };
-    let members = match members(archive, listed) {
+    let members = match members(archive, listed, passphrase) {
         Ok(members) => members,
         Err(error) => {
             loaded.failed = Some(error.to_string());
@@ -126,14 +139,20 @@ fn fresh(under: &Path) -> io::Result<PathBuf> {
 }
 
 /// Takes the member `name` out into a folder of its own below `under`, to be read only.
-fn take_out(archive: &Path, name: &Path, under: &Path) -> Result<PathBuf, String> {
+fn take_out(
+    archive: &Path,
+    name: &Path,
+    passphrase: Option<&OsStr>,
+    under: &Path,
+) -> Result<PathBuf, String> {
     let said = |error: io::Error| error.to_string();
-    let bytes = ops::read_member(archive, name, None, LARGEST).map_err(|error| {
-        match jobs::is_locked(&error.to_string()) {
-            true => "It is encrypted: copy it out to be asked for the passphrase".to_owned(),
-            false => said(error),
-        }
-    })?;
+    let bytes =
+        ops::read_member(archive, name, passphrase, LARGEST).map_err(
+            |error| match jobs::is_locked(&error.to_string()) {
+                true => "It is encrypted: copy it out to be asked for the passphrase".to_owned(),
+                false => said(error),
+            },
+        )?;
     if bytes.len() >= LARGEST {
         return Err("Too large to open from here: copy it out".to_owned());
     }
@@ -159,7 +178,7 @@ impl Files {
     }
 
     /// The archive shown, and what it calls each of `paths`.
-    fn members_of(&self, paths: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
+    pub(super) fn members_of(&self, paths: &[PathBuf]) -> Option<(PathBuf, Vec<PathBuf>)> {
         let shelf = self.tab().shelf.as_ref()?;
         let (archive, _) = split(self.tab().folder.path())?;
         let names: Vec<PathBuf> =
@@ -183,14 +202,26 @@ impl Files {
     /// Unpacks what was copied out of an archive into `into`.
     pub(super) fn paste_inside(&mut self, ui: &mut Ui<Self>, into: PathBuf) {
         let Some((archive, only)) = self.held_inside.clone() else { return };
-        self.start(ui, Op::Extract { archive, into, only, passphrase: None });
+        self.unpack(ui, archive, only, into);
     }
 
     /// Unpacks what is chosen in an archive into `into`, without holding it.
     pub(super) fn unpack_chosen(&mut self, ui: &mut Ui<Self>, into: PathBuf) {
         if let Some((archive, only)) = self.members_of(&self.listing().targets()) {
-            self.start(ui, Op::Extract { archive, into, only, passphrase: None });
+            self.unpack(ui, archive, only, into);
         }
+    }
+
+    /// Unpacks the members `only` of `archive` into `into`.
+    pub(super) fn unpack(
+        &mut self,
+        ui: &mut Ui<Self>,
+        archive: PathBuf,
+        only: Vec<PathBuf>,
+        into: PathBuf,
+    ) {
+        let passphrase = self.keys.get(&archive).cloned();
+        self.start(ui, Op::Extract { archive, into, only, passphrase });
     }
 
     /// Takes a file out of the archive shown, off the window's thread, and then opens it as
@@ -198,9 +229,10 @@ impl Files {
     pub(super) fn open_member(&mut self, ui: &mut Ui<Self>, path: PathBuf, hands_on: bool) {
         let Some((archive, names)) = self.members_of(std::slice::from_ref(&path)) else { return };
         let under = self.env.cache.join("inside");
+        let passphrase = self.keys.get(&archive).cloned();
         let sender = ui.sender();
         std::thread::spawn(move || {
-            let taken = take_out(&archive, &names[0], &under);
+            let taken = take_out(&archive, &names[0], passphrase.as_deref(), &under);
             sender.post(Msg::TakenOut(taken, hands_on));
         });
     }

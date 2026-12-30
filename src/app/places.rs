@@ -235,11 +235,12 @@ impl Files {
         let (kind, sender) = (shelf.kind, ui.sender());
         let path = self.tabs[at].folder.path().to_owned();
         let listed = self.listed.clone();
+        let key = inside::split(&path).and_then(|(archive, _)| self.keys.get(archive)).cloned();
         std::thread::spawn(move || {
             let loaded = match kind {
                 ShelfKind::Trash => read_trash(&dirs, &desktop.home),
                 ShelfKind::Recent => read_recent(&desktop),
-                ShelfKind::Archive => inside::read(&path, &listed),
+                ShelfKind::Archive => inside::read(&path, &listed, key.as_deref()),
             };
             sender.post(act(Act::Loaded(serial, loaded)));
         });
@@ -261,8 +262,9 @@ impl Files {
         dirs
     }
 
-    fn loaded(&mut self, serial: u64, loaded: Loaded) {
+    fn loaded(&mut self, ui: &mut Ui<Self>, serial: u64, loaded: Loaded) {
         let mut loaded = Some(loaded);
+        let mut sealed = None;
         self.each_half(|app, at| {
             let tab = &mut app.tabs[at];
             let Some(shelf) = &mut tab.shelf else { return };
@@ -274,10 +276,21 @@ impl Files {
             shelf.trashed = loaded.trashed.into_iter().map(|t| (t.file.clone(), t)).collect();
             shelf.recent = loaded.recent.into_iter().collect();
             shelf.members = loaded.members;
+            let locked = loaded.failed.as_deref().is_some_and(super::jobs::is_locked);
+            if locked && let Some((archive, _)) = inside::split(tab.folder.path()) {
+                // asked once, and again after a word that did not open it
+                let wrong = app.keys.remove(archive).is_some();
+                if wrong || shelf.failed.is_none() {
+                    sealed = Some((archive.to_owned(), wrong));
+                }
+            }
             shelf.failed = loaded.failed;
             shelf.loaded = true;
             tab.listing.update(shelf.results.shown(&tab.listing.look));
         });
+        if let Some((archive, wrong)) = sealed {
+            self.ask_names(ui, archive, wrong);
+        }
     }
 
     /// The rows of the current shelf again, in the order now asked for.
@@ -474,7 +487,7 @@ impl Files {
 
     pub(super) fn side(&mut self, ui: &mut Ui<Self>, msg: Act) {
         match msg {
-            Act::Loaded(serial, loaded) => self.loaded(serial, loaded),
+            Act::Loaded(serial, loaded) => self.loaded(ui, serial, loaded),
             Act::Open(path) => self.open(ui, path),
             Act::OpenTab(path) => self.new_tab(ui, path),
             Act::PutBack => {

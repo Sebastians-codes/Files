@@ -130,6 +130,7 @@ choice!(Start {
     Folder = "folder" "A folder",
 });
 choice!(Drag {
+    Disk = "disk" "Move on a disk, copy across",
     Ask = "ask" "Ask",
     Move = "move" "Move",
     Copy = "copy" "Copy",
