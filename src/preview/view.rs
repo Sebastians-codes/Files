@@ -72,6 +72,9 @@ pub enum PreviewEvent {
 pub struct Preview {
     /// Whether the first row says the file's name and what it is.
     pub caption: bool,
+    /// A second line under the name, where the app has something to say of the file. A picture
+    /// then stands right under it.
+    pub detail: Option<fn(&Facts) -> String>,
     /// Whether a video or a sound begins by itself.
     pub plays: bool,
     /// Whether the arrows ask for the next file; else they go through a long one.
@@ -162,6 +165,7 @@ impl Preview {
     pub fn new(types: Types, thumbs: Thumbs) -> Self {
         Self {
             caption: true,
+            detail: None,
             plays: true,
             steps: true,
             types,
@@ -780,12 +784,18 @@ impl Preview {
         if x + width::of_text(&content).min(8) <= right {
             canvas.text_fit(x, 0, right - x, &content, dim);
         }
+        if canvas.height() >= SPACIOUS
+            && let (Some(detail), Some(facts)) = (self.detail, &self.facts)
+        {
+            canvas.text_fit(1, 1, canvas.width() - 2, &detail(facts), dim);
+        }
     }
 
     /// Where the content goes in a preview of this size, and the row of what is under it.
     fn areas(&self, size: Size) -> Areas {
-        let spacious = size.h >= 12;
-        let top = if self.caption { 1 + i32::from(spacious) } else { 0 };
+        let spacious = size.h >= SPACIOUS;
+        let detailed = spacious && self.detail.is_some();
+        let top = if self.caption { 1 + i32::from(spacious) + i32::from(detailed) } else { 0 };
         let bar = matches!(&self.content, Content::Media(stage) if stage.has_bar());
         let foot = (self.find.is_some() || bar) && size.h > top + 2;
         // what plays keeps a free row over its bar, as it has one under the caption
@@ -796,6 +806,9 @@ impl Preview {
         }
     }
 }
+
+/// From this height on the caption has a gap under it, and its second line.
+const SPACIOUS: i32 = 12;
 
 struct Areas {
     content: Rect,
@@ -867,6 +880,7 @@ where
             Content::Prose(prose) => prose.paint(canvas, area, bg),
             Content::Media(stage) => {
                 let graphics = cx.graphics();
+                stage.top = self.caption && self.detail.is_some();
                 stage.paint(canvas, area, graphics.colors, graphics.cell);
                 if let Some(y) = foot {
                     stage.paint_bar(canvas, y, self.volume, self.muted);
