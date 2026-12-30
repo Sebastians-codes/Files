@@ -477,3 +477,49 @@ fn row_at(items: &[Item], y: i32) -> Option<(usize, i32)> {
     }
     None
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_edges_of_a_bookmark_are_between_it_and_the_next() {
+        let place = |role| Item::Place {
+            name: String::new(),
+            path: PathBuf::new(),
+            sign: Sign::Folder,
+            letter: "",
+            tint: Color::DEFAULT,
+            full: None,
+            role,
+        };
+        let mark = |address: &str| place(Role::Mark(address.to_owned()));
+        let items = [
+            place(Role::Folder),
+            Item::Gap,
+            Item::Head("BOOKMARKS"),
+            mark("a"),
+            mark("b"),
+            Item::Gap,
+        ];
+        let slot = |y, part, moving| slot_at(&items, y, part, moving);
+        let before = |under, before: Option<&str>| {
+            Some(Slot { under, before: before.map(str::to_owned) })
+        };
+        // the heading, and the blank row under the last
+        assert_eq!(slot(2, None, None), before(2, Some("a")));
+        assert_eq!(slot(5, None, None), before(4, None));
+        // a folder: the edges of a row are beside it, its middle is into it
+        assert_eq!(slot(4, Some(0.1), None), before(3, Some("b")));
+        assert_eq!(slot(4, Some(0.5), None), None);
+        assert_eq!(slot(4, Some(0.9), None), before(4, None));
+        assert_eq!(slot(4, None, None), None);
+        // a bookmark: by the half, or by the way it is going
+        assert_eq!(slot(4, Some(0.4), Some("a")), before(3, Some("b")));
+        assert_eq!(slot(4, None, Some("a")), before(4, None));
+        assert_eq!(slot(3, None, Some("b")), before(2, Some("a")));
+        // the places above are not bookmarks
+        assert_eq!(slot(0, None, None), None);
+        assert_eq!(slot(1, None, Some("a")), None);
+    }
+}

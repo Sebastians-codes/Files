@@ -3435,6 +3435,49 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn folders_are_dragged_into_the_sidebar_and_bookmarks_up_and_down_it() {
+        let (mut ui, mut app, home) = carrying("app-carry-marks");
+        for name in ["tools", "more"] {
+            std::fs::create_dir(home.join(name)).unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 5);
+        app.mark(&mut ui, &home.join("tools"));
+        app.changed(&mut ui);
+        let kept = |app: &Files| -> Vec<String> {
+            let name = |path: PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+            app.marks.iter().filter_map(|mark| mark.path()).map(name).collect()
+        };
+        let head = at(&mut ui, &mut app, "BOOKMARKS");
+        carry(&mut ui, &mut app, "box", head, false);
+        assert!(ui.screen().row_text(29).contains("Add box to the sidebar"));
+        mouse(&mut ui, &mut app, MouseKind::Release, head, false);
+        assert_eq!(kept(&app), ["box", "tools"]);
+        assert!(home.join("box").is_dir() && app.jobs.is_empty(), "nothing moves");
+
+        // the blank row under the last one
+        let last = (head.0, head.1 + 3);
+        carry(&mut ui, &mut app, "more", last, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, last, false);
+        assert_eq!(kept(&app), ["box", "tools", "more"]);
+
+        // a file is nothing to keep there
+        carry(&mut ui, &mut app, "note", head, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, head, false);
+        assert_eq!(kept(&app).len(), 3);
+
+        // a bookmark takes the place of the one it is let go on
+        let (first, third) = ((head.0 + 4, head.1 + 1), (head.0 + 4, head.1 + 3));
+        mouse(&mut ui, &mut app, MouseKind::Press, third, false);
+        mouse(&mut ui, &mut app, MouseKind::Motion, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, first, false);
+        assert_eq!(kept(&app), ["more", "box", "tools"]);
+        assert_eq!(app.tab().folder.path(), home, "a drag is no click");
+        mouse(&mut ui, &mut app, MouseKind::Press, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, first, false);
+        assert_eq!(app.tab().folder.path(), home.join("more"));
+    }
+
+    #[test]
     fn nothing_is_dragged_out_of_a_drives_trash() {
         let (mut ui, mut app, home) = carrying("app-carry-drive-trash");
         let uid = rustix::process::getuid().as_raw();
