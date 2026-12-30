@@ -983,7 +983,7 @@ fn first_places(env: &Env) -> Vec<Item> {
     let home = env.desktop.home.clone();
     vec![
         Item::Head("PLACES"),
-        place("Home".to_owned(), home, (Sign::Folder, "⌂", theme.accent)),
+        place("Home".to_owned(), home, (Sign::Home, "⌂", theme.accent)),
         trash_place(&env.ops.data),
     ]
 }
@@ -1002,12 +1002,12 @@ fn trash_place(data: &Path) -> Item {
 /// How the user's own folders look beside the folder and in its list; `None` for the plain ones.
 fn place_look(kind: PlaceKind, theme: &Theme) -> Option<PlaceLook> {
     Some(match kind {
-        PlaceKind::Home => (Sign::Folder, "⌂", theme.accent),
-        PlaceKind::Documents => (Sign::File, "≡", theme.text),
-        PlaceKind::Downloads => (Sign::ArrowDown, "↓", theme.success),
-        PlaceKind::Pictures => (Sign::Folder, "▨", theme.success),
-        PlaceKind::Music => (Sign::Bell, "♪", theme.warning),
-        PlaceKind::Videos => (Sign::Play, "▶", theme.danger),
+        PlaceKind::Home => (Sign::Home, "⌂", theme.accent),
+        PlaceKind::Documents => (Sign::Text, "≡", theme.text),
+        PlaceKind::Downloads => (Sign::Download, "↓", theme.success),
+        PlaceKind::Pictures => (Sign::Picture, "▨", theme.success),
+        PlaceKind::Music => (Sign::Music, "♪", theme.warning),
+        PlaceKind::Videos => (Sign::Film, "▶", theme.danger),
         _ => return None,
     })
 }

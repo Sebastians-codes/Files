@@ -79,12 +79,16 @@ impl Kind {
     pub fn sign(self) -> Sign {
         match self {
             Kind::Folder => Sign::Folder,
-            Kind::Video => Sign::Play,
-            Kind::Archive => Sign::Save,
-            Kind::Code => Sign::Terminal,
+            Kind::Picture => Sign::Picture,
+            Kind::Video => Sign::Film,
+            Kind::Sound => Sign::Music,
+            Kind::Archive => Sign::Archive,
+            Kind::Code => Sign::Code,
+            Kind::Pdf => Sign::Pdf,
+            Kind::Text => Sign::Text,
             Kind::Settings => Sign::Settings,
             Kind::Broken => Sign::Warning,
-            _ => Sign::File,
+            Kind::File | Kind::Special => Sign::File,
         }
     }
 
