@@ -1,7 +1,7 @@
 //! Recently used files, in the desktop's own list (`recently-used.xbel`), shared
 //! with file choosers and other programs. What we don't change stays byte for byte.
 
-use super::{Dirs, read_or_empty, replace, uri};
+use super::{Dirs, lock, read_or_empty, replace, replace_with, uri};
 use std::io;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -39,6 +39,7 @@ pub fn add(
     exec: &str,
     now: SystemTime,
 ) -> io::Result<()> {
+    let _held = lock(&file(dirs))?;
     let text = read(dirs)?;
     let address = uri::from_path(path);
     let stamp = format_time(now);
@@ -52,6 +53,7 @@ pub fn add(
             set_attribute(&mut tag, "modified", &stamp);
             set_attribute(&mut tag, "visited", &stamp);
             entry.replace_range(..tag_end, &tag);
+            used_by(&mut entry, app, exec, &stamp);
             format!("{}{entry}{}", &text[..range.start], &text[range.end..])
         }
         None => {
@@ -64,20 +66,51 @@ pub fn add(
                  \x20     <metadata owner=\"http://freedesktop.org\">\n\
                  \x20       <mime:mime-type type=\"{mime}\"/>\n\
                  \x20       <bookmark:applications>\n\
-                 \x20         <bookmark:application name=\"{app}\" exec=\"{exec}\" modified=\"{stamp}\" count=\"1\"/>\n\
+                 \x20         {used}\n\
                  \x20       </bookmark:applications>\n\
                  \x20     </metadata>\n\
                  \x20   </info>\n\
                  \x20 </bookmark>\n",
                 href = escape(&address),
                 mime = escape(mime),
-                app = escape(app),
-                exec = escape(exec),
+                used = application(app, exec, &stamp),
             );
             format!("{}{entry}{}", &text[..close], &text[close..])
         }
     };
-    replace(&file(dirs), new.as_bytes())
+    // it tells what the user has been at: made for their eyes only
+    replace_with(&file(dirs), new.as_bytes(), 0o600)
+}
+
+fn application(app: &str, exec: &str, stamp: &str) -> String {
+    format!(
+        "<bookmark:application name=\"{}\" exec=\"{}\" modified=\"{stamp}\" count=\"1\"/>",
+        escape(app),
+        escape(exec)
+    )
+}
+
+/// Notes in an entry that was there that `app` used it: once more, or for the first
+/// time.
+fn used_by(entry: &mut String, app: &str, exec: &str, stamp: &str) {
+    const OPEN: &str = "<bookmark:application ";
+    let mut at = 0;
+    while let Some(found) = entry[at..].find(OPEN) {
+        let start = at + found;
+        let end = entry[start..].find('>').map_or(entry.len(), |i| start + i + 1);
+        let mut tag = entry[start..end].to_string();
+        if attribute(&tag, "name").as_deref() == Some(app) {
+            let count = attribute(&tag, "count").and_then(|c| c.parse::<u32>().ok());
+            set_attribute(&mut tag, "count", &count.unwrap_or(1).saturating_add(1).to_string());
+            set_attribute(&mut tag, "modified", stamp);
+            entry.replace_range(start..end, &tag);
+            return;
+        }
+        at = end;
+    }
+    if let Some(close) = entry.find("</bookmark:applications>") {
+        entry.insert_str(close, &(application(app, exec, stamp) + "\n        "));
+    }
 }
 
 /// Takes `address` off the list; the file itself is left alone.
@@ -91,6 +124,7 @@ pub fn clear(dirs: &Dirs) -> io::Result<()> {
 }
 
 fn drop_entries(dirs: &Dirs, gone: impl Fn(&Recent) -> bool) -> io::Result<()> {
+    let _held = lock(&file(dirs))?;
     let text = read(dirs)?;
     let mut new = String::with_capacity(text.len());
     let mut kept_from = 0;
@@ -295,6 +329,36 @@ mod tests {
     }
 
     #[test]
+    fn files_noted_at_once_are_all_kept() {
+        let f = Folder::new();
+        let dirs = f.dirs();
+        std::thread::scope(|s| {
+            for i in 0..8 {
+                let dirs = &dirs;
+                s.spawn(move || {
+                    let path = PathBuf::from(format!("/{i}"));
+                    add(dirs, &path, "text/plain", "a", "a %u", SystemTime::now()).unwrap();
+                });
+            }
+        });
+        assert_eq!(load(&dirs).unwrap().len(), 8);
+    }
+
+    #[test]
+    fn each_program_that_used_a_file_is_noted() {
+        let f = Folder::new();
+        let dirs = f.dirs();
+        for app in ["one", "two", "one"] {
+            add(&dirs, Path::new("/a"), "text/plain", app, "x %u", SystemTime::now()).unwrap();
+        }
+        let text = read(&dirs).unwrap();
+        assert_eq!(text.matches("<bookmark:application ").count(), 2);
+        let line = |name: &str| text.lines().find(|l| l.contains(name)).unwrap().to_string();
+        assert!(line("name=\"one\"").contains("count=\"2\""));
+        assert!(line("name=\"two\"").contains("count=\"1\""));
+    }
+
+    #[test]
     fn times_go_there_and_back() {
         for secs in [0, 951_782_400, 1_790_000_000, 4_102_444_799] {
             assert_eq!(parse_time(&format_time(at(secs))), Some(at(secs)));
@@ -317,6 +381,8 @@ mod tests {
         let list = load(&dirs).unwrap();
         assert_eq!(list.len(), 2);
         assert_eq!(list[0].path.as_deref(), Some(odd));
+        use std::os::unix::fs::PermissionsExt;
+        assert_eq!(std::fs::metadata(file(&dirs)).unwrap().permissions().mode() & 0o777, 0o600);
     }
 
     #[test]

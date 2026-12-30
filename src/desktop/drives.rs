@@ -14,6 +14,7 @@ use std::process::{Command, Stdio};
 pub struct Tools {
     pub lsblk: Option<Vec<OsString>>,
     pub udisksctl: Option<Vec<OsString>>,
+    pub eject: Option<Vec<OsString>>,
     /// Runs a program with no terminal to ask on, so a password is asked for by the
     /// desktop's own window and never written over ours.
     pub setsid: Option<PathBuf>,
@@ -22,7 +23,12 @@ pub struct Tools {
 impl Tools {
     pub fn find(dirs: &Dirs) -> Tools {
         let one = |name: &str| dirs.which(name).map(|p| vec![p.into_os_string()]);
-        Tools { lsblk: one("lsblk"), udisksctl: one("udisksctl"), setsid: dirs.which("setsid") }
+        Tools {
+            lsblk: one("lsblk"),
+            udisksctl: one("udisksctl"),
+            eject: one("eject"),
+            setsid: dirs.which("setsid"),
+        }
     }
 }
 
@@ -49,6 +55,8 @@ pub struct Volume {
     pub read_only: bool,
     /// Encrypted and not opened.
     pub locked: bool,
+    /// The encrypted device this was opened from.
+    pub lock: Option<PathBuf>,
 }
 
 /// How much room a file system has.
@@ -135,14 +143,35 @@ pub fn unlock(tools: &Tools, device: &Path, passphrase: &[u8]) -> Result<(), Dri
     udisks(tools, "unlock", device, Some(passphrase))
 }
 
-/// Unmounts all that is on `disk` and powers it down, so it can be pulled out.
+/// Unmounts all that is on `disk`, locks what was opened on it and lets it go: a
+/// disc is thrown out, another disk powered down so it can be pulled out.
 pub fn eject(tools: &Tools, disk: &Path) -> Result<(), DriveError> {
+    let mut locks: Vec<PathBuf> = Vec::new();
     for v in list(tools)? {
-        if v.disk == disk && v.mounted.is_some() {
+        if v.disk != disk {
+            continue;
+        }
+        if v.mounted.is_some() {
             unmount(tools, &v.device)?;
         }
+        if let Some(lock) = v.lock
+            && !locks.contains(&lock)
+        {
+            locks.push(lock);
+        }
     }
-    udisks(tools, "power-off", disk, None)
+    for lock in locks {
+        udisks(tools, "lock", &lock, None)?;
+    }
+    // a disc drive is named so, with a disc that holds files or not
+    let optical = disk.file_name().is_some_and(|n| n.as_encoded_bytes().starts_with(b"sr"));
+    if !optical {
+        return udisks(tools, "power-off", disk, None);
+    }
+    let program = tools.eject.as_ref().ok_or(DriveError::Missing("eject"))?;
+    let out =
+        Command::new(&program[0]).args(&program[1..]).arg(disk).stdin(Stdio::null()).output()?;
+    if out.status.success() { Ok(()) } else { Err(failure(&out.stderr)) }
 }
 
 fn udisks(
@@ -291,9 +320,13 @@ fn volumes(output: &[u8]) -> Vec<Volume> {
         // up through the partition and the lock to the disk
         let mut disk = r;
         let (mut removable, mut usb) = (r.removable, r.usb);
+        let mut lock = None;
         for _ in 0..8 {
             let Some(up) = row(&disk.parent) else { break };
             disk = up;
+            if up.fstype == "crypto_LUKS" {
+                lock = Some(PathBuf::from(OsString::from_vec(up.device.clone())));
+            }
             removable |= up.removable;
             usb |= up.usb;
         }
@@ -323,6 +356,7 @@ fn volumes(output: &[u8]) -> Vec<Volume> {
             disk: path(&disk.device),
             name,
             locked: r.fstype == "crypto_LUKS",
+            lock,
             fstype: r.fstype.clone(),
             size: r.size,
             mounted: (!r.mounted.is_empty()).then(|| path(&r.mounted)),
@@ -383,6 +417,7 @@ mod tests {
         assert_eq!((v[2].name.as_str(), v[2].locked), ("inside", false));
         assert_eq!(v[2].disk, Path::new("/dev/sdb"));
         assert_eq!(v[2].kind, DriveKind::Removable);
+        assert_eq!(v[2].lock.as_deref(), Some(Path::new("/dev/sdb2")));
     }
 
     /// Programs that are a shell script each, run by the shell so that none is
@@ -393,7 +428,35 @@ mod tests {
         let udisks =
             f.write("udisks.sh", format!("echo \"$@\" >> '{}'\n{udisks}\n", log.display()));
         let sh = |script: PathBuf| Some(vec!["/bin/sh".into(), script.into_os_string()]);
-        Tools { lsblk: sh(lsblk), udisksctl: sh(udisks), setsid: None }
+        let eject = f.write("eject.sh", format!("echo eject \"$@\" >> '{}'\n", log.display()));
+        Tools { lsblk: sh(lsblk), udisksctl: sh(udisks), eject: sh(eject), setsid: None }
+    }
+
+    #[test]
+    fn an_opened_lock_is_locked_before_the_power_goes() {
+        let f = Folder::new();
+        let tools = tools(&f, "");
+        let inside = "NAME=\"/dev/mapper/l\" PKNAME=\"/dev/sdb2\" TYPE=\"crypt\" FSTYPE=\"ext4\" MOUNTPOINT=\"/m\"\n";
+        f.write("lsblk.sh", format!("cat <<'END'\n{LIST}{inside}END\n"));
+        eject(&tools, Path::new("/dev/sdb")).unwrap();
+        let log = std::fs::read_to_string(f.0.join("log")).unwrap();
+        let steps: Vec<_> = log.lines().map(|l| l.rsplit_once(" --").unwrap().0).collect();
+        assert_eq!(
+            steps,
+            [
+                "unmount -b /dev/sdb1",
+                "unmount -b /dev/mapper/l",
+                "lock -b /dev/sdb2",
+                "power-off -b /dev/sdb"
+            ]
+        );
+    }
+
+    #[test]
+    fn a_disc_is_thrown_out() {
+        let f = Folder::new();
+        eject(&tools(&f, ""), Path::new("/dev/sr0")).unwrap();
+        assert_eq!(std::fs::read_to_string(f.0.join("log")).unwrap(), "eject /dev/sr0\n");
     }
 
     #[test]
