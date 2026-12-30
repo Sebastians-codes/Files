@@ -8,7 +8,7 @@ use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Drag, DragData, DropEffect, Flags, Offer, View, Widget};
 use qxtui::render::{Style, width};
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::carry;
 use super::paint::{ink, row_colors};
@@ -59,6 +59,8 @@ pub struct Sidebar {
     armed: Option<(String, String, (i32, i32))>,
     /// The row under which what is dragged would be put among the bookmarks.
     line: Option<i32>,
+    /// A folder is carried over the list while there is no bookmark yet.
+    offering: bool,
 }
 
 /// A bookmark of the sidebar being dragged, by its address.
@@ -76,14 +78,14 @@ struct Slot {
 /// The slot a drag over row `y` means. `part` says how far down its cell the pointer is,
 /// where that is known; `moving` is the bookmark dragged, if it is one.
 fn slot_at(items: &[Item], y: i32, part: Option<f32>, moving: Option<&str>) -> Option<Slot> {
-    let mut head = 0;
-    let mut rest = items.iter();
-    loop {
-        match rest.next()? {
-            Item::Head(title) if *title == "BOOKMARKS" => break,
-            item => head += height(item),
-        }
-    }
+    let Some(start) = bookmarks_head(items) else {
+        // none yet: the blank row under the user's own places is where the first goes
+        let at = items.iter().position(|item| matches!(item, Item::Gap))?;
+        let under = rows(&items[..at]);
+        return (y == under && moving.is_none()).then_some(Slot { under, before: None });
+    };
+    let head = rows(&items[..start]);
+    let rest = items[start + 1..].iter();
     let marks: Vec<&str> = rest
         .map_while(|item| match item {
             Item::Place { role: Role::Mark(address), .. } => Some(address.as_str()),
@@ -108,6 +110,10 @@ fn slot_at(items: &[Item], y: i32, part: Option<f32>, moving: Option<&str>) -> O
     };
     let before = marks.get(slot as usize).map(|&address| address.to_owned());
     Some(Slot { under: head + slot, before })
+}
+
+fn bookmarks_head(items: &[Item]) -> Option<usize> {
+    items.iter().position(|item| matches!(item, Item::Head(title) if *title == "BOOKMARKS"))
 }
 
 impl Sidebar {
@@ -209,6 +215,12 @@ impl Widget<Files> for Sidebar {
             }
             y += 1;
         }
+        if self.offering
+            && let Some(at) = cx.app.places.iter().position(|item| matches!(item, Item::Gap))
+        {
+            let y = rows(&cx.app.places[..at]) - self.top;
+            canvas.text(1, y, "BOOKMARKS", ink(theme.dim, theme.panel_bg));
+        }
         // under the row, so that the names stay readable and nothing moves to make room
         if let Some(under) = self.line {
             let y = under - self.top;
@@ -267,6 +279,11 @@ impl Widget<Files> for Sidebar {
         std::mem::replace(&mut self.hover, at) != at || step != 0
     }
 
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        let at = item_at(&cx.app.places, at.y - cx.rect().y + self.top)?;
+        matches!(cx.app.places[at], Item::Place { .. }).then_some(PointerShape::Hand)
+    }
+
     fn menu(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {
         match item_at(&cx.app.places, at.y + self.top).map(|at| &cx.app.places[at]) {
             Some(Item::Place { path, role, .. }) => cx.app.place_menu(path, role),
@@ -310,6 +327,10 @@ impl Widget<Files> for Sidebar {
         }
         let carried = drag.payload().downcast_ref::<carry::Carried>();
         let folders = carried.and_then(|carried| carried.only_folders());
+        let offering = folders.is_some() && bookmarks_head(&cx.app.places).is_none();
+        if std::mem::replace(&mut self.offering, offering) != offering {
+            cx.ui.repaint();
+        }
         if let Some((slot, first)) = slot.zip(folders.and_then(<[_]>::first)) {
             let spot = carry::Spot { into: first.clone(), opens: None, marks: true };
             *cx.app.spot.borrow_mut() = Some(spot);
@@ -339,7 +360,7 @@ impl Widget<Files> for Sidebar {
     }
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
-        (self.over, self.line) = (None, None);
+        (self.over, self.line, self.offering) = (None, None, false);
         cx.ui.repaint();
     }
 
@@ -355,6 +376,7 @@ impl Widget<Files> for Sidebar {
             return cx.app.take_drop(&mut cx.ui, drag, into);
         }
         let slot = self.slot(cx, drag, at);
+        self.offering = false;
         if let Some(marked) = drag.payload().downcast_ref::<Marked>() {
             if let Some(slot) = slot {
                 let address = std::slice::from_ref(&marked.0);

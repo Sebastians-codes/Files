@@ -8,9 +8,10 @@ use qxtui::Size;
 use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, Id, Styled, Ui, View, Widget, WidgetId};
 use qxtui::render::width;
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 use qxtui::widgets::{
-    Container, Label, Segments, SegmentsEvent, TextEvent, TextField, button_width, paint_button,
+    Container, Label, Segments, SegmentsEvent, Strip, TextEvent, TextField, button_width,
+    paint_button,
 };
 
 use super::model::Listing;
@@ -58,8 +59,10 @@ impl Find {
     }
 }
 
-/// The fewest columns the search field keeps.
-const FIELD: i32 = 18;
+/// The columns the search field keeps while the label beside it can give way.
+const FIELD: i32 = 16;
+/// And those it keeps where the words to click leave no more.
+const LEAST: i32 = 8;
 
 /// The row above the folder that a search is typed into.
 #[derive(Clone, Copy)]
@@ -86,14 +89,17 @@ impl Bar {
             TextEvent::Changed(text) => Some(Msg::FindText(text.clone())),
             TextEvent::Submitted(_) => Some(Msg::FindEnter),
         });
-        ui.add(row, Label::new("").width(1));
+        let apart = ui.add(row, Label::new("").width(1));
         let within = ui.add(row, Segments::new(["Names", "Contents"]));
         ui.on(within, |event| match event {
-            SegmentsEvent::Chosen(0) => Some(Msg::FindWithin(Within::Names)),
-            SegmentsEvent::Chosen(_) => Some(Msg::FindWithin(Within::Contents)),
+            SegmentsEvent::Chosen { option, by_key } => {
+                let within = if option == 0 { Within::Names } else { Within::Contents };
+                Some(Msg::FindWithin(within, by_key))
+            }
         });
-        let best = ui.add(row, BestFirst::default());
-        for id in [within.raw(), best.raw()] {
+        let best = ui.add(row, BestFirst { hover: false, field });
+        // only the label is cut: a cell shared out among two would be lost in the rounding
+        for id in [apart.raw(), within.raw(), best.raw()] {
             if let Some(style) = ui.style_mut(id) {
                 style.shrink = 0.0;
             }
@@ -104,9 +110,10 @@ impl Bar {
 }
 
 /// The way back to the best hits first, there once they are sorted by something else.
-#[derive(Default)]
 struct BestFirst {
     hover: bool,
+    /// Gives way to the words where the window has no room for both.
+    field: Id<TextField>,
 }
 
 const BEST: &str = "Best first";
@@ -147,6 +154,14 @@ impl Widget<Files> for BestFirst {
         {
             style.width = wide;
         }
+        // the choice, the column before it and the row's own margins
+        let words = Strip::width(&["Names", "Contents"]) + 1 + Self::wide(cx.app) + 2;
+        let room = Some((cx.ui.size().w - words).clamp(LEAST, FIELD));
+        if cx.ui.style(self.field).is_some_and(|s| s.width != room)
+            && let Some(style) = cx.ui.style_mut(self.field)
+        {
+            style.width = room;
+        }
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
@@ -166,6 +181,12 @@ impl Widget<Files> for BestFirst {
             cx.ui.repaint();
         }
         false
+    }
+
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        let button = 1..1 + button_width(BEST);
+        let shown = cx.app.seen_in_use().listing.look.sort != Sort::Found;
+        (shown && button.contains(&(at.x - cx.rect().x))).then_some(PointerShape::Hand)
     }
 
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, _: qxtui::Point) {
