@@ -786,16 +786,14 @@ impl Files {
             () => return,
         };
         let now = self.here().map(|(path, _)| (path, self.stamp()));
-        // the preview keeps what it has of a path, so a changed file is put away first
         let changed = matches!((&self.previewing[at], &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
         self.previewing[at] = now.clone();
-        if changed || now.is_none() {
-            ui.with(self, pane, |preview, cx| preview.clear(cx));
-        }
-        if let Some((path, _)) = now {
-            ui.with(self, pane, |preview, cx| preview.show(cx, &path));
-        }
+        ui.with(self, pane, |preview, cx| match now {
+            Some((path, _)) if changed && preview.path() == Some(&path) => preview.look_again(cx),
+            Some((path, _)) => preview.show(cx, &path),
+            None => preview.clear(cx),
+        });
     }
 
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
@@ -1989,6 +1987,49 @@ mod tests {
         assert_eq!(side(&mut ui, &app), None);
         key(&mut ui, &mut app, Key::Escape);
         assert_eq!(side(&mut ui, &app), shown);
+    }
+
+    #[test]
+    fn a_file_written_anew_stays_where_it_was_read() {
+        let (mut ui, mut app, home) = window("app-anew");
+        let lines = |word: &str| (1..=200).map(|n| format!("{word} {n}.\n")).collect::<String>();
+        std::fs::write(home.join("note"), lines("old")).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let seen = |ui: &mut Ui<Files>, app: &mut Files, words: &str| {
+            let limit = Instant::now() + Duration::from_secs(5);
+            loop {
+                ui.frame(app, &mut Vec::new());
+                let all: String = (0..30).map(|y| ui.screen().row_text(y)).collect();
+                if all.contains(words) {
+                    return all;
+                }
+                assert!(Instant::now() < limit, "no {words:?} in {all}");
+                std::thread::sleep(Duration::from_millis(2));
+            }
+        };
+        press(&mut ui, &mut app, 'j', false);
+        for side in [true, false] {
+            if side {
+                press(&mut ui, &mut app, 'i', false);
+            } else {
+                key(&mut ui, &mut app, Key::Space);
+            }
+            let (word, next) = if side { ("old", "newer") } else { ("newer", "newest") };
+            seen(&mut ui, &mut app, &format!("{word} 1."));
+            let pane = if side { app.panes.side } else { app.panes.big };
+            let at = ui.rect(pane);
+            let (x, y, px, py) = (at.x + at.w / 2, at.y + at.h / 2, -1, -1);
+            let (kind, button) = (MouseKind::WheelDown, 0);
+            let (shift, ctrl, alt) = (false, false, false);
+            for _ in 0..14 {
+                let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+                ui.dispatch_mouse(&mut app, &event);
+            }
+            seen(&mut ui, &mut app, &format!("{word} 50."));
+            std::fs::write(home.join("note"), lines(next)).unwrap();
+            let all = seen(&mut ui, &mut app, &format!("{next} 50."));
+            assert!(!all.contains(&format!("{next} 1.")), "{all}");
+        }
     }
 
     #[test]

@@ -4,12 +4,16 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
+use std::time::Duration;
 
 use qxtui::core::Cancel;
 use qxtui::text::markdown::Document;
 use qxtui::text::syntax::Language;
 
+use super::contents::Contents;
 use super::kind::{self, Format, HEAD, Kind};
+use super::pdf::{self, Paper};
 use super::prose;
 use super::text::{MOST, Text};
 use super::thumbs::{Edge, Thumb, Thumbs};
@@ -18,6 +22,9 @@ use super::view::{Facts, Types};
 
 /// How much of a long text is shown at once; the rest follows.
 const FIRST: usize = 1 << 20;
+/// How long the pages of a paper wait for its chapters: most have them as soon, and then nothing
+/// moves when the list comes beside the pages.
+const TOGETHER: Duration = Duration::from_millis(60);
 
 pub struct Looked {
     pub facts: Facts,
@@ -37,10 +44,23 @@ pub enum Body {
         format: Format,
         small: Option<Thumb>,
     },
+    Paper {
+        paper: Paper,
+        contents: Option<Contents>,
+        /// Whether its chapters are still to be read.
+        unread: bool,
+        /// The small picture there is of its first page already.
+        small: Option<Thumb>,
+    },
     Nothing(&'static str),
 }
 
-pub fn look(path: &Path, types: &Types, thumbs: &Thumbs) -> Result<Looked, Failed> {
+pub fn look(
+    path: &Path,
+    types: &Types,
+    thumbs: &Thumbs,
+    cancel: &Cancel,
+) -> Result<Looked, Failed> {
     let about = fs::metadata(path)?;
     let mime = types(path);
     let mut facts = Facts {
@@ -79,14 +99,30 @@ pub fn look(path: &Path, types: &Types, thumbs: &Thumbs) -> Result<Looked, Faile
             }
         }
         Kind::Picture(format) | Kind::Video(format) | Kind::Sound(format) => {
-            let small = [Edge::Large, Edge::Normal].into_iter();
-            Body::Media { format, small: small.filter_map(|e| thumbs.cached(path, e)).next() }
+            Body::Media { format, small: small(path, thumbs) }
         }
-        Kind::Pdf | Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => {
-            Body::Nothing("No preview")
+        Kind::Pdf => {
+            let (paper, chapters) = thread::scope(|scope| {
+                let chapters = scope.spawn(|| pdf::contents(path, TOGETHER, cancel));
+                (pdf::read(path, cancel), chapters.join())
+            });
+            let paper = paper?;
+            let pages = counted(paper.pages.len(), "page");
+            facts.content = vec![if paper.goes_on { format!("the first {pages}") } else { pages }];
+            facts.content.extend(paper.title.clone());
+            let unread = matches!(chapters, Ok(Err(Failed::Hindered(_))));
+            // without them it is as good to read
+            let chapters = chapters.ok().and_then(Result::ok).unwrap_or_default();
+            let contents = Contents::new(chapters);
+            Body::Paper { paper, contents, unread, small: small(path, thumbs) }
         }
+        Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => Body::Nothing("No preview"),
     };
     Ok(Looked { facts, body })
+}
+
+fn small(path: &Path, thumbs: &Thumbs) -> Option<Thumb> {
+    [Edge::Large, Edge::Normal].into_iter().find_map(|edge| thumbs.cached(path, edge))
 }
 
 /// All of a long text, or as much of it as is ever shown, and what to say of it.
@@ -106,12 +142,13 @@ pub fn rest(path: &Path, cancel: &Cancel) -> Result<(Text, Vec<String>), Failed>
 }
 
 fn said(text: &Text, whole: bool) -> Vec<String> {
-    let lines = match text.len() {
-        1 => "1 line".to_owned(),
-        many => format!("{many} lines"),
-    };
+    let lines = counted(text.len(), "line");
     let first = if whole { lines } else { format!("the first {lines}") };
     std::iter::once(first).chain(text.encoding.map(str::to_owned)).collect()
+}
+
+fn counted(number: usize, what: &str) -> String {
+    format!("{number} {what}{}", if number == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -129,8 +166,8 @@ mod tests {
 
     fn looked(path: &Path, mime: &'static str) -> Looked {
         let cache = path.parent().unwrap().join("cache");
-        look(path, &(Arc::new(move |_: &Path| mime.to_owned()) as Types), &Thumbs::new(&cache))
-            .unwrap()
+        let types: Types = Arc::new(move |_: &Path| mime.to_owned());
+        look(path, &types, &Thumbs::new(&cache), &Cancel::default()).unwrap()
     }
 
     #[test]
@@ -149,6 +186,42 @@ mod tests {
         let given_up = Cancel::default();
         given_up.cancel();
         assert_eq!(rest(&path, &given_up).err(), Some(Failed::Cancelled));
+    }
+
+    /// A paper whose first page is drawn by a drawing that has ten of the next one, and so on,
+    /// which nobody ever comes to the end of.
+    pub(in super::super) fn endless() -> String {
+        let mut text = "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+            2 0 obj<</Type/Pages/Kids[3 0 R 4 0 R]/Count 2>>endobj\n\
+            3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents 10 0 R\
+            /Resources<</XObject<</X 11 0 R>>>>>>endobj\n\
+            4 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]>>endobj\n\
+            10 0 obj<</Length 4>>stream\n/X Do\nendstream endobj\n"
+            .to_owned();
+        for depth in 11..23 {
+            let ten = "/X Do ".repeat(10);
+            text += &format!(
+                "{depth} 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 300 400]\
+                 /Resources<</XObject<</X {} 0 R>>>>/Length {}>>stream\n{ten}\nendstream endobj\n",
+                depth + 1,
+                ten.len()
+            );
+        }
+        text + "23 0 obj<</Type/XObject/Subtype/Form/BBox[0 0 300 400]/Length 14>>stream\n\
+            0 0 9 9 re f  \nendstream endobj\ntrailer<</Root 1 0 R>>\n%%EOF\n"
+    }
+
+    #[test]
+    fn a_paper_never_waits_long_for_its_chapters() {
+        let path = folder("load-endless").join("endless.pdf");
+        fs::write(&path, endless()).unwrap();
+        let begun = std::time::Instant::now();
+        let Looked { facts, body } = looked(&path, "application/pdf");
+        // far less than what reads them is given
+        assert!(begun.elapsed() < Duration::from_secs(8), "{:?}", begun.elapsed());
+        let Body::Paper { paper, contents, unread, .. } = body else { panic!("a paper") };
+        assert!(unread && contents.is_none());
+        assert_eq!((paper.pages.len(), &facts.content[..]), (2, &["2 pages".to_owned()][..]));
     }
 
     #[test]

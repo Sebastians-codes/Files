@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 
 use qxtui::core::Cancel;
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
+use rustix::process::{Pid, Resource, Rlimit, prlimit};
 
 /// How often a waiting job looks whether it is still wanted.
 pub const LOOK: Duration = Duration::from_millis(20);
@@ -46,12 +47,27 @@ impl From<io::Error> for Failed {
 #[derive(Clone, Copy, Debug)]
 pub struct Limits {
     pub time: Duration,
+    /// What it writes to its output.
     pub bytes: usize,
+    pub memory: u64,
 }
+
+/// The memory for a decoder of pictures and videos: an 8K one takes half of it.
+pub const MEDIA: u64 = 3 << 30;
 
 impl Default for Limits {
     fn default() -> Self {
-        Self { time: Duration::from_secs(20), bytes: 256 << 20 }
+        Self { time: Duration::from_secs(20), bytes: 256 << 20, memory: 1 << 30 }
+    }
+}
+
+/// Lets a program that was just started have no more than `memory` bytes to write to. One that
+/// wants more is told there is none, and ends; it leaves no picture of its memory on the disk.
+pub fn hold(child: &Child, memory: u64) {
+    let most = |most| Rlimit { current: Some(most), maximum: Some(most) };
+    for (what, most) in [(Resource::Data, most(memory)), (Resource::Core, most(0))] {
+        // one that has ended already needs none
+        _ = prlimit(Some(Pid::from_child(child)), what, most);
     }
 }
 
@@ -105,6 +121,7 @@ fn run(
         io::ErrorKind::NotFound => Failed::Missing(program),
         _ => Failed::Hindered(format!("{program}: {error}")),
     })?;
+    hold(&child, limits.memory);
     let mut running = Running(child);
     if let (Some(input), Some(mut into)) = (input, running.0.stdin.take()) {
         // beside the reading: a program may write before it has read all; its end stops this
@@ -176,6 +193,18 @@ mod tests {
         let small = Limits { bytes: 1000, ..Limits::default() };
         assert!(matches!(sh("exec yes", small, &Cancel::default()), Err(Failed::Because(_))));
         assert!(started.elapsed() < Duration::from_secs(10));
+    }
+
+    #[test]
+    fn one_that_wants_too_much_memory_gets_none() {
+        // the limit is there a moment after the program
+        let script = "sleep 0.1; exec dd if=/dev/zero bs=100M count=1 status=none";
+        let run = |memory| {
+            let limits = Limits { memory, ..Limits::default() };
+            sh(script, limits, &Cancel::default()).map(|all| all.len())
+        };
+        assert_eq!(run(200 << 20), Ok(100 << 20));
+        assert_eq!(run(50 << 20), Err(Failed::Because("sh couldn't read it".into())));
     }
 
     #[test]
