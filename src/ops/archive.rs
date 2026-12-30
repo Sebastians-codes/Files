@@ -3,10 +3,12 @@
 //! What comes out is unpacked into a folder of its own first and moved from there like anything
 //! else, so an archive overwrites nothing without a question.
 
+use std::collections::HashSet;
 use std::ffi::{OsStr, OsString};
-use std::fs;
+use std::fs::{self, Permissions};
 use std::io::{self, Read};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::time::Duration;
@@ -52,11 +54,18 @@ fn said(errors: &[u8]) -> io::Error {
 pub fn list_archive(archive: &Path) -> io::Result<Vec<Member>> {
     // an encrypted one would ask for its passphrase on the terminal
     let output =
-        bsdtar().args(["--passphrase", "-", "-tvf"]).arg(archive).output().map_err(missing)?;
+        // owners by number: a name with a space in it would shift every field after it
+        bsdtar()
+            .args(["--passphrase", "-", "--numeric-owner", "-tvf"])
+            .arg(archive)
+            .output()
+            .map_err(missing)?;
     if !output.status.success() {
         return Err(said(&output.stderr));
     }
-    Ok(output.stdout.split(|&b| b == b'\n').filter_map(member).collect())
+    let lines = output.stdout.split(|&b| b == b'\n').filter(|line| !line.is_empty());
+    let unread = || io::Error::other("bsdtar listed something that can't be read");
+    lines.map(|line| member(line).ok_or_else(unread)).collect()
 }
 
 /// `-rw-r--r--  0 user group     12 Dec 30 12:34 a name -> its target`
@@ -75,19 +84,36 @@ fn member(line: &[u8]) -> Option<Member> {
         _ => Kind::Other,
     };
     let mut name = rest.get(1..)?;
-    if kind == Kind::Link
-        && let Some(arrow) = name.windows(4).position(|w| w == b" -> ")
+    // "a -> where it points", and of a second name for a file "b link to a"
+    let tail: Option<&[u8]> = match fields[0].first()? {
+        b'l' => Some(b" -> "),
+        b'h' => Some(b" link to "),
+        _ => None,
+    };
+    if let Some(tail) = tail
+        && let Some(at) = name.windows(tail.len()).position(|w| w == tail)
     {
-        name = &name[..arrow];
+        name = &name[..at];
     }
+    // a device has "1,3" where the size is
+    let len = match fields[0].first()? {
+        b'b' | b'c' => 0,
+        _ => std::str::from_utf8(fields[4]).ok()?.parse().ok()?,
+    };
     Some(Member {
         path: PathBuf::from(OsString::from_vec(unescape(name))),
         kind,
-        len: std::str::from_utf8(fields[4]).ok()?.parse().ok()?,
+        len,
         modified: String::from_utf8_lossy(&[fields[5], fields[6], fields[7]].join(&b' '))
             .into_owned(),
     })
 }
+
+/// The endings `bsdtar` can write: anything else it would quietly make a plain tar.
+const ENDINGS: [&str; 12] = [
+    ".tar", ".tar.gz", ".tgz", ".tar.bz2", ".tbz2", ".tar.xz", ".txz", ".tar.zst", ".tzst", ".zip",
+    ".7z", ".cpio",
+];
 
 /// `bsdtar` writes what can't be shown as `\n` or `\ooo`.
 fn unescape(name: &[u8]) -> Vec<u8> {
@@ -124,8 +150,11 @@ fn unescape(name: &[u8]) -> Vec<u8> {
 /// A member's name as a pattern that means only itself.
 fn literal(name: &Path) -> OsString {
     let mut out = Vec::new();
-    for &byte in name.as_os_str().as_bytes() {
-        if b"*?[\\".contains(&byte) {
+    let bytes = name.as_os_str().as_bytes();
+    for (at, &byte) in bytes.iter().enumerate() {
+        // "^" first and "$" last tie a pattern to the ends of the name
+        let anchor = (byte == b'^' && at == 0) || (byte == b'$' && at + 1 == bytes.len());
+        if anchor || b"*?[\\".contains(&byte) {
             out.push(b'\\');
         }
         out.push(byte);
@@ -202,10 +231,11 @@ impl Job<'_> {
             // never none, or it asks on the terminal
             command.arg("--passphrase").arg(passphrase.unwrap_or(OsStr::new("-")));
             command.arg("-xf").arg(archive).arg("-C").arg(&unpacked);
-            command.args(only.iter().map(|name| literal(name)));
+            // past "--" a member called "-P" is a name, not an option
+            command.arg("--").args(only.iter().map(|name| literal(name)));
             let result = job.helper(command);
             if result.is_err() {
-                let _ = fs::remove_dir_all(&unpacked);
+                discard(&unpacked);
             }
             result
         });
@@ -227,7 +257,7 @@ impl Job<'_> {
                 Ok(())
             });
             self.record.moved_become_created(mark, &unpacked);
-            let _ = fs::remove_dir_all(&unpacked);
+            discard(&unpacked);
         }
         self.progress.items_done += 1;
     }
@@ -241,6 +271,15 @@ impl Job<'_> {
         };
         if let Some(bad) = sources.iter().find(|source| plain_name(source).is_none()) {
             return self.fail(bad, "this can't be put in an archive");
+        }
+        if !ENDINGS.iter().any(|ending| name.as_bytes().ends_with(ending.as_bytes())) {
+            let message = format!("no archive can be made with this ending: {}", ENDINGS.join(" "));
+            return self.fail(archive, message);
+        }
+        // each goes in under its own name, so two of the same would be one
+        let mut names = HashSet::new();
+        if let Some(twice) = sources.iter().find(|source| !names.insert(source.file_name())) {
+            return self.fail(twice, "two of these have the same name");
         }
         let part = passing(parent_of(archive), name);
         let done = self.attempt(archive, |job| {
@@ -266,6 +305,21 @@ impl Job<'_> {
     }
 }
 
+/// Removes the folder an archive was unpacked into, whatever permissions came with it.
+fn discard(folder: &Path) {
+    fn open_up(folder: &Path) {
+        let Ok(meta) = fs::symlink_metadata(folder) else { return };
+        if meta.is_dir() {
+            let _ = fs::set_permissions(folder, Permissions::from_mode(meta.mode() | 0o700));
+            for entry in fs::read_dir(folder).into_iter().flatten().flatten() {
+                open_up(&entry.path());
+            }
+        }
+    }
+    open_up(folder);
+    let _ = fs::remove_dir_all(folder);
+}
+
 /// `photos.tar.gz` without all that says it is an archive.
 fn bare_name(archive: &Path) -> OsString {
     let name = archive.file_stem().unwrap_or(OsStr::new("archive"));
@@ -287,6 +341,14 @@ mod tests {
         assert_eq!(member.path.as_os_str().as_bytes(), "two  spaces\n\u{f6}".as_bytes());
         assert_eq!((member.kind, member.len), (Kind::Link, 0));
         assert_eq!(member.modified, "Dec 30 2025");
+    }
+
+    #[test]
+    fn a_device_and_a_second_name_are_read_too() {
+        let device = member(b"crw-rw-rw-  0 0 0   1,3 Dec 30 12:34 dev/null").unwrap();
+        assert_eq!((device.path, device.len), (PathBuf::from("dev/null"), 0));
+        let second = member(b"hrw-r--r--  0 0 0     0 Dec 30 12:34 b link to a").unwrap();
+        assert_eq!((second.path, second.kind), (PathBuf::from("b"), Kind::File));
     }
 
     #[test]

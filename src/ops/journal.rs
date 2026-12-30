@@ -1,6 +1,7 @@
 //! What a copy or move set out to do, on disk while it runs, so that one cut off by a crash or a
 //! power cut can be taken up again.
 
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -28,10 +29,23 @@ impl Unfinished {
     }
 }
 
+/// Where the job settled on putting one thing.
+pub(super) struct Choice {
+    pub target: PathBuf,
+    /// The folder there is the job's own making, still to be given the original's mode and times.
+    pub made: bool,
+}
+
 /// The note of a running job: locked while it runs, gone when it ends.
 pub(super) struct Journal {
     path: PathBuf,
-    _lock: File,
+    file: File,
+    /// By source: what a job taking this one up does again without asking.
+    choices: HashMap<PathBuf, Choice>,
+    /// The sources of a move that had arrived whole, so that they are gone for that reason.
+    left: HashSet<PathBuf>,
+    /// There is still something to do: it stays when the job ends.
+    pub keep: bool,
 }
 
 impl Journal {
@@ -41,23 +55,73 @@ impl Journal {
         fs::create_dir_all(&folder).ok()?;
         let now = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_nanos();
         let path = folder.join(format!("{now}-{}", std::process::id()));
-        let mut file = OpenOptions::new().write(true).create_new(true).open(&path).ok()?;
+        let mut file = OpenOptions::new().append(true).create_new(true).open(&path).ok()?;
         flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
-        let mut text: Vec<u8> = if moving { b"move\0".to_vec() } else { b"copy\0".to_vec() };
-        for path in std::iter::once(into).chain(sources.iter().map(PathBuf::as_path)) {
-            text.extend_from_slice(path.as_os_str().as_bytes());
+        let count = sources.len().to_string();
+        let mut text = Vec::new();
+        for field in
+            [if moving { "move" } else { "copy" }.as_bytes(), bytes(into), count.as_bytes()]
+                .into_iter()
+                .chain(sources.iter().map(|path| bytes(path)))
+        {
+            text.extend_from_slice(field);
             text.push(0);
         }
         file.write_all(&text).ok()?;
         file.sync_data().ok()?;
-        Some(Journal { path, _lock: file })
+        Some(Journal { path, file, choices: HashMap::new(), left: HashSet::new(), keep: false })
+    }
+
+    /// Takes over the note of a job that was cut off. None when another job has it already.
+    pub fn take(job: &Unfinished) -> Option<Journal> {
+        let file = OpenOptions::new().read(true).append(true).open(&job.journal).ok()?;
+        flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+        let Note { choices, left, .. } = parse(&job.journal)?;
+        Some(Journal { path: job.journal.clone(), file, choices, left, keep: false })
+    }
+
+    pub fn choice(&self, source: &Path) -> Option<&Choice> {
+        self.choices.get(source)
+    }
+
+    /// Notes where `source` goes. Not synced: after a power cut the worst is a question.
+    pub fn note(&mut self, source: &Path, target: &Path, made: bool) {
+        let made = made || self.choice(source).is_some_and(|c| c.made && c.target == target);
+        self.entry(if made { b"N" } else { b"M" }, source, target);
+        self.choices.insert(source.to_owned(), Choice { target: target.to_owned(), made });
+    }
+
+    pub fn has_left(&self, source: &Path) -> bool {
+        self.left.contains(source)
+    }
+
+    /// Notes that all of `source` is over there and it is about to be removed. Without this a
+    /// source that isn't found is one whose drive is away.
+    pub fn leaving(&mut self, source: &Path) {
+        self.entry(b"D", source, Path::new(""));
+        self.left.insert(source.to_owned());
+    }
+
+    fn entry(&mut self, kind: &[u8], source: &Path, target: &Path) {
+        let mut text = Vec::new();
+        for field in [kind, bytes(source), bytes(target)] {
+            text.extend_from_slice(field);
+            text.push(0);
+        }
+        let _ = self.file.write_all(&text);
     }
 }
 
 impl Drop for Journal {
     fn drop(&mut self) {
-        let _ = fs::remove_file(&self.path);
+        if !self.keep {
+            let _ = fs::remove_file(&self.path);
+        }
     }
+}
+
+fn bytes(path: &Path) -> &[u8] {
+    path.as_os_str().as_bytes()
 }
 
 fn folder(dirs: &Dirs) -> PathBuf {
@@ -80,18 +144,46 @@ pub fn unfinished(dirs: &Dirs) -> Vec<Unfinished> {
 fn read(journal: &Path) -> Option<Unfinished> {
     let file = File::open(journal).ok()?;
     flock(&file, FlockOperation::NonBlockingLockExclusive).ok()?;
+    Some(parse(journal)?.job)
+}
+
+/// A journal as read back.
+struct Note {
+    job: Unfinished,
+    choices: HashMap<PathBuf, Choice>,
+    left: HashSet<PathBuf>,
+}
+
+fn parse(journal: &Path) -> Option<Note> {
     let text = fs::read(journal).ok()?;
-    // cut off while it was written itself: nothing was copied yet
-    let mut fields = text.strip_suffix(b"\0")?.split(|&b| b == 0);
+    // what follows the last end of a field was cut off while it was written
+    let whole = &text[..text.iter().rposition(|&b| b == 0)?];
+    let mut fields = whole.split(|&b| b == 0);
+    let path = |field: &[u8]| PathBuf::from(OsString::from_vec(field.to_vec()));
     let moving = match fields.next()? {
         b"move" => true,
         b"copy" => false,
         _ => return None,
     };
-    let mut paths = fields.map(|field| PathBuf::from(OsString::from_vec(field.to_vec())));
-    let into = paths.next()?;
-    let sources = paths.collect();
-    Some(Unfinished { moving, sources, into, journal: journal.to_owned() })
+    let into = path(fields.next()?);
+    let count: usize = std::str::from_utf8(fields.next()?).ok()?.parse().ok()?;
+    let sources: Vec<PathBuf> = fields.by_ref().take(count).map(path).collect();
+    // cut off while it was written itself: nothing was copied yet
+    if sources.len() != count {
+        return None;
+    }
+    let (mut choices, mut left) = (HashMap::new(), HashSet::new());
+    while let (Some(kind), Some(source), Some(target)) =
+        (fields.next(), fields.next(), fields.next())
+    {
+        if kind == b"D" {
+            left.insert(path(source));
+        } else {
+            choices.insert(path(source), Choice { target: path(target), made: kind == b"N" });
+        }
+    }
+    let job = Unfinished { moving, sources, into, journal: journal.to_owned() };
+    Some(Note { job, choices, left })
 }
 
 #[cfg(test)]
@@ -121,9 +213,10 @@ mod tests {
             |_| {},
         );
         fs::remove_file(root.join("into/d/b")).unwrap();
-        let journal = Journal::open(&dirs, true, &sources, &root.join("into")).unwrap();
+        let mut journal = Journal::open(&dirs, true, &sources, &root.join("into")).unwrap();
+        journal.note(&sources[0], &root.join("into/d"), true);
         assert_eq!(unfinished(&dirs), [], "it is running");
-        let Journal { path, _lock } = &journal;
+        let Journal { path, .. } = &journal;
         let text = fs::read(path).unwrap();
         let cut = path.with_file_name(OsStr::new("cut"));
         fs::write(&cut, text).unwrap();

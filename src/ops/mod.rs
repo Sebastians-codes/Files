@@ -83,6 +83,9 @@ pub enum Op {
     },
     /// Out of an archive into `into`: one thing as it is, several in a folder named after the
     /// archive. `only` these members, all when empty.
+    ///
+    /// The passphrase goes to `bsdtar` on its command line, which other users of the machine can
+    /// read while it runs: `bsdtar` takes it no other way without a terminal.
     Extract {
         archive: PathBuf,
         into: PathBuf,

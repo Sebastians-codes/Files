@@ -5,12 +5,13 @@ use std::fs::{self, OpenOptions};
 use std::io::{self, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use rustix::fs::{AtFlags, Mode, OFlags};
+use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags};
+use rustix::io::Errno;
 
-use super::copy::{holds, is_folder, parent_of, plain_name, rename_new};
+use super::copy::{holds, is_folder, mounted, parent_of, plain_name, rename_new};
 use super::job::Job;
 use super::{Dirs, Step};
 
@@ -38,10 +39,9 @@ pub(super) fn user_dirs() -> Dirs {
         .split(|&b| b == b'\n')
         .filter_map(|line| {
             let mut fields = line.split(|&b| b == b' ');
-            let device = fields.next()?;
-            let place = fields.next()?;
-            let real = device.starts_with(b"/dev/") || device.contains(&b':');
-            real.then(|| PathBuf::from(OsString::from_vec(unescape_mount(place))))
+            let (_, place, kind) = (fields.next()?, fields.next()?, fields.next()?);
+            // any of them can hold a trash; looking into an automount would mount it
+            (kind != b"autofs").then(|| PathBuf::from(OsString::from_vec(unescape_mount(place))))
         })
         .collect();
     Dirs { data, mounts }
@@ -87,7 +87,16 @@ pub fn trash_list(dirs: &Dirs) -> Vec<Trashed> {
             let field =
                 |key: &[u8]| text.split(|&b| b == b'\n').find_map(|line| line.strip_prefix(key));
             let Some(path) = field(b"Path=") else { continue };
-            let original = top.join(OsString::from_vec(decode(path)));
+            let path = PathBuf::from(OsString::from_vec(decode(path)));
+            // a drive's trash names places on that drive, and no trash climbs out with `..`
+            let inside = !path.components().any(|c| c == Component::ParentDir)
+                && path.is_absolute() == top.as_os_str().is_empty();
+            let original = if inside {
+                top.join(path)
+            } else {
+                let under = if top.as_os_str().is_empty() { &dirs.data } else { &top };
+                under.join(OsStr::from_bytes(stem))
+            };
             let deleted = field(b"DeletionDate=").unwrap_or_default();
             let deleted = String::from_utf8_lossy(deleted).into_owned();
             items.push(Trashed { file, info, original, deleted });
@@ -119,15 +128,19 @@ impl Job<'_> {
         let parent = parent_of(path);
         let (mut trash, mut top) = (home.clone(), None);
         if device_of(&self.dirs.data)? != fs::metadata(parent)?.dev() {
-            let mount = mount_top(parent)?;
-            if let Some(own) = drive_trash(&mount) {
-                (trash, top) = (own, Some(mount));
+            // only on drives that are listed, so that what goes in is seen again
+            let real = fs::canonicalize(parent)?;
+            let mount = self.dirs.mounts.iter().filter(|top| real.starts_with(top));
+            if let Some(mount) = mount.max_by_key(|top| top.as_os_str().len())
+                && let Some(own) = drive_trash(mount)
+            {
+                (trash, top) = (own, Some(mount.clone()));
             }
         }
         if holds(path, &trash) || holds(&trash.join("files"), path) {
             return Err(io::Error::other("the trash can't go into the trash"));
         }
-        if device != fs::metadata(parent)?.dev() {
+        if device != fs::metadata(parent)?.dev() || mounted(path) {
             return Err(io::Error::other("a mounted drive can't be trashed"));
         }
         let original = match &top {
@@ -143,9 +156,16 @@ impl Job<'_> {
             }
             // the drive has no trash of its own that can be made: carried to the home one
             let mark = self.record.len();
+            // not part of the copy or move that may be making room here
+            let (journal, resuming) = (self.journal.take(), std::mem::take(&mut self.resuming));
             let whole = self.move_item(path, &file);
+            (self.journal, self.resuming) = (journal, resuming);
+            // what did go stays recorded, so it can come back
+            if !whole {
+                return Err(io::Error::other("only part of it went to the trash"));
+            }
             self.record.truncate(mark);
-            if whole { Ok(()) } else { Err(io::Error::other("only part of it went to the trash")) }
+            Ok(())
         });
         if let Err(error) = moved {
             if fs::symlink_metadata(&file).is_err() {
@@ -169,17 +189,29 @@ impl Job<'_> {
         }
     }
 
-    pub(super) fn restore(&mut self, item: &Trashed) {
+    pub(super) fn restore(&mut self, item: &Trashed) -> bool {
         let parent = parent_of(&item.original);
-        if self.attempt(parent, |_| fs::create_dir_all(parent)).is_none() {
-            return;
+        let made = self.attempt(parent, |_| {
+            // a link on a drive must not take what is restored off it
+            if let Some(top) = drive_top(&item.file) {
+                let there = parent.ancestors().find(|folder| folder.exists()).unwrap_or(parent);
+                if !fs::canonicalize(there)?.starts_with(fs::canonicalize(top)?) {
+                    return Err(io::Error::other("its old place leads off the drive"));
+                }
+            }
+            fs::create_dir_all(parent)
+        });
+        if made.is_none() {
+            return false;
         }
         let mark = self.record.len();
-        if self.move_item(&item.file, &item.original) {
+        let whole = self.move_item(&item.file, &item.original);
+        if whole {
             let _ = fs::remove_file(&item.info);
         }
         // taken out of the trash, it is new where it lands: undoing trashes it again
         self.record.moved_become_created(mark, &item.file);
+        whole
     }
 
     pub(super) fn delete_all(&mut self, paths: &[PathBuf]) {
@@ -219,11 +251,12 @@ impl Job<'_> {
         let Some(device) = self.attempt(parent, |_| Ok(fs::metadata(parent)?.dev())) else {
             return false;
         };
-        if meta.dev() != device {
+        if meta.dev() != device || mounted(path) {
             self.fail(path, "a mounted drive is not deleted");
             return false;
         }
-        let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
+        // the folder it is in may be reached through a link; the item itself is never one
+        let flags = OFlags::RDONLY | OFlags::DIRECTORY;
         let Some(parent) =
             self.attempt(parent, |_| Ok(rustix::fs::open(parent, flags, Mode::empty())?))
         else {
@@ -250,7 +283,17 @@ impl Job<'_> {
             }
             // opened through the parent's handle: a link put in its place meanwhile is refused
             let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW;
-            let handle = rustix::fs::openat(parent, name, flags, Mode::empty())?;
+            let handle = match rustix::fs::openat2(
+                parent,
+                name,
+                flags,
+                Mode::empty(),
+                ResolveFlags::NO_XDEV,
+            ) {
+                Err(Errno::XDEV) => return Err(io::Error::other("a mounted drive is not deleted")),
+                Err(Errno::NOSYS) => rustix::fs::openat(parent, name, flags, Mode::empty())?,
+                opened => opened?,
+            };
             if rustix::fs::fstat(&handle)?.st_dev != device {
                 return Err(io::Error::other("a mounted drive is not deleted"));
             }
@@ -289,17 +332,18 @@ fn device_of(path: &Path) -> io::Result<u64> {
     }
 }
 
-/// The highest folder above `folder` still on its drive.
-fn mount_top(folder: &Path) -> io::Result<PathBuf> {
-    let mut top = fs::canonicalize(folder)?;
-    let device = fs::metadata(&top)?.dev();
-    while let Some(parent) = top.parent() {
-        if fs::metadata(parent)?.dev() != device {
-            break;
-        }
-        top = parent.to_owned();
+/// The drive whose trash `file` lies in, when it is not the home trash.
+fn drive_top(file: &Path) -> Option<&Path> {
+    let uid = rustix::process::getuid().as_raw();
+    let trash = file.parent()?.parent()?;
+    let above = trash.parent()?;
+    if trash.file_name()? == OsStr::new(&format!(".Trash-{uid}")) {
+        Some(above)
+    } else if above.file_name()? == ".Trash" && trash.file_name()? == OsStr::new(&uid.to_string()) {
+        above.parent()
+    } else {
+        None
     }
-    Ok(top)
 }
 
 /// The trash on the drive mounted at `top`, if one is there or can be made.
