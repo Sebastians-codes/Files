@@ -65,7 +65,8 @@ fn shows_pictures(ui: &mut Ui<Files>) -> bool {
 }
 
 impl Files {
-    /// A press that a drag may follow: has the letters drawn, which takes longest the first time.
+    /// The pointer is on something it could take: has the letters drawn, which takes longest the
+    /// first time.
     pub(super) fn expect_drag(&mut self, ui: &mut Ui<Self>) {
         let cell = ui.cell_pixels();
         if !shows_pictures(ui) || self.taken.drawn.replace(cell) == Some(cell) {

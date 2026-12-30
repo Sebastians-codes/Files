@@ -474,6 +474,9 @@ impl Pane {
                 }
                 None => {
                     let at = Pane::index(cx.app, rect.w, x, y);
+                    if at.is_some() {
+                        cx.app.expect_drag(&mut cx.ui);
+                    }
                     return std::mem::replace(&mut self.hover, at) != at;
                 }
             },
