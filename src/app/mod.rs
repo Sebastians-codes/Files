@@ -31,10 +31,11 @@ use qxtui::anim::{Easing, Transition};
 use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
-use qxtui::layout::Direction;
 use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
-use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStrip, TabsEvent};
+use qxtui::widgets::{
+    Container, Label, Modal, Prompt, PromptEvent, Split, SplitEvent, TabStrip, TabsEvent,
+};
 
 use crate::desktop::{self, drives, places::PlaceKind};
 use crate::ops;
@@ -50,9 +51,14 @@ use thumbs::Pictures;
 use views::{Column, Mode, Pane};
 
 const SIDEBAR: i32 = 24;
-/// The most a preview takes beside the folder, in cells, and under it, in rows.
+/// The most a preview takes beside the folder, in cells, and under it, in rows, until its line
+/// is dragged.
 const PREVIEW: i32 = 38;
 const BELOW: i32 = 16;
+/// The fewest the folder and the preview keep beside each other, and one above the other; a
+/// window without room for both shows the folder alone.
+const LEAST_BESIDE: (i32, i32) = (24, 20);
+const LEAST_UNDER: (i32, i32) = (5, 6);
 
 /// The widgets that show or hide.
 #[derive(Clone, Copy)]
@@ -60,7 +66,7 @@ struct Panes {
     split: Id<Split>,
     folder: Id<Pane>,
     /// Holds the folder and the preview beside or under it.
-    content: Id<Container>,
+    content: Id<Split>,
     /// The preview beside the folder, and the one that takes the whole window.
     side: Id<Preview>,
     big: Id<Preview>,
@@ -151,6 +157,8 @@ pub enum Msg {
     /// A path typed, and what turned out to be there.
     Went(PathBuf, io::Result<(PathBuf, bool)>),
     Preview(PreviewEvent),
+    /// The line between the folder and the preview was moved.
+    PreviewSized,
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
     OpenSettings,
@@ -726,6 +734,38 @@ impl Files {
         }
     }
 
+    /// Makes the preview `by` cells larger, or smaller.
+    fn resize_preview(&mut self, ui: &mut Ui<Self>, by: i32) {
+        let Panes { content, folder, side, .. } = self.panes;
+        let (folder, side) = (ui.rect(folder), ui.rect(side));
+        let below = self.beside == settings::Preview::Below;
+        let (now, other, least) =
+            if below { (side.h, folder.h, LEAST_UNDER) } else { (side.w, folder.w, LEAST_BESIDE) };
+        // put away, or folded for want of room
+        if !self.shows.side || self.shows.big || now <= 0 {
+            return;
+        }
+        let most = (now + other - least.0).max(least.1);
+        // keys may come faster than frames, so the cells already asked for count
+        let asked = ui.get(content).and_then(Split::held);
+        let now = asked.map_or(now, |cells| cells.clamp(least.1, most));
+        let cells = (now + by).clamp(least.1, most);
+        Split::hold_second(ui, content, if below { BELOW } else { PREVIEW }, Some(cells));
+        self.keep_preview_size(ui);
+    }
+
+    /// Remembers the size the preview's line was given.
+    fn keep_preview_size(&mut self, ui: &mut Ui<Self>) {
+        let cells = ui.get(self.panes.content).and_then(Split::held).unwrap_or(0);
+        let cells = u32::try_from(cells).unwrap_or(0);
+        if self.beside == settings::Preview::Below {
+            self.settings.preview_height = cells;
+        } else {
+            self.settings.preview_width = cells;
+        }
+        self.save();
+    }
+
     fn toggle_side(&mut self, ui: &mut Ui<Self>) {
         let side = !self.shows.side;
         self.set_shows(ui, Shows { side, ..self.shows });
@@ -961,6 +1001,8 @@ impl Files {
                     'u' => self.undo(ui, false),
                     'R' => self.read_again(ui),
                     '.' => self.toggle_hidden(ui),
+                    '>' => self.resize_preview(ui, 2),
+                    '<' => self.resize_preview(ui, -2),
                     '/' | 'f' => self.ask_filter(ui),
                     's' => self.open_find(ui, Within::Names),
                     'S' => self.open_find(ui, Within::Contents),
@@ -1120,6 +1162,7 @@ impl App for Files {
                 self.start(ui, ops::Op::Trash(paths));
             }
             Msg::Preview(event) => self.previewed(ui, event),
+            Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Thumb(of, thumb) => {
                 let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
                 self.pictures.made(of, made);
@@ -1253,18 +1296,22 @@ fn types_by_name(dirs: &desktop::Dirs, db: &MimeDb) -> Types {
     })
 }
 
-/// Puts the preview under the folder or beside it. They get half each, so that a small window
-/// keeps its names; a large one gives the folder the rest.
-fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
+/// Puts the preview under the folder or beside it, at the size its line was left there. Until it
+/// is dragged they get half each, so that a small window keeps its names; a large one gives the
+/// folder the rest.
+fn place_preview(ui: &mut Ui<Files>, panes: Panes, said: &Settings, at: settings::Preview) {
     let below = at == settings::Preview::Below;
-    if let Some(style) = ui.style_mut(panes.content) {
-        style.direction = if below { Direction::Column } else { Direction::Row };
+    let (least, usual, chosen) = if below {
+        (LEAST_UNDER, BELOW, said.preview_height)
+    } else {
+        (LEAST_BESIDE, PREVIEW, said.preview_width)
+    };
+    if let Some(split) = ui.get_mut(panes.content) {
+        (split.min_first, split.min_second) = least;
     }
-    if let Some(style) = ui.style_mut(panes.side) {
-        style.grow = 1.0;
-        (style.max_width, style.max_height) =
-            if below { (None, Some(BELOW)) } else { (Some(PREVIEW), None) };
-    }
+    Split::set_stacked(ui, panes.content, below);
+    let chosen = i32::try_from(chosen).ok().filter(|&cells| cells > 0);
+    Split::hold_second(ui, panes.content, usual, chosen);
 }
 
 /// The window on `home`, without a terminal yet.
@@ -1283,7 +1330,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     ui.add(page, PathBar::default().height(2));
     let bar = find::Bar::new(ui, page);
     let split = ui.add(page, Split::new(0.2).grow(1.0));
-    let (_, content) = Split::panes(ui, split, Sidebar::default(), Container::row());
+    let (_, content) = Split::panes(ui, split, Sidebar::default(), Split::new(0.5));
     let db = MimeDb::default();
     let by_name = types_by_name(&env.desktop, &db);
     let types = types(&env.desktop, &db);
@@ -1292,20 +1339,17 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         preview.detail = Some(detail);
         preview
     };
-    let folder = ui.add(content, Pane::default());
-    let side = ui.add(content, preview());
+    let (folder, side) = Split::panes(ui, content, Pane::default(), preview());
     let big = ui.add(page, preview());
     let panes = Panes { split, content, folder, side, big };
-    for id in [folder.raw(), big.raw()] {
-        if let Some(style) = ui.style_mut(id) {
-            style.grow = 1.0;
-        }
+    if let Some(style) = ui.style_mut(big) {
+        style.grow = 1.0;
     }
-    for id in [folder.raw(), side.raw()] {
-        if let Some(style) = ui.style_mut(id) {
-            style.basis = Some(0.0);
-        }
+    // the sidebar's split sizes it, whatever its two panes would like
+    if let Some(style) = ui.style_mut(content) {
+        style.basis = Some(0.0);
     }
+    ui.on(content, |SplitEvent::Moved(_)| Some(Msg::PreviewSized));
     for id in [side, big] {
         ui.on(id, |event| Some(Msg::Preview(event)));
     }
@@ -1313,7 +1357,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         ui.set_collapsed(id, true);
     }
     let shows = Shows { side: said.preview != settings::Preview::Off, ..Shows::default() };
-    place_preview(ui, panes, said.preview);
+    place_preview(ui, panes, &said, said.preview);
     ui.set_collapsed(side, !shows.side);
     let pictures = Pictures::default();
     let sender = ui.sender();
@@ -1922,6 +1966,80 @@ mod tests {
             ui.frame(&mut app, &mut Vec::new());
             press(&mut ui, &mut app, 'i', false);
         }
+    }
+
+    /// The folder's and the preview's rects once all is laid out.
+    fn pair(ui: &mut Ui<Files>, app: &mut Files) -> (qxtui::Rect, qxtui::Rect) {
+        for _ in 0..3 {
+            ui.frame(app, &mut Vec::new());
+        }
+        (ui.rect(app.panes.folder), ui.rect(app.panes.side))
+    }
+
+    fn drag(ui: &mut Ui<Files>, app: &mut Files, from: (i32, i32), to: (i32, i32)) {
+        for (kind, (x, y)) in
+            [(MouseKind::Press, from), (MouseKind::Motion, to), (MouseKind::Release, to)]
+        {
+            let (px, py, shift, ctrl, alt) = (-1, -1, false, false, false);
+            let event = MouseEvent { x, y, button: 0, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(app, &event);
+            ui.frame(app, &mut Vec::new());
+        }
+    }
+
+    #[test]
+    fn the_preview_keeps_the_size_its_line_was_given_beside_and_under() {
+        let (mut ui, mut app, _) = window("app-resize");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'i', false);
+        let (folder, side) = pair(&mut ui, &mut app);
+        let usual = side.w;
+        assert!(
+            (folder.w - usual).abs() <= 2 && usual <= PREVIEW,
+            "half each: {folder:?} {side:?}"
+        );
+        let line = (folder.right(), folder.y + 2);
+        drag(&mut ui, &mut app, line, (line.0 + 8, line.1));
+        assert_eq!(pair(&mut ui, &mut app).1.w, usual - 8);
+        assert_eq!(app.settings.preview_width, usual as u32 - 8);
+        press(&mut ui, &mut app, '>', false);
+        assert_eq!(pair(&mut ui, &mut app).1.w, usual - 6);
+        press(&mut ui, &mut app, '<', false);
+        press(&mut ui, &mut app, '<', false);
+        assert_eq!(pair(&mut ui, &mut app).1.w, usual - 10);
+
+        let at = settings::OPTIONS.iter().position(|option| option.name == "preview").unwrap();
+        app.set(&mut ui, at, "below");
+        let (folder, side) = pair(&mut ui, &mut app);
+        assert!(side.w == folder.w && side.y == folder.bottom() + 1, "{folder:?} {side:?}");
+        let tall = side.h;
+        press(&mut ui, &mut app, '>', false);
+        assert_eq!(pair(&mut ui, &mut app).1.h, tall + 2);
+        assert_eq!(app.settings.preview_height, tall as u32 + 2);
+        app.set(&mut ui, at, "right");
+        assert_eq!(pair(&mut ui, &mut app).1.w, usual - 10, "each keeps its own");
+
+        // put away, the folder has all of it
+        press(&mut ui, &mut app, 'i', false);
+        let wide = pair(&mut ui, &mut app).0.w;
+        press(&mut ui, &mut app, 'i', false);
+        let (folder, side) = pair(&mut ui, &mut app);
+        assert_eq!((wide, side.w), (folder.w + 1 + side.w, usual - 10));
+
+        // too small for both, it folds away, and comes back
+        ui.resize(50, 30);
+        assert_eq!(pair(&mut ui, &mut app).1.w, 0);
+        ui.resize(100, 30);
+        assert_eq!(pair(&mut ui, &mut app).1.w, usual - 10);
+
+        // two clicks on the line put it back
+        let folder = pair(&mut ui, &mut app).0;
+        let line = (folder.right(), folder.y + 2);
+        for _ in 0..2 {
+            drag(&mut ui, &mut app, line, line);
+        }
+        assert_eq!(pair(&mut ui, &mut app).1.w, usual);
+        assert_eq!(app.settings.preview_width, 0);
     }
 
     #[test]
