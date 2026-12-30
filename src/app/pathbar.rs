@@ -106,14 +106,21 @@ impl Widget<Files> for PathBar {
         }
         self.calm = cx.app.aside.get();
         let tab = cx.app.tab();
+        let parts = parts(tab.folder.path(), cx.app.home());
+        let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
+        let grid = tab.usage.is_none() && cx.app.is_grid();
+        // where the buttons at the right begin
+        let buttons = canvas.width() - if grid { 19 } else { 12 };
         let mut x = 1;
-        x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
-        x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
+        // a narrow bar gives up the two that have keys before the folder's own name
+        if 19 + parts.last().map_or(0, cells) <= buttons {
+            x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
+            x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
+        }
         x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
         x += 2;
         // how the folder shows, at the right
         let usage = tab.usage.is_some();
-        let grid = !usage && cx.app.is_grid();
         let mut right = canvas.width() - 4;
         // from disk use the one way that is not there already is back to the folder
         self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
@@ -126,9 +133,7 @@ impl Widget<Files> for PathBar {
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
             self.chip(canvas, next, "+", Act::Size(1), true);
         }
-        let parts = parts(tab.folder.path(), cx.app.home());
         // the folder itself matters most: drop from the front until the rest fits
-        let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let mut first = 0;
         while first + 1 < parts.len() && x + parts[first..].iter().map(cells).sum::<i32>() > right {
             first += 1;
@@ -137,10 +142,17 @@ impl Widget<Files> for PathBar {
         if first > 0 {
             x = canvas.text(x, 0, "… › ", dim) + x;
         }
-        for (at, (name, path)) in parts.into_iter().enumerate().skip(first) {
+        for (at, (mut name, path)) in parts.into_iter().enumerate().skip(first) {
             if at > first {
                 canvas.text(x, 0, "›", dim);
                 x += 1;
+            }
+            // a name longer than all the room is cut, not drawn over the buttons
+            if x + width::of_text(&name) + 2 > buttons {
+                while !name.is_empty() && x + width::of_text(&name) + 3 > buttons {
+                    name.pop();
+                }
+                name.push('…');
             }
             x = self.chip(canvas, x, &name, Act::Go(path), true);
         }
