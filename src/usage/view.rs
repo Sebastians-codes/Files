@@ -1,17 +1,21 @@
 //! The view: the rings, or tiles of characters where there are no pictures, and the
 //! same folder as a list beside them.
 
+use std::collections::HashMap;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Instant;
+
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Picture, View, Widget};
 use qxtui::render::{Anchor, TextStyle, width};
-use qxtui::terminal::pictures::{Colors, Format, Still};
+use qxtui::terminal::pictures::{Colors, Format};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::text::syntax::TokenKind;
 use qxtui::{Color, Point, Rect, Size};
 
 use super::arcs::{Arc, GATHERED, Piece, lay, under};
-use super::glide::{self, Way};
-use super::paint::{Dial, Window, paint};
+use super::glide::{Change, GROW, LIGHT, Painter, Way};
+use super::paint::{Dial, Slice};
 use super::treemap::squarify;
 
 /// What was done in the view, with pieces named by the keys on the way from the root.
@@ -52,13 +56,25 @@ pub struct UsageView {
     /// Whether pictures can be drawn, and so there is a choice.
     pictures: bool,
     rings: Option<Rings>,
-    /// A glide that the next frame starts, and the one that runs.
+    /// A way through a folder that the next frame starts.
     wanted: Option<Way>,
-    gliding: Option<Picture>,
+    /// The list's rows: pieces of the middle, and [`GATHERED`] for the row that holds the
+    /// smallest until it is opened.
+    rows: Vec<u32>,
+    unfolded: bool,
+    /// The hue each of the largest took, so it keeps it while they are counted.
+    slots: HashMap<u64, usize>,
+    /// When news of the count was last taken.
+    told: Option<Instant>,
+    /// The cell of the view the pointer is on.
+    pointer: Option<Point>,
 }
 
-/// The timer that ends a glide.
-const ARRIVED: u32 = 1;
+/// How many of the largest have a hue of their own.
+const HUES: usize = 6;
+
+/// A share under this is folded away in the list.
+const TINY: f64 = 0.001;
 
 /// Where the parts are, in cells of the view.
 #[derive(Clone, Copy, Debug, Default)]
@@ -71,42 +87,26 @@ struct Places {
 }
 
 struct Rings {
-    /// None while only a glide was painted.
-    picture: Option<Picture>,
-    dial: Dial,
-    /// What it was painted from: the folder, what stands out, where and in what colours.
-    of: (u64, Vec<u32>, Dial, Vec<Color>),
-    ground: Color,
-    dull: Color,
+    video: Picture,
+    painter: Painter,
+    /// What it shows.
+    shown: Vec<Slice>,
+    /// What that was made from: the folder, what stands out, where and in what colours.
+    of: (u64, Vec<u32>, Dial, Colours),
 }
 
 impl Rings {
-    /// A colour for each arc, with the pieces below `lit` standing out from the rest.
-    fn colours(&self, arcs: &[Arc], lit: &[u32]) -> Vec<[u8; 3]> {
-        // what has no arc of its own lies among the smaller ones beside it
-        let hidden = !arcs.iter().any(|a| a.path == lit);
-        let holds = |arc: &Arc| {
-            let parent = arc.path.len() - 1;
-            let beside = lit.len() == arc.path.len() && lit[..parent] == arc.path[..parent];
-            hidden && arc.smaller > 0 && beside
-        };
-        arcs.iter()
-            .map(|arc| {
-                let mut colour = hue(&self.of.3, arc.path[0] as usize, self.dull);
-                if arc.smaller > 0 {
-                    colour = self.dull.mix(self.ground, 0.35);
-                }
-                colour = colour.mix(self.ground, 0.13 * arc.ring as f32);
-                if arc.path.last().is_some_and(|n| n % 2 == 1) && arc.ring > 0 {
-                    colour = colour.mix(self.ground, 0.18);
-                }
-                if !lit.is_empty() && !arc.path.starts_with(lit) && !holds(arc) {
-                    colour = colour.mix(self.ground, 0.22);
-                }
-                [colour.r(), colour.g(), colour.b()]
-            })
-            .collect()
+    fn dial(&self) -> Dial {
+        self.of.2
     }
+}
+
+/// The theme's colours that the pieces take.
+#[derive(Clone, PartialEq)]
+struct Colours {
+    hues: Vec<Color>,
+    ground: Color,
+    dull: Color,
 }
 
 impl UsageView {
@@ -116,7 +116,8 @@ impl UsageView {
         let root = middle.name.clone();
         let (way, version, left, chosen, pointed) = Default::default();
         let follow = false;
-        let (places, blocks, pictures, rings, wanted, gliding) = Default::default();
+        let (places, blocks, pictures, rings, wanted) = Default::default();
+        let (rows, unfolded, slots, told, pointer) = Default::default();
         Self {
             source,
             way,
@@ -133,8 +134,50 @@ impl UsageView {
             pictures,
             rings,
             wanted,
-            gliding,
+            rows,
+            unfolded,
+            slots,
+            told,
+            pointer,
         }
+        .listed()
+    }
+
+    fn listed(mut self) -> Self {
+        self.list_rows();
+        self
+    }
+
+    /// Which pieces have a row, and which hues the largest have.
+    fn list_rows(&mut self) {
+        let total = self.middle.size.max(1) as f64;
+        let tiny = |p: &Piece| p.smaller == 0 && (p.size as f64) < total * TINY;
+        let all = 0..self.middle.below.len() as u32;
+        let fold = !self.unfolded && self.middle.below.iter().filter(|p| tiny(p)).count() > 1;
+        self.rows = all.filter(|&n| !fold || !tiny(&self.middle.below[n as usize])).collect();
+        if fold {
+            self.rows.push(GATHERED);
+        }
+        let mut largest: Vec<&Piece> =
+            self.middle.below.iter().filter(|p| p.smaller == 0).collect();
+        largest.sort_by_key(|p| std::cmp::Reverse(p.size));
+        largest.truncate(HUES);
+        // one that stays among the largest keeps its hue, even as they pass each other
+        self.slots.retain(|key, _| largest.iter().any(|p| p.key == *key));
+        for piece in largest {
+            let free = (0..HUES).find(|n| !self.slots.values().any(|taken| taken == n));
+            if let Some(free) = free {
+                self.slots.entry(piece.key).or_insert(free);
+            }
+        }
+    }
+
+    /// How many pieces the fold's row stands for, and their size.
+    fn folded(&self) -> (usize, u64, u64) {
+        let listed: std::collections::HashSet<u32> = self.rows.iter().copied().collect();
+        let below = self.middle.below.iter().enumerate();
+        let folded = below.filter(|(n, _)| !listed.contains(&(*n as u32)));
+        folded.fold((0, 0, 0), |(n, size, files), (_, p)| (n + 1, size + p.size, files + p.files))
     }
 
     /// A view of a tree that is all there. Its pieces are named by where they are in it.
@@ -156,11 +199,20 @@ impl UsageView {
     /// Takes what the source has now, with `left` folders still to be counted. Where the
     /// folder in the middle is gone, the nearest one above it takes its place.
     pub fn refresh(&mut self, left: u32) {
+        // a few a second are seen, more only flicker and cost
+        if left > 0 && self.told.is_some_and(|told| told.elapsed() < GROW) {
+            return;
+        }
+        self.told = Some(Instant::now());
         self.left = left;
         loop {
             let keys = self.keys(&[]);
             match (self.source)(&keys) {
-                Some(middle) => {
+                Some(mut middle) => {
+                    // while they are counted, the pieces keep their places
+                    if left > 0 {
+                        keep_order(&mut middle, &self.middle);
+                    }
                     let chosen = self.chosen.as_ref().map(|path| {
                         let keys = &self.keys(path)[self.way.len()..];
                         let found = find(&middle, keys);
@@ -184,6 +236,7 @@ impl UsageView {
         self.middle = middle;
         self.version += 1;
         (self.chosen, self.pointed, self.follow) = (chosen, None, true);
+        self.list_rows();
     }
 
     fn keys(&self, path: &[u32]) -> Vec<u64> {
@@ -199,6 +252,10 @@ impl UsageView {
 
     /// Looks at the piece `path` leads to from the folder in the middle, if it has pieces.
     fn enter(&mut self, path: &[u32]) -> Option<UsageEvent> {
+        if path == [GATHERED] {
+            self.unfold();
+            return None;
+        }
         let piece = self.middle.get(path)?;
         if piece.smaller > 0 {
             return None;
@@ -215,10 +272,10 @@ impl UsageView {
         }
         // the glide follows the arc that was taken, if it is one
         let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == path).cloned();
-        let (arcs, colours) = self.glide_from();
+        let slices = self.glide_from();
+        self.start_over();
         self.show(middle, self.chosen.as_ref().map(|_| vec![0]));
-        self.gliding = None;
-        self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: true });
+        self.wanted = taken.map(|arc| Way { slices, arc, inwards: true });
         Some(UsageEvent::Entered(keys))
     }
 
@@ -230,23 +287,92 @@ impl UsageView {
             return Some(UsageEvent::Entered(self.keys(&[])));
         };
         let chosen = middle.below.iter().position(|p| p.key == from);
+        self.start_over();
         self.show(middle, chosen.map(|n| vec![n as u32]));
-        self.gliding = None;
         let came = chosen.map(|n| [n as u32]);
         let taken =
             self.arcs.iter().find(|a| a.smaller == 0 && came.is_some_and(|c| a.path == c)).cloned();
-        let (arcs, colours) = self.glide_from();
-        self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: false });
+        let slices = self.glide_from();
+        self.wanted = taken.map(|arc| Way { slices, arc, inwards: false });
         Some(UsageEvent::Entered(keys))
     }
 
-    /// The layout as it is painted now, for a glide to move.
-    fn glide_from(&self) -> (Vec<Arc>, Vec<[u8; 3]>) {
-        let colours = self.rings.as_ref().map(|r| r.colours(&self.arcs, &[]));
-        (self.arcs.clone(), colours.unwrap_or_default())
+    /// The pieces as they are painted now, for a glide to move.
+    fn glide_from(&self) -> Vec<Slice> {
+        self.rings.as_ref().map_or_else(Vec::new, |r| self.slices(&r.of.3, &[]))
+    }
+
+    /// Another folder: its own rows and hues.
+    fn start_over(&mut self) {
+        (self.unfolded, self.places.first) = (false, 0);
+        self.slots.clear();
+    }
+
+    fn unfold(&mut self) {
+        let first = self.rows.len().saturating_sub(1);
+        self.unfolded = true;
+        self.list_rows();
+        self.chosen = self.rows.get(first).map(|&n| vec![n]);
+        self.follow = true;
+    }
+
+    /// The pieces to paint, with the one `lit` leads to standing out and the way to it lit.
+    fn slices(&self, colours: &Colours, lit: &[u32]) -> Vec<Slice> {
+        let white = Color::rgb(255, 255, 255);
+        // what has no arc of its own lies among the smaller ones beside it
+        let hidden = !self.arcs.iter().any(|a| a.path == lit);
+        self.arcs
+            .iter()
+            .map(|arc| {
+                let mut piece = &self.middle;
+                let mut id = DefaultHasher::new();
+                let mut top = None;
+                for &n in &arc.path {
+                    let below = piece.below.get(n as usize);
+                    below.map_or(u64::MAX, |p| p.key).hash(&mut id);
+                    n.eq(&GATHERED).hash(&mut id);
+                    let Some(below) = below else { break };
+                    top.get_or_insert(below.key);
+                    piece = below;
+                }
+                let slot = top.and_then(|key| self.slots.get(&key)).copied();
+                let mut colour = match slot {
+                    Some(slot) if arc.smaller == 0 => hue(&colours.hues, slot, colours.dull),
+                    _ if arc.smaller > 0 => colours.dull.mix(colours.ground, 0.35),
+                    _ => colours.dull,
+                };
+                colour = colour.mix(colours.ground, 0.13 * arc.ring as f32);
+                if arc.path.last().is_some_and(|n| n % 2 == 1) && arc.ring > 0 {
+                    colour = colour.mix(colours.ground, 0.18);
+                }
+                let parent = arc.path.len() - 1;
+                let holds = hidden
+                    && arc.smaller > 0
+                    && lit.len() == arc.path.len()
+                    && lit[..parent] == arc.path[..parent];
+                let chosen = !lit.is_empty() && (arc.path == lit || holds);
+                if chosen {
+                    colour = colour.mix(white, 0.25);
+                } else if lit.starts_with(&arc.path) {
+                    colour = colour.mix(white, 0.12);
+                } else if !lit.is_empty() && !arc.path.starts_with(lit) {
+                    colour = colour.mix(colours.ground, 0.38);
+                }
+                Slice {
+                    id: id.finish(),
+                    ring: arc.ring,
+                    from: arc.from,
+                    to: arc.to,
+                    colour: [colour.r(), colour.g(), colour.b()],
+                    grow: f32::from(u8::from(chosen)),
+                    edge: f32::from(u8::from(chosen)),
+                }
+            })
+            .collect()
     }
 
     fn switch(&mut self) {
+        self.rings = None;
         self.blocks = !self.blocks;
     }
 
@@ -259,19 +385,30 @@ impl UsageView {
 
     /// The list's row of the piece the keys are on, or of the folder it is in.
     fn row(&self) -> Option<usize> {
-        self.chosen.as_ref().map(|path| path[0] as usize)
+        let top = self.chosen.as_ref()?[0];
+        self.rows.iter().position(|&n| n == top)
     }
 
     /// Moves the keys' place `by` pieces along those beside it.
     fn step(&mut self, by: isize) {
         let Some(mut path) = self.chosen.take() else {
-            self.chosen = (!self.middle.below.is_empty()).then(|| vec![0]);
+            self.chosen = self.rows.first().map(|&n| vec![n]);
             return;
         };
         let last = path.len() - 1;
-        let beside = self.middle.get(&path[..last]).map_or(0, |p| p.below.len());
-        let next = (path[last] as isize).saturating_add(by);
-        path[last] = next.clamp(0, beside.saturating_sub(1) as isize) as u32;
+        let beside = match last {
+            0 => self.rows.len(),
+            _ => self.middle.get(&path[..last]).map_or(0, |p| p.below.len()),
+        };
+        let now = match last {
+            0 => self.rows.iter().position(|&n| n == path[0]).unwrap_or(0),
+            _ => path[last] as usize,
+        };
+        let next = (now as isize).saturating_add(by).clamp(0, beside.saturating_sub(1) as isize);
+        path[last] = match last {
+            0 => self.rows.get(next as usize).copied().unwrap_or(0),
+            _ => next as u32,
+        };
         self.chosen = Some(path);
     }
 
@@ -286,25 +423,52 @@ impl UsageView {
         drawn
     }
 
+    /// What is to be said of the piece `lit` leads to.
+    fn about(&self, lit: &[u32]) -> Option<About> {
+        if lit.is_empty() {
+            return None;
+        }
+        if let Some(a) = self.arcs.iter().find(|a| a.smaller > 0 && a.path == lit) {
+            let name = format!("{} smaller", a.smaller);
+            return Some(About { name, size: a.size, files: a.files, note: None });
+        }
+        if lit == [GATHERED] {
+            let (count, size, files) = self.folded();
+            let name = format!("{count} more");
+            return Some(About { name, size, files, note: None });
+        }
+        let p = self.middle.get(lit)?;
+        Some(About { name: p.name.clone(), size: p.size, files: p.files, note: p.note })
+    }
+
+    fn clicked<A: App>(&mut self, cx: &mut Cx<'_, A, UsageEvent>, path: &[u32]) -> bool {
+        if let Some(done) = self.enter(path) {
+            cx.ui.emit(done);
+        }
+        cx.ui.repaint();
+        true
+    }
+
     /// The way from the middle to what lies at a cell, and at the pixel where one is known.
     fn hit(&self, at: Point, pixel: Option<(f64, f64)>) -> Option<Vec<u32>> {
         let Places { chart, list, first, cell } = self.places;
         if list.contains(at.x, at.y) {
             let row = first + (at.y - list.y) as usize;
-            return (row < self.middle.below.len()).then(|| vec![row as u32]);
+            return self.rows.get(row).map(|&n| vec![n]);
         }
         if !chart.contains(at.x, at.y) {
             return None;
         }
         if let Some(rings) = &self.rings {
+            let dial = rings.dial();
             let (x, y) = pixel.unwrap_or_else(|| {
                 let half = |n: i32| f64::from(n) + 0.5;
                 (half(at.x - chart.x) * f64::from(cell.w), half(at.y - chart.y) * f64::from(cell.h))
             });
-            if rings.dial.in_middle(x, y) {
+            if dial.in_middle(x, y) {
                 return Some(Vec::new());
             }
-            let (ring, turn) = rings.dial.at(x, y)?;
+            let (ring, turn) = dial.at(x, y)?;
             return under(&self.arcs, ring, turn).map(|n| self.arcs[n].path.clone());
         }
         let sizes: Vec<u64> = self.middle.below.iter().map(|p| p.size).collect();
@@ -349,12 +513,43 @@ impl UsageView {
         let left = if chart.w > 0 { chart.w + 3 } else { 0 };
         let list = Rect::new(body.x + left, body.y, body.w - left, body.h);
         let rows = list.h.max(1) as usize;
-        let mut first = self.places.first.min(self.middle.below.len().saturating_sub(rows));
+        let mut first = self.places.first.min(self.rows.len().saturating_sub(rows));
         if self.follow {
             let chosen = self.row().unwrap_or(0);
             first = first.min(chosen).max((chosen + 1).saturating_sub(rows));
         }
         Places { chart, list, first, cell }
+    }
+}
+
+struct About {
+    name: String,
+    size: u64,
+    files: u64,
+    note: Option<&'static str>,
+}
+
+fn share_text(share: f64) -> String {
+    if share > 0.0 && share < TINY {
+        "<0.1 %".to_owned()
+    } else {
+        format!("{:.1} %", share * 100.0)
+    }
+}
+
+fn files_text(files: u64) -> String {
+    format!("{} {}", count_text(files), if files == 1 { "file" } else { "files" })
+}
+
+/// Puts the pieces of `new` where `old` had them; what it did not have comes after.
+fn keep_order(new: &mut Piece, old: &Piece) {
+    let was: HashMap<u64, usize> = old.below.iter().enumerate().map(|(n, p)| (p.key, n)).collect();
+    // the gathered ones stay last
+    new.below.sort_by_key(|p| (p.smaller > 0, was.get(&p.key).copied().unwrap_or(usize::MAX)));
+    for below in &mut new.below {
+        if let Some(&n) = was.get(&below.key) {
+            keep_order(below, &old.below[n]);
+        }
     }
 }
 
@@ -498,38 +693,27 @@ impl<A: App> Widget<A> for UsageView {
         let dial = Dial::fit(chart.w * cell.w, chart.h * cell.h);
         let theme = cx.ui.theme();
         let (hues, ground, dull) = (palette(theme), ground(theme.panel_bg), theme.dim.to_rgb());
+        let colours = Colours { hues, ground, dull };
         let lit = self.lit();
-        let of = (self.version, lit.clone(), dial, hues);
-        if let Some(mut way) = self.wanted.take() {
-            let rings = Rings { picture: None, dial, of, ground, dull };
-            let small = glide::half(dial);
-            let (video, frames) = cx.ui.video(Size::new(small.width, small.height), Format::Rgba);
-            if way.colours.len() != way.arcs.len() {
-                way.colours = rings.colours(&way.arcs, &[]);
-            }
-            glide::run(frames, way, small);
-            cx.ui.after(ARRIVED, glide::LASTS);
-            self.gliding = Some(video);
-            self.rings = Some(rings);
+        let way = self.wanted.take();
+        let of = (self.version, lit.clone(), dial, colours.clone());
+        if way.is_none() && self.rings.as_ref().is_some_and(|r| r.of == of) {
             return;
         }
-        if self.gliding.is_some() {
+        let shown = self.slices(&colours, &lit);
+        let Some(mut rings) = self.rings.take() else {
+            let (video, frames) = cx.ui.video(Size::new(dial.width, dial.height), Format::Rgba);
+            let painter = Painter::start(frames, shown.clone(), dial);
+            self.rings = Some(Rings { video, painter, shown, of });
             return;
-        }
-        if self.rings.as_ref().is_some_and(|r| r.of == of && r.picture.is_some()) {
-            return;
-        }
-        let mut rings = Rings { picture: None, dial, of, ground, dull };
-        let pixels = paint(&self.arcs, &rings.colours(&self.arcs, &lit), dial, Window::WHOLE);
-        let size = Size::new(dial.width, dial.height);
-        rings.picture = Some(cx.ui.picture(Still::pixels(size, Format::Rgba, pixels)));
+        };
+        let change = match way {
+            Some(way) => Change::Zoom(way),
+            None => Change::Over(if rings.of.0 != of.0 { GROW } else { LIGHT }),
+        };
+        rings.painter.show(shown.clone(), dial, change);
+        (rings.shown, rings.of) = (shown, of);
         self.rings = Some(rings);
-    }
-
-    fn tick(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, _cycle: i64) {
-        if key == ARRIVED && self.gliding.take().is_some() {
-            cx.ui.repaint();
-        }
     }
 
     fn paint(&mut self, _cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
@@ -566,10 +750,12 @@ impl<A: App> Widget<A> for UsageView {
         }
         canvas.text_right(0, &sum, plain(dim), right);
 
-        let pointed_top = self.pointed.as_ref().and_then(|p| p.first()).map(|&n| n as usize);
+        let pointed_top = self.pointed.as_ref().and_then(|p| p.first()).copied();
+        let lit = self.lit();
+        let about = self.about(&lit);
         match &self.rings {
             Some(rings) if chart.w > 0 => {
-                let wide = ((rings.dial.middle * 1.7) as i32 / self.places.cell.w).max(4);
+                let wide = ((rings.dial().middle * 1.7) as i32 / self.places.cell.w).max(4);
                 let hole = hole(chart, wide);
                 let below = hole.y + hole.h;
                 let after = hole.x + hole.w;
@@ -579,22 +765,28 @@ impl<A: App> Widget<A> for UsageView {
                     Rect::new(chart.x, hole.y, hole.x - chart.x, hole.h),
                     Rect::new(after, hole.y, chart.x + chart.w - after, hole.h),
                 ] {
-                    let shown = self.gliding.as_ref().or(rings.picture.as_ref());
-                    if let Some(picture) = shown {
-                        canvas.picture(chart, picture.id(), clip, panel);
-                    }
+                    canvas.picture(chart, rings.video.id(), clip, panel);
                 }
-                label(canvas, chart, -1.0, &middle.name, wide, plain(dim));
-                label(canvas, chart, 0.0, &size_text(middle.size), wide, strong(text));
+                // the middle tells of what is pointed at
+                let (name, bytes) = match &about {
+                    Some(a) if self.pointed.is_some() => (&a.name, a.size),
+                    _ => (&middle.name, middle.size),
+                };
+                label(canvas, chart, -1.0, name, wide, plain(dim));
+                label(canvas, chart, 0.0, &size_text(bytes), wide, strong(text));
             }
             _ => {
                 let sizes: Vec<u64> = middle.below.iter().map(|p| p.size).collect();
                 for (n, tile) in squarify(&sizes, chart).into_iter().enumerate() {
                     let piece = &middle.below[n];
-                    let lit = self.lit();
-                    let dim = !lit.is_empty() && lit.first() != Some(&(n as u32));
-                    let hue = hue(&hues, n, dull);
-                    let fill = if dim { hue.mix(ground, 0.22) } else { hue };
+                    let here = lit.first() == Some(&(n as u32));
+                    let slot = self.slots.get(&piece.key).copied();
+                    let hue = slot.map_or(dull, |slot| hue(&hues, slot, dull));
+                    let fill = match () {
+                        () if here => hue.mix(Color::rgb(255, 255, 255), 0.25),
+                        () if !lit.is_empty() => hue.mix(ground, 0.38),
+                        () => hue,
+                    };
                     // a column of the ground between two tiles
                     let tile = Rect::new(tile.x, tile.y, tile.w - 1, tile.h);
                     if tile.w <= 0 || tile.h <= 0 {
@@ -645,40 +837,51 @@ impl<A: App> Widget<A> for UsageView {
         // name, bar, size, share
         let tail = 9 + 7;
         // the largest has the whole bar; the shares are written beside it
-        let largest = middle.below.first().map_or(1, |p| p.size.max(1)) as f64;
-        let bar_wide = if list.w >= 34 { (list.w - 31).min(14) } else { 0 };
+        let largest = middle.below.iter().map(|p| p.size).max().unwrap_or(1).max(1) as f64;
+        let shown = || self.rows.iter().skip(first).take(list.h.max(0) as usize);
+        let piece = |n: u32| middle.below.get(n as usize);
+        // a name that would be cut takes the bar's room
+        let longest = shown().filter_map(|&n| piece(n)).map(|p| columns(&p.name) + 1).max();
+        let bar_wide = (list.w - 3 - tail - longest.unwrap_or(0)).min(14);
+        let bar_wide = if bar_wide < 4 { 0 } else { bar_wide };
         let name_wide = list.w - 2 - tail - bar_wide - 1;
-        for (row, (n, piece)) in
-            middle.below.iter().enumerate().skip(first).take(list.h.max(0) as usize).enumerate()
-        {
+        for (row, &n) in shown().enumerate() {
             let y = list.y + row as i32;
-            let here = self.row() == Some(n) || pointed_top == Some(n);
-            let back = if here { ground.mix(Color::rgb(255, 255, 255), 0.09) } else { panel };
+            let top = self.row().and_then(|row| self.rows.get(row));
+            let here = top == Some(&n) || pointed_top == Some(n);
+            let back = if here { ground.mix(Color::rgb(255, 255, 255), 0.12) } else { panel };
             let on = |fg, bold| TextStyle { fg, bg: back, bold };
             if here {
                 canvas.fill_rect(Rect::new(list.x, y, list.w, 1), back);
             }
-            let hue = hue(&hues, n, dull);
+            let (name, size, hue) = match piece(n) {
+                Some(p) => {
+                    let slot = self.slots.get(&p.key).copied();
+                    let hue = slot.map_or(dull, |slot| hue(&hues, slot, dull));
+                    let name = if p.folder { format!("{}/", p.name) } else { p.name.clone() };
+                    (name, p.size, hue)
+                }
+                None => {
+                    let (count, size, _) = self.folded();
+                    (format!("{} more, each under 0.1 %", count_text(count as u64)), size, dull)
+                }
+            };
             canvas.text(list.x, y, "▌", on(hue, false));
-            let name = if piece.folder { format!("{}/", piece.name) } else { piece.name.clone() };
             canvas.text_fit(list.x + 2, y, name_wide, &name, on(text, here));
-            let share = piece.size as f64 / total;
             let mut x = list.x + 2 + name_wide + 1;
-            if bar_wide > 0 {
-                canvas.text(x, y, &bar(piece.size as f64 / largest, bar_wide - 1), on(hue, false));
-                x += bar_wide;
+            if bar_wide > 0 && piece(n).is_some() {
+                canvas.text(x, y, &bar(size as f64 / largest, bar_wide - 1), on(hue, false));
             }
-            canvas.text(x, y, &format!("{:>8}", size_text(piece.size)), on(text, false));
-            canvas.text(x + 9, y, &format!("{:>5.1} %", share * 100.0), on(dim, false));
+            x += bar_wide;
+            canvas.text(x, y, &format!("{:>8}", size_text(size)), on(text, false));
+            canvas.text(
+                x + 9,
+                y,
+                &format!("{:>7}", share_text(size as f64 / total)),
+                on(dim, false),
+            );
         }
 
-        let path = self.lit();
-        let smaller = self.arcs.iter().find(|a| a.smaller > 0 && a.path == path);
-        let line = match smaller {
-            Some(a) => Some((format!("{} smaller", a.smaller), a.size, a.files, None)),
-            None if path.is_empty() => None,
-            None => middle.get(&path).map(|p| (p.name.clone(), p.size, p.files, p.note)),
-        };
         if middle.below.is_empty() {
             let why = match middle.note {
                 Some(note) => note,
@@ -688,20 +891,43 @@ impl<A: App> Widget<A> for UsageView {
             canvas.text_fit(list.x, list.y, list.w, why, plain(dim));
         }
         let mut used = 0;
-        if let Some((name, bytes, files, note)) = line {
-            let share = bytes as f64 / total * 100.0;
+        if let Some(a) = &about {
             let mut line = format!(
-                "{name}  ·  {}  ·  {share:.1} %  ·  {} {}",
-                size_text(bytes),
-                count_text(files),
-                if files == 1 { "file" } else { "files" },
+                "{}  ·  {}  ·  {}  ·  {}",
+                a.name,
+                size_text(a.size),
+                share_text(a.size as f64 / total),
+                files_text(a.files),
             );
-            if let Some(note) = note {
+            if let Some(note) = a.note {
                 line.push_str("  ·  ");
                 line.push_str(note);
             }
             used = columns(&line) + 2;
             canvas.text_fit(2, size.h - 1, size.w - 4, &line, plain(text));
+        }
+        // a card at the pointer
+        if let (Some(a), Some(at)) = (&about, self.pointer)
+            && self.pointed.is_some()
+            && chart.contains(at.x, at.y)
+        {
+            let mut lines = vec![
+                a.name.clone(),
+                format!("{}  ·  {}", size_text(a.size), share_text(a.size as f64 / total)),
+                files_text(a.files),
+            ];
+            lines.extend(a.note.map(str::to_owned));
+            let wide = lines.iter().map(|l| columns(l)).max().unwrap_or(0).min(40) + 2;
+            let high = lines.len() as i32;
+            let x = if at.x + 2 + wide <= size.w { at.x + 2 } else { (at.x - wide - 1).max(0) };
+            let y = if at.y + 1 + high < size.h { at.y + 1 } else { (at.y - high).max(0) };
+            let back = ground.mix(Color::rgb(255, 255, 255), 0.14);
+            canvas.fill_rect(Rect::new(x, y, wide, high), back);
+            for (n, line) in lines.iter().enumerate() {
+                let style =
+                    TextStyle { fg: if n == 0 { title } else { text }, bg: back, bold: n == 0 };
+                canvas.text_fit(x + 1, y + n as i32, wide - 2, line, style);
+            }
         }
         let keys = if self.pictures {
             "Enter in · Backspace out · t rings or blocks"
@@ -764,14 +990,17 @@ impl<A: App> Widget<A> for UsageView {
         let pointed = self.pointer(cx, event);
         match event.kind {
             MouseKind::Motion => {
-                if pointed != self.pointed {
-                    self.pointed = pointed;
+                let rect = cx.ui.rect();
+                let at = Some(Point::new(event.x - rect.x, event.y - rect.y));
+                // the card goes with the pointer
+                if pointed != self.pointed || (pointed.is_some() && at != self.pointer) {
+                    (self.pointed, self.pointer) = (pointed, at);
                     cx.ui.repaint();
                 }
             }
             MouseKind::WheelUp | MouseKind::WheelDown => {
                 let rows = self.places.list.h.max(1) as usize;
-                let last = self.middle.below.len().saturating_sub(rows);
+                let last = self.rows.len().saturating_sub(rows);
                 self.places.first = match event.kind {
                     MouseKind::WheelUp => self.places.first.saturating_sub(3),
                     _ => (self.places.first + 3).min(last),
@@ -790,7 +1019,13 @@ impl<A: App> Widget<A> for UsageView {
                     // the smaller ones are listed in the folder they are in
                     Some(mut path) if path.last() == Some(&GATHERED) => {
                         path.pop();
-                        (!path.is_empty()).then(|| self.enter(&path)).flatten()
+                        match path.is_empty() {
+                            true if self.rows.last() == Some(&GATHERED) => self.unfold(),
+                            true => {}
+                            false => return self.clicked(cx, &path),
+                        }
+                        cx.ui.repaint();
+                        None
                     }
                     // a click on a file chooses it; only Enter opens one
                     Some(path) if self.middle.get(&path).is_some_and(|p| !p.folder) => {
@@ -798,7 +1033,7 @@ impl<A: App> Widget<A> for UsageView {
                         cx.ui.repaint();
                         None
                     }
-                    Some(path) => self.enter(&path),
+                    Some(path) => return self.clicked(cx, &path),
                     None => return false,
                 };
                 if let Some(done) = done {
@@ -820,6 +1055,7 @@ impl<A: App> Widget<A> for UsageView {
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, UsageEvent>, _to: qxtui::core::WidgetId) {
         if self.pointed.take().is_some() {
+            self.pointer = None;
             cx.ui.repaint();
         }
     }
@@ -934,5 +1170,37 @@ mod tests {
         let mut view = UsageView::of(Piece::folder("r", vec![empty, Piece::file("a", 1)]));
         let at = view.middle.below.iter().position(|p| p.folder).unwrap() as u32;
         assert_eq!(view.enter(&[at]), Some(UsageEvent::Entered(vec![u64::from(at)])));
+    }
+
+    #[test]
+    fn the_smallest_share_a_row_that_opens() {
+        let mut below = vec![Piece::file("big", 1_000_000)];
+        below.extend((0..5).map(|n| Piece::file(format!("tiny-{n}"), 1)));
+        let mut view = UsageView::of(Piece::folder("r", below));
+        assert_eq!(view.rows, [0, GATHERED]);
+        assert_eq!(view.folded(), (5, 5, 5));
+        assert_eq!(view.enter(&[GATHERED]), None);
+        assert_eq!((view.rows.len(), view.row()), (6, Some(1)));
+        let shares = [0.0, 0.0005, 0.001, 0.5].map(share_text);
+        assert_eq!(shares, ["0.0 %", "<0.1 %", "0.1 %", "50.0 %"]);
+    }
+
+    #[test]
+    fn pieces_keep_their_places_until_the_count_is_done() {
+        let second = std::rc::Rc::new(std::cell::Cell::new(10));
+        let size = second.clone();
+        let mut view = UsageView::new(Box::new(move |_| {
+            let file = |name: &str, key, size| Piece { key, ..Piece::file(name, size) };
+            let below = vec![file("a", 1, 20), file("b", 2, size.get())];
+            Some(Piece::folder("r", below))
+        }));
+        let names =
+            |view: &UsageView| view.middle.below.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
+        let hues = view.slots.clone();
+        second.set(90);
+        view.refresh(1);
+        assert_eq!((names(&view), &view.slots), (vec!["a".into(), "b".into()], &hues));
+        view.refresh(0);
+        assert_eq!(names(&view), ["b", "a"]);
     }
 }

@@ -10,7 +10,7 @@ mod treemap;
 mod view;
 
 pub use arcs::{Arc, LEVELS, Piece, lay, under};
-pub use paint::{Dial, Window, paint};
+pub use paint::{Dial, GROWN, Slice, Window, paint};
 pub use scan::Scan;
 pub use treemap::squarify;
 pub use view::{UsageEvent, UsageView};

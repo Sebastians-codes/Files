@@ -82,35 +82,35 @@ fn spread(piece: &Piece, (from, to): (f64, f64), path: &mut Vec<u32>, arcs: &mut
     }
     let turns = (to - from) / piece.size as f64;
     let mut at = from;
+    // those too narrow to be seen lie together after the rest, wherever their maker put them
+    let (mut size, mut files, mut smaller) = (0, 0, 0);
     for (n, below) in piece.below.iter().enumerate() {
         let wide = below.size as f64 * turns;
         if wide < NARROW || below.smaller > 0 {
-            let rest = &piece.below[n..];
-            let size: u64 = rest.iter().map(|p| p.size).sum();
-            if size as f64 * turns >= NARROW / 4.0 {
-                let mut path = path.clone();
-                path.push(GATHERED);
-                let files = rest.iter().map(|p| p.files).sum();
-                let smaller = rest.iter().map(|p| p.smaller.max(1)).sum();
-                let to = at + size as f64 * turns;
-                arcs.push(Arc { from: at, to, ring, path, smaller, size, files });
-            }
-            return;
+            size += below.size;
+            files += below.files;
+            smaller += below.smaller.max(1);
+            continue;
         }
         path.push(n as u32);
-        let (size, files) = (below.size, below.files);
         arcs.push(Arc {
             from: at,
             to: at + wide,
             ring,
             path: path.clone(),
             smaller: 0,
-            size,
-            files,
+            size: below.size,
+            files: below.files,
         });
         spread(below, (at, at + wide), path, arcs);
         path.pop();
         at += wide;
+    }
+    if size as f64 * turns >= NARROW / 4.0 {
+        let mut path = path.clone();
+        path.push(GATHERED);
+        let to = at + size as f64 * turns;
+        arcs.push(Arc { from: at, to, ring, path, smaller, size, files });
     }
 }
 
