@@ -546,26 +546,27 @@ fn part_of(target: &Path, number: u32) -> PathBuf {
 
 /// Opens and locks a part for `target` that no other job is writing.
 fn open_part(target: &Path) -> io::Result<(PathBuf, File)> {
-    let mut last = io::Error::from(io::ErrorKind::ResourceBusy);
+    let mut options = OpenOptions::new();
+    options.read(true).write(true).mode(0o600).custom_flags(OFlags::NOFOLLOW.bits() as i32);
     for number in 1..100 {
         let part = part_of(target, number);
-        let opened = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
-            .open(&part);
-        let file = match opened {
+        let new = fs::symlink_metadata(&part).is_err();
+        let file = match options.clone().create(true).truncate(false).open(&part) {
             Ok(file) => file,
-            Err(error) => {
-                last = error;
-                continue;
-            }
+            // one that is there and can't be opened is passed by
+            Err(_) if !new => continue,
+            Err(error) => return Err(error),
         };
-        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
-            continue;
+        match flock(&file, FlockOperation::NonBlockingLockExclusive) {
+            Ok(()) => {}
+            Err(Errno::WOULDBLOCK) => continue,
+            // no locks on this drive: a part of its own, which nobody else takes up
+            Err(_) => {
+                if new {
+                    let _ = fs::remove_file(&part);
+                }
+                return own_part(target, &options);
+            }
         }
         // its owner may have given it its final name between the two
         let ours = file.metadata()?;
@@ -574,7 +575,13 @@ fn open_part(target: &Path) -> io::Result<(PathBuf, File)> {
             return Ok((part, file));
         }
     }
-    Err(last)
+    Err(io::ErrorKind::ResourceBusy.into())
+}
+
+fn own_part(target: &Path, options: &OpenOptions) -> io::Result<(PathBuf, File)> {
+    let part = free_name(&part_of(target, std::process::id()));
+    let file = options.clone().create_new(true).open(&part)?;
+    Ok((part, file))
 }
 
 /// A name like `path`'s that nothing has: "name (2).ext", "name (3).ext", …

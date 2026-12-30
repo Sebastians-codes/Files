@@ -84,15 +84,26 @@ fn member(line: &[u8]) -> Option<Member> {
         _ => Kind::Other,
     };
     let mut name = rest.get(1..)?;
-    if kind == Kind::Link
-        && let Some(arrow) = name.windows(4).position(|w| w == b" -> ")
+    // "a -> where it points", and of a second name for a file "b link to a"
+    let tail: Option<&[u8]> = match fields[0].first()? {
+        b'l' => Some(b" -> "),
+        b'h' => Some(b" link to "),
+        _ => None,
+    };
+    if let Some(tail) = tail
+        && let Some(at) = name.windows(tail.len()).position(|w| w == tail)
     {
-        name = &name[..arrow];
+        name = &name[..at];
     }
+    // a device has "1,3" where the size is
+    let len = match fields[0].first()? {
+        b'b' | b'c' => 0,
+        _ => std::str::from_utf8(fields[4]).ok()?.parse().ok()?,
+    };
     Some(Member {
         path: PathBuf::from(OsString::from_vec(unescape(name))),
         kind,
-        len: std::str::from_utf8(fields[4]).ok()?.parse().ok()?,
+        len,
         modified: String::from_utf8_lossy(&[fields[5], fields[6], fields[7]].join(&b' '))
             .into_owned(),
     })
@@ -330,6 +341,14 @@ mod tests {
         assert_eq!(member.path.as_os_str().as_bytes(), "two  spaces\n\u{f6}".as_bytes());
         assert_eq!((member.kind, member.len), (Kind::Link, 0));
         assert_eq!(member.modified, "Dec 30 2025");
+    }
+
+    #[test]
+    fn a_device_and_a_second_name_are_read_too() {
+        let device = member(b"crw-rw-rw-  0 0 0   1,3 Dec 30 12:34 dev/null").unwrap();
+        assert_eq!((device.path, device.len), (PathBuf::from("dev/null"), 0));
+        let second = member(b"hrw-r--r--  0 0 0     0 Dec 30 12:34 b link to a").unwrap();
+        assert_eq!((second.path, second.kind), (PathBuf::from("b"), Kind::File));
     }
 
     #[test]
