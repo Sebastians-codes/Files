@@ -2414,9 +2414,14 @@ mod tests {
         key(&mut ui, &mut app, Key::Enter);
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && !inner.exists());
         assert!(home.join("note").exists() && home.join("box").is_dir(), "rename");
-        until(&mut ui, &mut app, |app| app.listing().len() == 1);
-        frames(&mut ui, &mut app);
+        // the list is read anew, and then Del is for the new name
+        let renamed = [home.join("box/inner2")];
+        until(&mut ui, &mut app, |app| app.listing().targets() == renamed);
         key(&mut ui, &mut app, Key::Delete);
+        for _ in 0..200 {
+            frames(&mut ui, &mut app);
+            std::thread::sleep(Duration::from_millis(2));
+        }
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && app.listing().len() == 0);
         assert!(home.join("note").exists() && home.join("box").is_dir(), "Del");
     }
