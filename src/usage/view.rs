@@ -11,6 +11,7 @@ use qxtui::render::{Anchor, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::text::syntax::TokenKind;
+use qxtui::widgets::Strip;
 use qxtui::{Color, Point, Rect, Size};
 
 use super::arcs::{Arc, GATHERED, MORE, Piece, lay, under};
@@ -54,6 +55,8 @@ pub struct UsageView {
     places: Places,
     /// Tiles also where rings could be drawn.
     blocks: bool,
+    /// Where the pointer is while on the choice between the two.
+    over_switch: Option<(i32, i32)>,
     /// Whether pictures can be drawn, and so there is a choice.
     pictures: bool,
     rings: Option<Rings>,
@@ -142,6 +145,7 @@ impl UsageView {
             pointed,
             places,
             blocks,
+            over_switch: None,
             pictures,
             rings,
             wanted,
@@ -632,10 +636,15 @@ impl UsageView {
         tiles.iter().find(|(_, t)| t.contains(at.x, at.y)).map(inside)
     }
 
-    fn on_switch<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
+    /// The picture whose name is under the pointer.
+    fn on_switch<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> Option<usize> {
         let rect = cx.ui.rect();
         let switch = switch_at(Size::new(rect.w, rect.h));
-        self.pictures && switch.contains(event.x - rect.x, event.y - rect.y)
+        let (x, y) = (event.x - rect.x, event.y - rect.y);
+        if !self.pictures || y != switch.y {
+            return None;
+        }
+        Strip::at(&PICTURES, x - switch.x)
     }
 
     fn pointer<'a, A: App>(
@@ -748,9 +757,12 @@ fn inner(piece: &Piece, tile: Rect) -> Vec<(usize, Rect)> {
     if inside.w >= 10 && inside.h >= 3 { tiles(piece, inside) } else { Vec::new() }
 }
 
-/// Where "rings  blocks" stands in the title row.
+/// The choice of picture in the title row.
+const PICTURES: [&str; 2] = ["rings", "blocks"];
+
 fn switch_at(size: Size) -> Rect {
-    Rect::new(size.w - 15, 0, 13, 1)
+    let wide = Strip::width(&PICTURES);
+    Rect::new(size.w - wide - 1, 0, wide, 1)
 }
 
 /// One of the middle's lines, centred on the circle to less than a cell; `row` counts from
@@ -942,10 +954,17 @@ impl<A: App> Widget<A> for UsageView {
         let mut right = 2;
         if self.pictures {
             let switch = switch_at(size);
-            let style = |on: bool| if on { strong(title) } else { plain(dim) };
-            canvas.text(switch.x, 0, "rings", style(!self.blocks));
-            canvas.text(switch.x + 7, 0, "blocks", style(self.blocks));
-            right = size.w - switch.x + 4;
+            let strip = Strip {
+                options: &PICTURES,
+                current: usize::from(self.blocks),
+                pointer: self.over_switch,
+                pressed: false,
+                focused: false,
+                disabled: false,
+                under: panel,
+            };
+            strip.paint(canvas, (switch.x, 0), |_, _| {});
+            right = size.w - switch.x + 2;
         }
         canvas.text_right(0, &sum, plain(dim), right);
 
@@ -1221,6 +1240,12 @@ impl<A: App> Widget<A> for UsageView {
         let pointed = self.pointer(cx, event);
         match event.kind {
             MouseKind::Motion => {
+                let rect = cx.ui.rect();
+                let over = self.on_switch(cx, event).map(|_| (event.x - rect.x, event.y - rect.y));
+                if over != self.over_switch {
+                    self.over_switch = over;
+                    cx.ui.repaint();
+                }
                 if pointed != self.pointed {
                     self.pointed = pointed;
                     cx.ui.repaint();
@@ -1237,9 +1262,11 @@ impl<A: App> Widget<A> for UsageView {
                 self.pointed = self.pointer(cx, event);
                 cx.ui.repaint();
             }
-            MouseKind::Press if event.button == 0 && self.on_switch(cx, event) => {
-                self.switch();
-                cx.ui.repaint();
+            MouseKind::Press if event.button == 0 && self.on_switch(cx, event).is_some() => {
+                if self.on_switch(cx, event) != Some(usize::from(self.blocks)) {
+                    self.switch();
+                    cx.ui.repaint();
+                }
             }
             MouseKind::Press if event.button == 0 => {
                 let done = match pointed {
@@ -1282,7 +1309,7 @@ impl<A: App> Widget<A> for UsageView {
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, UsageEvent>, _to: qxtui::core::WidgetId) {
-        if self.pointed.take().is_some() {
+        if self.pointed.take().is_some() | self.over_switch.take().is_some() {
             cx.ui.repaint();
         }
     }
