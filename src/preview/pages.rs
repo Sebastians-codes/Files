@@ -332,6 +332,17 @@ impl Pages {
         Rect::new(x, self.area.y + above + top - self.rows.first(), cells.w, cells.h)
     }
 
+    /// How many cells a picture of the page covers, none before it has a place.
+    pub fn covers(&self, page: usize) -> Size {
+        self.places.get(page).map_or(Size::new(0, 0), |place| place.cells)
+    }
+
+    /// The same for the first one before that, as it will be in `area`.
+    pub fn will_cover(&self, area: Rect, cell: Size) -> Size {
+        let places = lay_out(&self.paper.pages, self.zoom, room(area), cell);
+        places.first().map_or(Size::new(0, 0), |place| place.cells)
+    }
+
     fn slide(&mut self, by: i32) -> bool {
         let widest = self.places.iter().map(|place| place.cells.w).max().unwrap_or(0);
         let to = (self.left + by).clamp(0, (widest - self.fits.0.w).max(0));

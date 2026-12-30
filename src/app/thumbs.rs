@@ -47,8 +47,6 @@ pub struct Pictures {
     held: HashMap<PathBuf, Held>,
     /// Counts the times asked.
     turn: u64,
-    /// Those on their way to the terminal.
-    pub coming: usize,
     lanes: Arc<Lanes<Of>>,
 }
 
@@ -116,7 +114,7 @@ impl Pictures {
 
     /// Whether some that only have to be fetched aren't there yet.
     pub fn is_fetching(&self) -> bool {
-        self.coming > 0 || self.lanes.is_fetching()
+        self.lanes.is_fetching()
     }
 
     /// Gives up what was asked for.

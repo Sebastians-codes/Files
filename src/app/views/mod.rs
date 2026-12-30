@@ -18,7 +18,9 @@ use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
-pub use grid::{draw_folders, fitting, has_pictures, resized, want};
+pub use grid::{
+    draw_folders, file_covers, fitting, folder_covers, has_pictures, resized, want,
+};
 
 use super::model::Listing;
 use super::paint::ink;

@@ -146,9 +146,11 @@ impl<T: Work> Lanes<T> {
         }
     }
 
-    /// Whether the quick step of something is still to be done.
+    /// Whether the quick step of something is still to be done, or an answer is on its way: who
+    /// has got it doesn't want it any more.
     pub fn is_fetching(&self) -> bool {
-        left(&self.wanted())
+        let wanted = self.wanted();
+        left(&wanted) || wanted.iter().any(|(_, stage)| matches!(stage, Stage::Done))
     }
 
     /// The slow step of `one` is over.
@@ -299,8 +301,9 @@ mod tests {
         assert_eq!(lanes.quick(), 3);
         assert!(lanes.is_fetching());
         end(3, Some(()));
-        // 2 still waits to be made
-        assert!(!lanes.is_fetching() && said.get() == 1);
+        assert!(lanes.is_fetching() && said.get() == 1, "nobody has got them");
+        lanes.want(&[2]);
+        assert!(!lanes.is_fetching(), "it still waits to be made");
     }
 
     #[test]

@@ -151,6 +151,17 @@ fn pixels(size: GridSize, cell: Size) -> Size {
     Size::new(art.w * cell.w, art.h * cell.h)
 }
 
+/// How many cells a folder's picture of so many `pixels` covers.
+pub fn folder_covers(pixels: Size, cell: Size) -> Size {
+    let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
+    Size::new(pixels.w / cell.w, pixels.h / cell.h)
+}
+
+/// How many cells a file's picture of so many `pixels` covers in a tile.
+pub fn file_covers(pixels: Size, size: GridSize, cell: Size) -> Size {
+    fitted(pixels, cell, art(size))
+}
+
 /// The folder at `at`, with where it is and when it last changed, once that is known.
 fn folder_at(app: &Files, at: usize) -> Option<(PathBuf, Option<i64>)> {
     let listing = app.listing();
@@ -202,7 +213,7 @@ pub fn draw_folders(
             let (w, h) = (plain.size.w as usize, plain.size.h as usize);
             let image = folder_art::folder(known, &[], 0.0, w, h, tones);
             let still = Still::pixels(plain.size, Format::Rgba, image.rgba);
-            ui.picture_then(still, move |picture| Msg::Plain(plain, picture));
+            ui.picture_then(still, art(size), move |picture| Msg::Plain(plain, picture));
             None
         });
         app.peeks.paint(&path, |rise| {

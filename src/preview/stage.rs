@@ -151,20 +151,26 @@ impl Stage {
         }
         // right under the name and details, whatever room is left below
         let room = margins(area);
-        let high = self.look.map_or(area.h, |look| self.takes(&look, room, cell).h.min(area.h));
+        let takes = |look| takes(&look, self.is_small, room, cell).h.min(area.h);
+        let high = self.look.map_or(area.h, takes);
         self.paint_picture(canvas, Rect { h: high, ..area }, room, cell);
     }
 
-    /// The cells the picture takes in `room`.
-    fn takes(&self, look: &Look, room: Size, cell: Size) -> Size {
-        // the small one stands for one that fills the room
-        let room = if self.is_small { room } else { natural(look, room, cell) };
-        media::fit(look, room, cell, None).cells
+    /// The cells a picture is going to take in `area`.
+    pub fn will_take(&self, look: &Look, is_small: bool, area: Rect, cell: Size) -> Size {
+        let room = match &self.info {
+            Some(info) if self.is_song() => {
+                cover_room(area, words(&info.details).1, info.details.len() as i32, cell).1
+            }
+            _ => margins(area),
+        };
+        let none = room.w < 1 || room.h < 1;
+        if none { Size::new(0, 0) } else { takes(look, is_small, room, cell) }
     }
 
     fn paint_picture(&mut self, canvas: &mut Canvas<'_>, area: Rect, room: Size, cell: Size) {
         let Some((look, picture)) = self.look.zip(self.picture.as_ref()) else { return };
-        let cells = self.takes(&look, room, cell);
+        let cells = takes(&look, self.is_small, room, cell);
         let x = area.x + (area.w - cells.w) / 2;
         let y = if self.top { area.y } else { area.y + (area.h - cells.h) / 2 };
         self.image = Rect::new(x, y, cells.w, cells.h);
@@ -189,19 +195,15 @@ impl Stage {
         let bg = canvas.color(ThemeRole::PanelBg);
         let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
         let text = TextStyle { fg: canvas.color(ThemeRole::Text), ..dim };
-        let names = details.iter().map(|(name, _)| width::of_text(name)).max().unwrap_or(0) + 2;
-        let values = details.iter().map(|(_, value)| width::of_text(value)).max().unwrap_or(0);
+        let (names, wide) = words(details);
         let rows = details.len() as i32;
-        let wide = (names + values).min(area.w - 2);
         let has_cover = colors != Colors::None && self.picture.is_some();
-        // beside the words or above them, wherever it gets larger
-        let room = Size::new(area.w - wide - 6, margins(area).h);
+        let (beside, room) = cover_room(area, wide, rows, cell);
+        let wide = wide.min(area.w - 2);
         let above = area.h - rows - 1;
-        let side = |w: i32, h: i32| (w * cell.w.max(1)).min(h * cell.h.max(1));
-        let beside = room.w >= 16 && side(room.w, room.h) >= side(area.w, above);
         let table = if has_cover && beside {
             // both together in the middle
-            let cover = self.look.map_or(0, |look| self.takes(&look, room, cell).w);
+            let cover = self.look.map_or(0, |look| takes(&look, self.is_small, room, cell).w);
             let left = area.x + (area.w - cover - 4 - wide) / 2;
             self.paint_picture(canvas, Rect { x: left, w: cover, ..area }, room, cell);
             Rect::new(left + cover + 4, area.y + ((area.h - rows) / 2).max(0), wide, rows)
@@ -209,7 +211,7 @@ impl Stage {
             let mut y = area.y + ((area.h - rows) / 2).max(0);
             if has_cover && above >= 6 {
                 let cover = Rect { h: above, ..area };
-                self.paint_picture(canvas, cover, margins(cover), cell);
+                self.paint_picture(canvas, cover, room, cell);
                 y = if self.image.is_empty() { cover.bottom() } else { self.image.bottom() } + 1;
             }
             // without a cover, a note stands for it where there is a row to spare
@@ -341,6 +343,33 @@ impl Stage {
 /// The cells a picture may take of `area`.
 pub fn margins(area: Rect) -> Size {
     Size::new(area.w - 2, area.h - i32::from(area.h > 4))
+}
+
+/// The cells a picture takes in `room`.
+fn takes(look: &Look, is_small: bool, room: Size, cell: Size) -> Size {
+    // the small one stands for one that fills the room
+    let room = if is_small { room } else { natural(look, room, cell) };
+    media::fit(look, room, cell, None).cells
+}
+
+/// How wide the names of a song's details are, and names and values together.
+fn words(details: &[(&'static str, String)]) -> (i32, i32) {
+    let names = details.iter().map(|(name, _)| width::of_text(name)).max().unwrap_or(0) + 2;
+    let values = details.iter().map(|(_, value)| width::of_text(value)).max().unwrap_or(0);
+    (names, names + values)
+}
+
+/// The room for a song's cover, and whether that is beside its words, which are `wide` and take
+/// `rows`, or above them: wherever it gets larger.
+fn cover_room(area: Rect, wide: i32, rows: i32, cell: Size) -> (bool, Size) {
+    let beside = Size::new(area.w - wide.min(area.w - 2) - 6, margins(area).h);
+    let above = Rect { h: area.h - rows - 1, ..area };
+    let side = |w: i32, h: i32| (w * cell.w.max(1)).min(h * cell.h.max(1));
+    if beside.w >= 16 && side(beside.w, beside.h) >= side(area.w, above.h) {
+        (true, beside)
+    } else {
+        (false, margins(above))
+    }
 }
 
 /// The cells a picture takes at its own size, at most `room`: blown up it only gets blurred.

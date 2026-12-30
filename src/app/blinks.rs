@@ -221,6 +221,55 @@ fn a_folder_seen_before_comes_in_one_frame() {
 }
 
 #[test]
+fn a_key_that_scrolls_photos_brings_them_in_one_frame() {
+    let mut film = Film::new("blinks-keys", false);
+    film.app.set_shows(&mut film.ui, Shows::default());
+    for (name, word) in [("view", "grid"), ("grid-size", "huge")] {
+        let at = settings::OPTIONS.iter().position(|option| option.name == name).unwrap();
+        film.app.update(&mut film.ui, Msg::Set(at, word.to_owned()));
+    }
+    film.watch("folder", |film| film.words().contains("4 items"));
+    // so many that whole rows are out of view
+    let photo = |home: &Path, n: usize| home.join(format!("a photos/{n}.png"));
+    for n in 9..=16 {
+        std::fs::copy(photo(&film.home, n - 8), photo(&film.home, n)).unwrap();
+    }
+    film.press(of(Key::Enter), "16 items");
+    let across = film.app.across.unsigned_abs();
+    // the top shows a part of the third row, the end two whole ones
+    let (first, last) = (1..=3 * across, (15 / across - 1) * across + 1..=16);
+    let has = |film: &Film, mut photos: std::ops::RangeInclusive<usize>| {
+        photos.all(|n| film.app.pictures.of(&photo(&film.home, n)).is_some())
+    };
+    film.ui.dispatch_key(&mut film.app, &of(Key::End));
+    film.watch("last photos", |film| has(film, last.clone()));
+    film.ui.dispatch_key(&mut film.app, &of(Key::Home));
+    film.watch("first photos", |film| has(film, first.clone()));
+    // as after a start: all are in the cache, and none but those at the top were shown yet
+    film.app.pictures.forget();
+    film.ui.dispatch_key(&mut film.app, &of(Key::Right));
+    film.watch("photos", |film| has(film, first.clone()));
+    assert!(!has(&film, 16..=16), "nothing to bring in");
+
+    film.ui.dispatch_key(&mut film.app, &of(Key::End));
+    assert!(film.app.before.is_some(), "what was there stays");
+    let frames = film.watch("photos", |film| film.app.before.is_none());
+    assert_eq!(blinks(&frames), NONE);
+    // photos on their way hold up no key that stays in view
+    film.app.pictures.forget();
+    film.ui.dispatch_key(&mut film.app, &of(Key::Left));
+    assert!(film.app.before.is_none());
+    // and one that is held doesn't make the wait any longer
+    for key in [Key::PageUp, Key::Home] {
+        film.ui.dispatch_key(&mut film.app, &of(key));
+        assert!(film.app.before.is_some(), "{key:?}");
+        film.ui.clock_mut().advance(Duration::from_millis(60));
+    }
+    film.ui.turn(&mut film.app);
+    assert!(film.app.before.is_none(), "still waiting after 120 ms");
+}
+
+#[test]
 fn a_preview_stays_until_the_next_one_is_there() {
     let mut film = Film::new("blinks-preview", false);
     film.app.set_shows(&mut film.ui, Shows { side: true, big: false });

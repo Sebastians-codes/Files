@@ -88,9 +88,6 @@ impl Preview {
         let paper = Arc::new(paper);
         let pages = Pages::new(Arc::clone(&paper), self.next_zoom());
         self.set_content(cx, Content::Pages(pages));
-        if let Some(thumb) = small {
-            self.bring_read(cx, thumb.still(), Read::Small);
-        }
         self.reading = Some(Reading {
             paper,
             contents,
@@ -105,6 +102,17 @@ impl Preview {
             waiting: Some(cx.ui.after(READING, READ)),
             held: false,
         });
+        if let Some(thumb) = small {
+            let rect = cx.ui.rect();
+            let area = self.areas(Size::new(rect.w, rect.h)).content;
+            let cells = match &self.content {
+                Content::Pages(pages) if area.w >= 4 && area.h >= 1 => {
+                    pages.will_cover(area, cx.ui.cell_pixels())
+                }
+                _ => Size::new(0, 0),
+            };
+            self.bring_read(cx, thumb.still(), cells, Read::Small);
+        }
     }
 
     /// Takes in the paper on the screen as it was written anew: one stays on the page, with the
@@ -137,15 +145,16 @@ impl Preview {
         }
     }
 
-    /// Takes a picture of the paper to the terminal: once it is there, `read` says what it is.
+    /// Takes a picture of a page to the terminal: once it is there, `read` says what it is.
     fn bring_read<A: App>(
         &self,
         cx: &mut Cx<'_, A, PreviewEvent>,
         still: Still,
+        cells: Size,
         read: impl FnOnce(Picture) -> Read + Send + 'static,
     ) {
         let part = self.part;
-        self.take_there(cx, still, move |picture| Said::Read(part, read(picture)));
+        self.take_there(cx, still, cells, move |picture| Said::Read(part, read(picture)));
     }
 
     pub(super) fn bring_page<A: App>(
@@ -157,7 +166,15 @@ impl Preview {
     ) {
         let clean: Arc<[u8]> = pixels.into();
         let still = Still::pixels(print.size, Pixels::Rgba, Arc::clone(&clean));
-        self.bring_read(cx, still, move |picture| Read::Sheet(page, print, clean, picture));
+        let cells = self.page_covers(page);
+        self.bring_read(cx, still, cells, move |picture| Read::Sheet(page, print, clean, picture));
+    }
+
+    fn page_covers(&self, page: usize) -> Size {
+        match &self.content {
+            Content::Pages(pages) => pages.covers(page),
+            _ => Size::new(0, 0),
+        }
     }
 
     /// Takes the paper and what is known of it off the screen, for as long as it is still seen.
@@ -250,7 +267,8 @@ impl Preview {
             _ => Vec::new(),
         };
         for (page, number, still) in marked {
-            self.bring_read(cx, still, move |picture| Read::Marked(page, number, picture));
+            let cells = self.page_covers(page);
+            self.bring_read(cx, still, cells, move |picture| Read::Marked(page, number, picture));
         }
     }
 

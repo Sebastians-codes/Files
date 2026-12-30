@@ -268,7 +268,7 @@ impl Preview {
     }
 
     /// Shows the file at `path`. What was there stays until the first of it is ready, a few
-    /// milliseconds, and for half a second at most when it takes a decoder longer; asked again
+    /// milliseconds, and for two seconds at most when it takes a decoder longer; asked again
     /// before that, only the last file counts.
     pub fn show<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, path: &Path)
     where
@@ -526,21 +526,26 @@ impl Preview {
         let longest = look.width.max(look.height);
         let is_small =
             fit.is_none() && Edge::ALL.iter().any(|edge| f64::from(edge.pixels()) == longest);
-        self.take_there(cx, still, move |picture| {
+        let Content::Media(stage) = &self.content else { return };
+        let (rect, cell) = (cx.ui.rect(), cx.ui.cell_pixels());
+        let area = self.areas(Size::new(rect.w, rect.h)).content;
+        let cells = stage.will_take(&look, is_small, area, cell);
+        self.take_there(cx, still, cells, move |picture| {
             Said::There(number, Seen { picture, look, fit, is_small })
         });
     }
 
-    /// Takes a picture to the terminal: once it is there, `said` arrives.
+    /// Takes a picture that will cover `cells` to the terminal: once it is there, `said` arrives.
     fn take_there<A: App>(
         &self,
         cx: &mut Cx<'_, A, PreviewEvent>,
         still: Still,
+        cells: Size,
         said: impl FnOnce(Picture) -> Said + 'static,
     ) {
         #[cfg(test)]
         let coming = Arc::clone(&self.coming);
-        cx.ui.picture_then(still, move |picture| {
+        cx.ui.picture_then(still, cells, move |picture| {
             #[cfg(test)]
             drop(coming);
             Box::new(said(picture))

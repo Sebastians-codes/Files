@@ -565,7 +565,7 @@ impl Files {
     fn step_line(&mut self, down: bool, extend: bool) {
         let across = self.across.unsigned_abs();
         let by = views::beside(self.listing(), across, down);
-        self.listing_mut().step(by, extend);
+        self.moving().step(by, extend);
     }
 
     /// How a folder looked at this way is drawn in a pane this wide.
@@ -905,7 +905,7 @@ impl Files {
 
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
         match event {
-            PreviewEvent::Step(by) => self.listing_mut().step(by as isize, false),
+            PreviewEvent::Step(by) => self.moving().step(by as isize, false),
             // the large one is all that closes; beside the folder the keys go back to it
             PreviewEvent::Close | PreviewEvent::Quit if self.shows.big => {
                 self.set_shows(ui, Shows { big: false, ..self.shows });
@@ -935,8 +935,12 @@ impl Files {
     fn pictured(&mut self, ui: &mut Ui<Self>, of: thumbs::Of, thumb: Option<Thumb>) {
         if let Some(thumb) = thumb {
             let size = thumb.size;
-            self.pictures.coming += 1;
-            ui.picture_then(thumb.still(), move |picture| Msg::Pictured(of, picture, size));
+            let cells = match self.mode(self.tab().view, self.width.get()) {
+                Mode::Grid(tile) => views::file_covers(size, tile, ui.cell_pixels()),
+                Mode::Details => Size::new(0, 0),
+            };
+            let then = move |picture| Msg::Pictured(of, picture, size);
+            ui.picture_then(thumb.still(), cells, then);
         } else if self.pictures.failed(of.clone()) {
             ui.after(UNPICTURED, move || Msg::Unpictured(of.clone()));
         }
@@ -1037,7 +1041,7 @@ impl Files {
         } else if key.ctrl && matches!(ch, '1' | '2') {
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
-            self.listing_mut().mark();
+            self.moving().mark();
         } else if key.key == Key::Space {
             self.set_shows(ui, Shows { big: !shows.big, ..shows });
         } else if shows.big && key.key == Key::Escape {
@@ -1068,9 +1072,9 @@ impl Files {
         } else if key.ctrl && key.shift && matches!(ch, 'n' | 'N') {
             self.make(ui, true);
         } else if key.is_ctrl('d') || key.key == Key::PageDown {
-            self.listing_mut().step(page, key.shift);
+            self.moving().step(page, key.shift);
         } else if key.is_ctrl('u') || key.key == Key::PageUp {
-            self.listing_mut().step(-page, key.shift);
+            self.moving().step(-page, key.shift);
         } else if key.alt && key.key == Key::Left {
             self.back(ui);
         } else if key.alt && key.key == Key::Right {
@@ -1081,10 +1085,10 @@ impl Files {
             match key.key {
                 Key::Up => self.step_line(false, key.shift),
                 Key::Down => self.step_line(true, key.shift),
-                Key::Left if grid => self.listing_mut().step(-1, key.shift),
-                Key::Right if grid => self.listing_mut().step(1, key.shift),
-                Key::Home => self.listing_mut().step(isize::MIN, key.shift),
-                Key::End => self.listing_mut().step(isize::MAX, key.shift),
+                Key::Left if grid => self.moving().step(-1, key.shift),
+                Key::Right if grid => self.moving().step(1, key.shift),
+                Key::Home => self.moving().step(isize::MIN, key.shift),
+                Key::End => self.moving().step(isize::MAX, key.shift),
                 Key::Backspace if self.settings.backspace == settings::Backspace::Back => {
                     self.back(ui);
                 }
@@ -1113,17 +1117,17 @@ impl Files {
                     '+' | '=' if grid => self.resize_grid(1),
                     '-' if grid => self.resize_grid(-1),
                     'i' => self.toggle_side(ui),
-                    'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
+                    'g' if pending == Some('g') => self.moving().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),
                     'p' if pending == Some('y') => self.copy_path(ui),
                     'p' if pending == Some('p') => self.paste(ui),
                     'w' if pending == Some('c') => self.rename(ui),
                     'g' | 'y' | 'd' | 'p' | 'c' => self.pending = Some(ch),
-                    'G' => self.listing_mut().step(isize::MAX, false),
+                    'G' => self.moving().step(isize::MAX, false),
                     'h' | '-' => self.up(ui),
                     'l' | 'o' | 'O' => self.enter(ui),
-                    'm' => self.listing_mut().mark(),
+                    'm' => self.moving().mark(),
                     'V' => self.listing_mut().toggle_visual(),
                     'r' => self.rename(ui),
                     'a' => self.make(ui, false),
@@ -1311,10 +1315,7 @@ impl App for Files {
             Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Search => self.open_find(ui, Within::Names),
             Msg::Thumb(of, thumb) => self.pictured(ui, of, thumb),
-            Msg::Pictured(of, picture, size) => {
-                self.pictures.coming -= 1;
-                self.pictures.made(of, Some((picture, size)));
-            }
+            Msg::Pictured(of, picture, size) => self.pictures.made(of, Some((picture, size))),
             Msg::Unpictured(of) => self.pictures.gone(&of),
             Msg::Fetched if self.before.is_none() => return,
             Msg::Fetched => {}
@@ -1324,7 +1325,9 @@ impl App for Files {
             Msg::Again(path) => self.peeks.again(&path),
             Msg::Painted(path, look, image) => {
                 let still = Still::pixels(look.size, Format::Rgba, image.rgba);
-                ui.picture_then(still, move |picture| Msg::Drawn(path.clone(), look, picture));
+                let cells = views::folder_covers(look.size, ui.cell_pixels());
+                let then = move |picture| Msg::Drawn(path.clone(), look, picture);
+                ui.picture_then(still, cells, then);
             }
             Msg::Drawn(path, look, picture) => {
                 if let Some(held) = self.peeks.with_photos(&path) {

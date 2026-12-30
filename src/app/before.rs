@@ -1,6 +1,6 @@
 //! Another folder, order or view comes in one frame: until its rows are there, with the pictures
 //! that only have to be fetched, the window goes on showing what it did. Keys act on the new one
-//! from the start.
+//! from the start. The same goes for a key that takes the cursor out of view among pictures.
 
 use std::ops::Range;
 use std::path::{Path, PathBuf};
@@ -19,6 +19,9 @@ use crate::usage::UsageView;
 /// How long what was left may stay. After this the new one shows as far as it has come.
 const LONGEST: Duration = Duration::from_millis(200);
 
+/// The same where only the cursor went elsewhere: a key that is held must not stutter.
+const MOVED: Duration = Duration::from_millis(100);
+
 /// What the window goes on showing.
 pub struct Before {
     path: PathBuf,
@@ -34,6 +37,8 @@ pub struct Before {
     /// Runs since the last thing done; not yet where that is new.
     limit: Option<AnimId>,
     new: bool,
+    /// It is the same folder in the same view, only further up or down.
+    moved: bool,
 }
 
 /// What is painted of a tab.
@@ -87,7 +92,7 @@ impl Files {
     /// Called before something else is to show: what shows now stays until that is ready.
     pub fn leave(&mut self) {
         if let Some(before) = &mut self.before {
-            before.new = true;
+            (before.new, before.moved) = (true, false);
             return;
         }
         let Seen { path, listing, view, step, usage, back, forward } = self.seen();
@@ -107,7 +112,19 @@ impl Files {
             dropped: false,
             limit: None,
             new: true,
+            moved: false,
         });
+    }
+
+    /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
+    pub fn moving(&mut self) -> &mut Listing {
+        if self.is_grid() && self.before.is_none() {
+            self.leave();
+            if let Some(before) = &mut self.before {
+                before.moved = true;
+            }
+        }
+        self.listing_mut()
     }
 
     /// Whether a view of disk use that its tab has no more use for still shows, and goes later.
@@ -120,7 +137,8 @@ impl Files {
     pub fn settle(&mut self, ui: &mut Ui<Self>) {
         let Some(before) = &mut self.before else { return };
         if std::mem::take(&mut before.new) {
-            let limit = ui.after(LONGEST, || Msg::Late);
+            let longest = if before.moved { MOVED } else { LONGEST };
+            let limit = ui.after(longest, || Msg::Late);
             if let Some(old) = before.limit.replace(limit) {
                 ui.cancel(old);
             }
@@ -192,6 +210,9 @@ impl Files {
     /// yet to be made doesn't count.
     fn is_ready(&self, rows: Range<usize>) -> bool {
         let listing = self.listing();
+        if let Some(before) = self.before.as_ref().filter(|before| before.moved) {
+            return before.listing.offset == listing.offset || views::has_pictures(self, rows);
+        }
         let Some(shown) = listing.shown.as_ref().filter(|shown| shown.look == listing.look) else {
             return false;
         };
