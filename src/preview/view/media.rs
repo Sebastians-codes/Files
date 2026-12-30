@@ -1,6 +1,7 @@
 //! Pictures, videos and songs in the preview: decoding them, playing them, looking closer, and
 //! the bar that comes and goes.
 
+use std::borrow::Cow;
 use std::thread;
 
 use qxtui::anim::Transition;
@@ -709,15 +710,20 @@ impl Preview {
     }
 
     /// What the sign at a cell of the widget is for, and its key.
-    pub(super) fn hint(&self, at: Point) -> Option<(Does, &'static str)> {
+    pub(super) fn hint(&self, at: Point) -> Option<(Does, Cow<'static, str>)> {
         let Content::Media(stage) = &self.content else { return None };
         let does = stage.at(at)?;
         Some((does, self.says(does)?))
     }
 
-    fn says(&self, does: Does) -> Option<&'static str> {
+    pub(super) fn says(&self, does: Does) -> Option<Cow<'static, str>> {
         let Content::Media(stage) = &self.content else { return None };
-        Some(match does {
+        if does == Does::Sound
+            && let Some(why) = stage.run().and_then(|run| run.standing().silent)
+        {
+            return Some(format!("No sound: {why}").into());
+        }
+        let says = match does {
             Does::Previous => "The one before  ←",
             Does::Next => "The next one  →",
             Does::Back => "10 seconds back  Shift+←",
@@ -733,6 +739,7 @@ impl Preview {
             Does::Whole if self.whole => "Back to the smaller view  F",
             Does::Whole => "Fill the window  F",
             Does::At | Does::Line | Does::Length | Does::Loudness => return None,
-        })
+        };
+        Some(says.into())
     }
 }

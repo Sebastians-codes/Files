@@ -1,5 +1,6 @@
 //! How a picture, a video or a song is laid out, with the one bar that floats on all of them.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use qxtui::core::Picture;
@@ -95,7 +96,7 @@ pub struct Stage {
     /// What of the bar is under the pointer, and where that is.
     over: Option<(Does, Point, i32)>,
     /// What the sign is for that the pointer rests on.
-    pub tip: Option<(Does, &'static str)>,
+    pub tip: Option<(Does, Cow<'static, str>)>,
     held: Option<Held>,
 }
 
@@ -382,8 +383,8 @@ impl Stage {
             let part = bar::along(cells, at, px, set.cell);
             (cells.x + (part * f64::from(cells.w)) as i32, clock(self.length()? * part))
         } else {
-            let (_, says) = self.tip.filter(|(of, _)| *of == does)?;
-            (cells.x + cells.w / 2, says.to_owned())
+            let (_, says) = self.tip.as_ref().filter(|(of, _)| *of == does)?;
+            (cells.x + cells.w / 2, says.to_string())
         };
         let wide = qxtui::render::width::of_text(&says) + 2;
         let last = placed.bar.right() - 1 - wide;

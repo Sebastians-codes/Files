@@ -907,7 +907,7 @@ where
     fn tooltip(&self, cx: &View<'_, A>, item: u64) -> Option<String> {
         let (rect, at) = (cx.rect(), cx.pointer()?);
         let (does, hint) = self.hint(Point::new(at.x - rect.x, at.y - rect.y))?;
-        (does as u64 == item).then(|| hint.to_owned())
+        (does as u64 == item).then(|| hint.into_owned())
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, event: &MouseEvent) -> bool {

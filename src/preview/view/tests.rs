@@ -565,3 +565,15 @@ fn what_a_sign_is_for_is_told_once_the_pointer_rests_on_it() {
     rig.pass(Duration::from_secs(1));
     assert!(!rig.all().contains("Play  P"), "{}", rig.all());
 }
+
+#[test]
+fn what_nobody_can_hear_says_why() {
+    const NONE: &[Player] = &[Player { program: "no-such-player", arguments: &[] }];
+    let mut rig = Rig::live("view-unheard");
+    let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
+    rig.ui.get_mut(rig.preview).unwrap().players = NONE;
+    rig.show(&sound);
+    let says = |rig: &Rig| rig.widget().says(Does::Sound).unwrap_or_default();
+    rig.wait_for("the reason", |rig| says(rig).starts_with("No sound: "));
+    assert!(says(&rig).contains("no-such-player"), "{}", says(&rig));
+}
