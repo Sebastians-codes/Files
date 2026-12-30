@@ -140,6 +140,8 @@ pub enum Msg {
     OpenSettings,
     /// Shows the column in the list, or no longer.
     Column(Column),
+    /// The choice of what to group by, opened here.
+    GroupMenu(Point),
     /// An option, by its place in the table, and its new word.
     Set(usize, String),
     EditSetting(usize),
@@ -254,6 +256,7 @@ impl Files {
             sort: view.sort,
             descending: view.descending,
             folders_first: self.settings.folders_first,
+            group: self.settings.group,
             hidden: self.hidden,
             ..look
         };
@@ -418,6 +421,13 @@ impl Files {
         if self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 
+    /// A line up or down, over a section's heading.
+    fn step_line(&mut self, down: bool, extend: bool) {
+        let across = self.across.unsigned_abs();
+        let by = views::beside(self.listing(), across, down);
+        self.listing_mut().step(by, extend);
+    }
+
     /// How the folder is drawn in a pane this wide.
     fn mode(&self, width: i32) -> Mode {
         self.width.set(width);
@@ -564,7 +574,23 @@ impl Files {
             item.hint = column.is_in(&self.settings.columns).then(|| "✓".to_owned());
             item
         });
-        ui.open(ContextMenu::new(items.into(), at));
+        let mut items = Vec::from(items);
+        items.extend([MenuItem::separator(), MenuItem::new("Group by…", Msg::GroupMenu(at))]);
+        ui.open(ContextMenu::new(items, at));
+    }
+
+    fn group_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
+        let Some(option) = settings::OPTIONS.iter().position(|option| option.name == "group")
+        else {
+            return;
+        };
+        let items =
+            <crate::read::Group as settings::Choice>::ALL.iter().map(|&(group, word, said)| {
+                let mut item = MenuItem::new(said, Msg::Set(option, word.to_owned()));
+                item.hint = (group == self.settings.group).then(|| "✓".to_owned());
+                item
+            });
+        ui.open(ContextMenu::new(items.collect(), at));
     }
 
     fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
@@ -607,6 +633,7 @@ impl Files {
                 item("New file", "a", Msg::NewFile),
                 paste,
                 MenuItem::separator(),
+                item("Group by…", "", Msg::GroupMenu(at)),
                 item("Back", "b", Msg::Back),
                 item("Settings…", ",", Msg::OpenSettings),
             ],
@@ -754,7 +781,7 @@ impl Files {
         let ch = if key.key == Key::Char { key.ch } else { '\0' };
         let pending = self.pending.take();
         let page = 20;
-        let (across, grid) = (self.across, self.is_grid());
+        let grid = self.is_grid();
         let shows = self.shows;
         if key.ctrl && matches!(ch, '1' | '2') {
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
@@ -801,8 +828,8 @@ impl Files {
             self.up(ui);
         } else {
             match key.key {
-                Key::Up => self.listing_mut().step(-across, key.shift),
-                Key::Down => self.listing_mut().step(across, key.shift),
+                Key::Up => self.step_line(false, key.shift),
+                Key::Down => self.step_line(true, key.shift),
                 Key::Left if grid => self.listing_mut().step(-1, key.shift),
                 Key::Right if grid => self.listing_mut().step(1, key.shift),
                 Key::Home => self.listing_mut().step(isize::MIN, key.shift),
@@ -826,8 +853,8 @@ impl Files {
                 Key::Tab => self.turn_tab(ui, 1),
                 Key::BackTab => self.turn_tab(ui, self.tabs.len() - 1),
                 Key::Char if !key.ctrl && !key.alt => match ch {
-                    'j' => self.listing_mut().step(across, false),
-                    'k' => self.listing_mut().step(-across, false),
+                    'j' => self.step_line(true, false),
+                    'k' => self.step_line(false, false),
                     'v' => self.toggle_grid(),
                     // plain keys: Ctrl with them is the terminal's own size
                     '+' | '=' if grid => self.resize_grid(1),
@@ -965,6 +992,7 @@ impl App for Files {
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::OpenSettings => self.open_settings(ui),
+            Msg::GroupMenu(at) => self.group_menu(ui, at),
             Msg::Column(column) => {
                 let at = settings::OPTIONS.iter().position(|option| option.name == "columns");
                 let word = column.toggled(&self.settings.columns);
@@ -1555,6 +1583,29 @@ mod tests {
         until(&mut ui, &mut app, |app| {
             app.jobs.is_empty() && home.join("box/both/n1.txt").exists()
         });
+    }
+
+    #[test]
+    fn a_grouped_folder_heads_its_sections_and_the_keys_step_over_them() {
+        let (mut ui, mut app, home) = window("app-grouped");
+        std::fs::write(home.join("a.png"), "x").unwrap();
+        std::fs::write(home.join("b.png"), "x").unwrap();
+        app.settings.group = crate::read::Group::Kind;
+        app.look_again();
+        until(&mut ui, &mut app, |app| {
+            app.listing().len() == 4
+                && app.listing().shown.as_ref().is_some_and(|shown| shown.sections().len() == 3)
+        });
+        let shown = app.listing().shown.clone().unwrap();
+        let sections: Vec<_> =
+            shown.sections().map(|(row, name)| (row, name.into_owned())).collect();
+        let said = |row, name: &str| (row, name.to_owned());
+        assert_eq!(sections, [said(0, "Folders"), said(1, "Pictures"), said(3, "Other files")]);
+        key(&mut ui, &mut app, Key::Home);
+        for at in [1, 2, 3] {
+            key(&mut ui, &mut app, Key::Down);
+            assert_eq!(app.listing().cursor, at);
+        }
     }
 
     #[test]

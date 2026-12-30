@@ -12,16 +12,16 @@ use super::super::format;
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
 use super::super::place_look;
-use super::{Files, Flow, cut};
+use super::{Files, Flow, Shape, cut};
 use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Sort};
 
 /// The row of the column heads and the rule under them.
 const HEAD: i32 = 2;
 
-pub fn flow(width: i32, step: i32) -> Flow {
+pub fn flow(width: i32, step: i32) -> Shape {
     let pitch = Size::new((width - 1).max(1), step);
-    Flow { head: HEAD, left: 0, pitch, gap: Size::new(0, 0), across: 1 }
+    Shape { head: HEAD, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step }
 }
 
 /// The column whose head is on cell `x`.
@@ -216,7 +216,7 @@ fn row(
 ) {
     let theme = canvas.theme();
     let (fg, bg) = row_colors(canvas, lit);
-    let ground = match lit || cursor || hover {
+    let ground = match lit || hover {
         true => bg,
         false => theme.panel_bg,
     };
@@ -244,8 +244,10 @@ fn row(
     if entry.link {
         canvas.text(5 + wrote + 1, y, "↗", ink(theme.dim, ground));
     }
+    // where the cursor's row is not selected, a line under its name and no ground
     if cursor {
-        canvas.style(5, y, wrote, Style::BOLD);
+        let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
+        canvas.style(5, y, wrote, mark);
     }
     let Some(facts) = entry.facts else { return };
     let date = |nanos: i64| {
@@ -285,6 +287,7 @@ fn permissions(mode: u16) -> String {
 pub fn paint(
     cx: &View<'_, Files>,
     canvas: &mut Canvas<'_>,
+    flow: &Flow,
     shown: Range<usize>,
     hover: Option<usize>,
 ) {
@@ -293,18 +296,20 @@ pub fn paint(
     let listing = cx.app.listing();
     let lit = |at: usize| listing.is_selected(at);
     let step = cx.app.step();
-    let y = |at: usize| HEAD + (at - shown.start) as i32 * step;
+    let y = |at: usize| flow.rect(at, listing.offset).y;
     let mut at = shown.start;
     while at < shown.end {
         if lit(at) {
-            let rows = (at..shown.end).take_while(|&next| lit(next)).count();
+            // a heading in between ends the block
+            let joined = |&next: &usize| lit(next) && y(next) == y(at) + (next - at) as i32 * step;
+            let rows = (at..shown.end).take_while(joined).count();
             let state = PartState { focus: true, ..PartState::default() };
             // picked neighbours are one block, the air between them too
             band(canvas, y(at), (rows as i32 - 1) * step + 1, true, state);
             at += rows;
             continue;
         }
-        if listing.cursor_row() == Some(at) || hover == Some(at) {
+        if hover == Some(at) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
             band(canvas, y(at), 1, false, state);
         }
