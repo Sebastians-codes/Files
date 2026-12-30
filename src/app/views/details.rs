@@ -287,6 +287,9 @@ fn row(
                 canvas.text(x + wide - said.chars().count() as i32, y, &said, quiet);
                 continue;
             }
+            // nothing says when: an archive's folder that it has no entry for
+            Column::Modified if facts.modified == 0 => continue,
+            Column::Accessed if facts.accessed == 0 => continue,
             Column::Modified => date(facts.modified),
             Column::Accessed => date(facts.accessed),
             Column::Created => match facts.created {

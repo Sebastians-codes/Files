@@ -239,7 +239,8 @@ pub enum Msg {
     /// These with that program, which is to stay the one for this type if one is named.
     With(Vec<PathBuf>, String, Option<String>),
     Extract,
-    Unlock(PathBuf, PathBuf, String),
+    /// The passphrase of an archive: it, where to, what of it, the word.
+    Unlock(PathBuf, PathBuf, Vec<PathBuf>, String),
     AskCompress,
     Compress(Vec<PathBuf>, PathBuf, String),
     Permissions,
@@ -329,8 +330,6 @@ pub struct Files {
     listed: inside::Listed,
     /// What was copied in an archive: the archive, and what it calls them.
     held_inside: Option<(PathBuf, Vec<PathBuf>)>,
-    /// Counts the files taken out of archives, each into a folder of its own.
-    taken_out: u64,
     /// Changes of permissions asked for while one was still being made, of whatever files.
     mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
@@ -1456,8 +1455,9 @@ impl App for Files {
             Msg::Programs(found) => self.pick_program(ui, found),
             Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
             Msg::Extract => self.extract_here(ui),
-            Msg::Unlock(archive, into, word) => {
-                self.extract(ui, archive, into, Some(word.into()));
+            Msg::Unlock(archive, into, only, word) => {
+                let passphrase = Some(word.into());
+                self.start(ui, crate::ops::Op::Extract { archive, into, only, passphrase });
             }
             Msg::AskCompress => self.ask_compress(ui),
             Msg::Compress(sources, folder, name) => self.compress(ui, sources, &folder, &name),
@@ -1825,7 +1825,6 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         properties_opened: 0,
         listed: Default::default(),
         held_inside: None,
-        taken_out: 0,
         mode_changes: VecDeque::new(),
         renaming: None,
         aside: Default::default(),

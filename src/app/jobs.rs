@@ -27,7 +27,7 @@ pub struct Job {
     /// A tab touched after this keeps its cursor and marks.
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
-    sealed: Option<(PathBuf, PathBuf)>,
+    sealed: Option<(PathBuf, PathBuf, Vec<PathBuf>)>,
     /// It was given a passphrase.
     tried: bool,
     /// It was stopped to ask for the passphrase.
@@ -62,7 +62,7 @@ fn put_in(folder: &Path, steps: &[Step]) -> Vec<OsString> {
     here.filter_map(|path| path.file_name().map(OsStr::to_os_string)).collect()
 }
 
-fn is_locked(error: &str) -> bool {
+pub(super) fn is_locked(error: &str) -> bool {
     ["assphrase", "Wrong password", "encrypted"].iter().any(|why| error.contains(why))
 }
 
@@ -91,9 +91,8 @@ impl Files {
             _ => ("Working", None),
         };
         let sealed = match &op {
-            // only the whole can be tried again with a passphrase
-            Op::Extract { archive, into, only, .. } if only.is_empty() => {
-                Some((archive.clone(), into.clone()))
+            Op::Extract { archive, into, only, .. } => {
+                Some((archive.clone(), into.clone(), only.clone()))
             }
             _ => None,
         };
@@ -226,8 +225,8 @@ impl Files {
             ui.close(modal);
         }
         let locked = job.locked || summary.failed.iter().any(|(_, error)| is_locked(error));
-        if let Some((archive, into)) = job.sealed.filter(|_| locked) {
-            self.ask_passphrase(ui, archive, into, job.tried);
+        if let Some((archive, into, only)) = job.sealed.filter(|_| locked) {
+            self.ask_passphrase(ui, archive, into, only, job.tried);
         } else if let Some((path, error)) = summary.failed.first() {
             let more = summary.failed.len() - 1;
             let others = if more > 0 { format!(" (and {more} more)") } else { String::new() };

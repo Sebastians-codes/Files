@@ -1,12 +1,14 @@
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
-use qxtui::core::Ui;
+use qxtui::core::{App, Ui};
 use qxtui::terminal::Key;
 
-use super::super::Files;
 use super::super::tests::{key, press, until, window};
+use super::super::{Files, Msg};
 use super::*;
+use crate::settings;
 
 /// A home with `box/pack.zip`, which holds `top`, `d/f` and `d/g`, and no entry for `d` itself.
 fn packed(test: &str) -> (Ui<Files>, Files, PathBuf) {
@@ -63,6 +65,15 @@ fn an_archive_is_gone_into_and_out_of_like_a_folder() {
     let (mut ui, mut app, home) = packed("app-inside-walk");
     inside(&mut ui, &mut app, &home);
     go_to(&mut ui, &mut app, &home.join("box/pack.zip/d"));
+    let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+    app.update(&mut ui, Msg::Set(view, "details".to_owned()));
+    ui.frame(&mut app, &mut Vec::new());
+    let rows =
+        (0..30).map(|y| (0..100).map(|x| ui.screen().get(x, y).unwrap().ch()).collect::<String>());
+    let text = rows.collect::<String>();
+    assert!(text.contains("Modified"), "{text}");
+    // the zip has no entry for this folder
+    assert!(!text.contains("1970"));
     key(&mut ui, &mut app, Key::Enter);
     lists(&mut ui, &mut app, &["f", "g"]);
     key(&mut ui, &mut app, Key::Backspace);
@@ -120,12 +131,50 @@ fn nothing_in_an_archive_can_be_changed() {
 #[test]
 fn a_file_of_an_archive_is_taken_out_to_be_looked_at() {
     let (mut ui, mut app, home) = packed("app-inside-view");
+    // left by a run that has ended, and by a window that is still open
+    let under = home.parent().unwrap().join("cache/inside");
+    let (ended, open) = (under.join("4294967295/1"), under.join("1/1"));
+    for folder in [&ended, &open] {
+        std::fs::create_dir_all(folder).unwrap();
+        std::fs::write(folder.join("top"), "before").unwrap();
+        let kept = std::fs::Permissions::from_mode(0o400);
+        std::fs::set_permissions(folder.join("top"), kept).unwrap();
+    }
+    // and by this one, as a second window of it would
+    let own = under.join(std::process::id().to_string());
+    std::fs::create_dir_all(own.join("1")).unwrap();
     inside(&mut ui, &mut app, &home);
     go_to(&mut ui, &mut app, &home.join("box/pack.zip/top"));
     key(&mut ui, &mut app, Key::Space);
     until(&mut ui, &mut app, |app| app.open.is_some());
-    let taken = home.parent().unwrap().join("cache/inside/1/top");
-    assert_eq!(std::fs::read_to_string(taken).unwrap(), "one");
+    assert_eq!(std::fs::read_to_string(own.join("2/top")).unwrap(), "one");
+    assert!(open.join("top").exists() && !ended.exists());
+}
+
+#[test]
+fn what_is_copied_out_of_an_encrypted_archive_asks_for_the_passphrase() {
+    let (mut ui, mut app, home) = window("app-inside-locked");
+    let made = Command::new("7z")
+        .args(["a", "-tzip", "-psecret", "box/enc.zip", "note"])
+        .current_dir(&home)
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    app.open(&mut ui, home.join("box/enc.zip"));
+    lists(&mut ui, &mut app, &["note"]);
+    go_to(&mut ui, &mut app, &home.join("box/enc.zip/note"));
+    press(&mut ui, &mut app, 'c', true);
+    app.open(&mut ui, home.join("box"));
+    lists(&mut ui, &mut app, &["enc.zip"]);
+    press(&mut ui, &mut app, 'v', true);
+    until(&mut ui, &mut app, |app| app.jobs.is_empty());
+    ui.frame(&mut app, &mut Vec::new());
+    for ch in "secret".chars() {
+        press(&mut ui, &mut app, ch, false);
+    }
+    key(&mut ui, &mut app, Key::Enter);
+    until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+    assert_eq!(std::fs::read_to_string(home.join("box/note")).unwrap(), "x");
 }
 
 #[test]

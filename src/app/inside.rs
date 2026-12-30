@@ -104,16 +104,41 @@ pub fn read(path: &Path, listed: &Listed) -> Loaded {
     loaded
 }
 
+/// A folder of its own below `under`, in the one of this run. What runs that have ended left is
+/// taken away; another window's stays, as it may still be shown there.
+fn fresh(under: &Path) -> io::Result<PathBuf> {
+    let run = under.join(std::process::id().to_string());
+    std::fs::create_dir_all(&run)?;
+    for left in std::fs::read_dir(under)?.flatten() {
+        if !Path::new("/proc").join(left.file_name()).exists() {
+            // one that stays is in nobody's way
+            let _ = std::fs::remove_dir_all(left.path());
+        }
+    }
+    for number in 1u32.. {
+        let at = run.join(number.to_string());
+        match std::fs::create_dir(&at) {
+            Err(error) if error.kind() == io::ErrorKind::AlreadyExists => {}
+            made => return made.map(|()| at),
+        }
+    }
+    Err(io::Error::other("no folder is free"))
+}
+
 /// Takes the member `name` out into a folder of its own below `under`, to be read only.
 fn take_out(archive: &Path, name: &Path, under: &Path) -> Result<PathBuf, String> {
     let said = |error: io::Error| error.to_string();
-    let bytes = ops::read_member(archive, name, None, LARGEST).map_err(said)?;
+    let bytes = ops::read_member(archive, name, None, LARGEST).map_err(|error| {
+        match jobs::is_locked(&error.to_string()) {
+            true => "It is encrypted: copy it out to be asked for the passphrase".to_owned(),
+            false => said(error),
+        }
+    })?;
     if bytes.len() >= LARGEST {
         return Err("Too large to open from here: copy it out".to_owned());
     }
     let file = name.file_name().ok_or("It has no name")?;
-    std::fs::create_dir_all(under).map_err(said)?;
-    let at = under.join(file);
+    let at = fresh(under).map_err(said)?.join(file);
     std::fs::write(&at, bytes).map_err(said)?;
     std::fs::set_permissions(&at, PermissionsExt::from_mode(0o400)).map_err(said)?;
     Ok(at)
@@ -172,8 +197,7 @@ impl Files {
     /// `hands_on` says: by a program, or only here.
     pub(super) fn open_member(&mut self, ui: &mut Ui<Self>, path: PathBuf, hands_on: bool) {
         let Some((archive, names)) = self.members_of(std::slice::from_ref(&path)) else { return };
-        self.taken_out += 1;
-        let under = self.env.cache.join("inside").join(self.taken_out.to_string());
+        let under = self.env.cache.join("inside");
         let sender = ui.sender();
         std::thread::spawn(move || {
             let taken = take_out(&archive, &names[0], &under);

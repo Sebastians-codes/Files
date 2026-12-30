@@ -129,6 +129,7 @@ impl Files {
         ui: &mut Ui<Self>,
         archive: PathBuf,
         into: PathBuf,
+        only: Vec<PathBuf>,
         wrong: bool,
     ) {
         let name = shown(&archive);
@@ -139,7 +140,7 @@ impl Files {
         let prompt = ui.open(Prompt::new(title, "passphrase").secret());
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(word) => {
-                Some(Msg::Unlock(archive.clone(), into.clone(), word.clone()))
+                Some(Msg::Unlock(archive.clone(), into.clone(), only.clone(), word.clone()))
             }
             _ => None,
         });

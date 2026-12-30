@@ -131,8 +131,7 @@ impl Files {
             return;
         }
         self.go_to(ui, Spot { path: folder.to_owned(), usage: false });
-        // a list that leaves it out would have the cursor on another, which the next key hits;
-        // both changed in one look: news of a half changed one ends the search for the name
+        // a list that leaves it out would have the cursor on another, which the next key hits
         let unfiltered = !std::mem::take(&mut self.listing_mut().look.filter).is_empty();
         if name.as_bytes().starts_with(b".") && !self.hidden {
             self.toggle_hidden(ui);
