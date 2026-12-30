@@ -50,6 +50,7 @@ const PROBES: &[Probe] = &[
         room.folder()
     }),
     probe("rows", LIST, Room::folder),
+    probe("rows", GRID, Room::folder),
     probe("preview", LIST, Room::folder),
     Probe {
         values: &["20", "40"],
@@ -84,6 +85,7 @@ const PROBES: &[Probe] = &[
     probe("group", LIST, Room::folder),
     probe("hidden", LIST, Room::folder),
     probe("endings", LIST, Room::folder),
+    probe("endings", GRID, Room::folder),
     probe("sizes", LIST, Room::folder),
     probe("dates", LIST, Room::folder),
     Probe { values: &["size", "kind,modified"], ..probe("columns", LIST, Room::folder) },
@@ -323,7 +325,8 @@ fn check(probe: &Probe) {
     let mut said: Vec<(&str, String)> = Vec::new();
     for word in values {
         // its folders are the same each time: what a view says of them must not depend on it
-        let test = format!("setting-{option}");
+        let view = if *beside == GRID { "-grid" } else { "" };
+        let test = format!("setting-{option}{view}");
         let begun = look(Room::new(&test, &format!("{beside}{option} = {word}\n")));
         if !OPTIONS[position(option)].group.is_empty() {
             let mut room = Room::new(&test, beside);
@@ -341,9 +344,9 @@ fn check(probe: &Probe) {
 #[test]
 fn every_setting_does_something_and_something_else_for_each_value() {
     for option in OPTIONS {
-        let probed = PROBES.iter().filter(|probe| probe.option == option.name).count();
+        let probed = PROBES.iter().any(|probe| probe.option == option.name);
         let waits = NOT_YET.contains(&option.name);
-        assert_eq!(probed, usize::from(!waits), "{}: probed or not there yet", option.name);
+        assert!(probed != waits, "{}: probed or not there yet", option.name);
     }
     let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {

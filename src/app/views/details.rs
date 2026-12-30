@@ -189,9 +189,7 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
         };
         canvas.text(x, 0, &said, style);
     }
-    if spacing.rows == Rows::Tight {
-        canvas.style(1, 0, canvas.width() - 2, Style::UNDERLINE);
-    } else {
+    if spacing.rows != Rows::Tight {
         canvas.hline(1, 1, canvas.width() - 2, theme.border, '─');
     }
 }
