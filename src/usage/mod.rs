@@ -1,0 +1,18 @@
+//! Disk use: what takes the room below a folder, as rings and as a list.
+//!
+//! The chart knows names and sizes, not files: [`Piece`] is all it is given.
+
+mod arcs;
+mod glide;
+mod ink;
+mod middle;
+mod paint;
+mod scan;
+mod treemap;
+mod view;
+
+pub use arcs::{Arc, LEVELS, Piece, lay, under};
+pub use paint::{Dial, Slice, Window, paint};
+pub use scan::Scan;
+pub use treemap::squarify;
+pub use view::{UsageEvent, UsageView};

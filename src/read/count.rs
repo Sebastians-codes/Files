@@ -18,7 +18,9 @@ use rustix::io::Errno;
 use super::entry::Kind;
 use super::stat::{lock, read_names};
 
-const THREADS: usize = 8;
+/// A thread waits for the disk far more than it works, and so there are more than cores: with
+/// nothing cached the disk answers many at once, and 8 threads left it waiting.
+const THREADS: usize = 32;
 /// Between two rounds of news while it counts.
 const GAP: Duration = Duration::from_millis(60);
 
