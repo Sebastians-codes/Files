@@ -1,6 +1,8 @@
 //! What poppler's programs tell of a PDF, and its pages as they look.
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
@@ -16,6 +18,8 @@ use super::tool::{self, Failed, Limits};
 
 /// More pages than anybody walks through; a broken file may claim any number.
 const PAGES: usize = 20_000;
+/// How much of a file's beginning and end is looked at.
+const ENDS: u64 = 1 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Paper {
@@ -58,9 +62,17 @@ fn run(
     tool::output(program, arguments, Limits::default(), cancel)
 }
 
+/// Whether it says so where that stands: at its end, or at its beginning if it was made to be
+/// shown while it is still loading.
 fn is_locked(path: &Path) -> bool {
-    let bytes = std::fs::read(path).unwrap_or_default();
-    bytes.windows(8).any(|window| window == b"/Encrypt")
+    let read = |file: &mut File, from: u64| {
+        let mut bytes = Vec::new();
+        _ = file.seek(SeekFrom::Start(from)).and_then(|_| file.take(ENDS).read_to_end(&mut bytes));
+        bytes.windows(8).any(|window| window == b"/Encrypt")
+    };
+    let Ok(mut file) = File::open(path) else { return false };
+    let long = file.metadata().map_or(0, |about| about.len());
+    read(&mut file, long.saturating_sub(ENDS)) || read(&mut file, 0)
 }
 
 fn paper(info: &str) -> Option<Paper> {
@@ -494,6 +506,8 @@ fn push_word(text: &mut String, word: &str) {
 
 #[cfg(test)]
 mod tests {
+    use std::io::Write;
+
     use super::*;
 
     #[test]
@@ -506,6 +520,28 @@ mod tests {
         assert_eq!(paper.title.as_deref(), Some("A paper: with a colon"));
         assert_eq!(paper.pages, [[595.276, 841.89], [842.0, 595.0], [595.0, 842.0]]);
         assert_eq!(super::paper("Title: nothing\nPages: 0\n"), None);
+    }
+
+    #[test]
+    fn a_lock_is_looked_for_at_both_ends_of_a_file_of_any_size() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/pdf-locks");
+        _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        let path = folder.join("large.pdf");
+        // mostly a hole: it takes no room, but none could hold it
+        let long = 1 << 42;
+        for (at, wanted) in [(None, false), (Some(500), true), (Some(long - 40), true)] {
+            let mut file = File::create(&path).unwrap();
+            file.set_len(long).unwrap();
+            if let Some(at) = at {
+                file.seek(SeekFrom::Start(at)).unwrap();
+                file.write_all(b"/Encrypt 5 0 R").unwrap();
+            }
+            assert_eq!(is_locked(&path), wanted, "{at:?}");
+        }
+        std::fs::write(&path, "/Encrypt").unwrap();
+        assert!(is_locked(&path));
+        std::fs::remove_file(&path).unwrap();
     }
 
     #[test]

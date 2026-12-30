@@ -79,6 +79,27 @@ fn what_is_wrapped_stays_under_its_beginning() {
 }
 
 #[test]
+fn a_text_that_several_threads_wrap_is_wrapped_as_by_one() {
+    let line = |i: usize| format!("{i} {}", "words and ".repeat(i % 40));
+    let all: String = (0..30_000).map(|i| line(i) + "\n").collect();
+    assert!(all.len() > 5 * SHARE);
+    let text = Text::new(all);
+    let starts = starts(&text, 50);
+    assert_eq!((starts.len(), starts[0]), (30_001, 0));
+    for i in 0..30_000 {
+        assert_eq!(starts[i + 1] - starts[i], 1 + breaks(text.line(i), 50).len() as u32, "{i}");
+    }
+    assert_eq!(super::starts(&Text::new(String::new()), 50), [0]);
+
+    // but not one with a line that is as long as others are whole
+    for (long, is_wrapped) in [(LONGEST as usize, true), (LONGEST as usize + 1, false)] {
+        let mut code = plain(&"x".repeat(long));
+        code.set_wrap(true);
+        assert_eq!(shown(&mut code, 23, 3)[2].is_empty(), !is_wrapped);
+    }
+}
+
+#[test]
 fn the_same_line_stays_when_the_width_changes() {
     let text: String = (0..50).map(|i| format!("{i} and some more words\n")).collect();
     let mut code = plain(&text);

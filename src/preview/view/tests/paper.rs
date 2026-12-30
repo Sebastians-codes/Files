@@ -216,6 +216,34 @@ fn a_terminal_without_pictures_shows_the_words() {
 }
 
 #[test]
+fn the_paragraphs_of_a_paper_wrap_at_any_width_whatever_is_pressed() {
+    let mut rig = Rig::new("paper-wraps");
+    let lines =
+        ["Of all the words that stand in here on the page,", "the very last one is a needle"];
+    // in type small enough for a paragraph of whole lines
+    let text = pdf(&[&lines, &["Next"]], CHAPTERS, "").replace("/F 24 Tf 30 TL", "/F 10 Tf 12 TL");
+    let book = rig.file("long.pdf", &text);
+    rig.show(&book);
+    rig.settle();
+    let is_whole = |rig: &Rig| {
+        let (all, w) = (rig.all(), rig.ui.size().w as usize);
+        assert!(all.contains("Of all the words") && all.contains("needle"), "{all}");
+        assert!(all.lines().all(|line| line.chars().count() < w), "{all}");
+    };
+    is_whole(&rig);
+    assert!(rig.all().contains("the page, the very"), "one paragraph: {}", rig.all());
+    rig.ui.resize(32, 14);
+    rig.frame();
+    is_whole(&rig);
+    // a page has its whole in view with it, and a text file its long lines
+    rig.write("w");
+    is_whole(&rig);
+    rig.ui.resize(44, 14);
+    rig.frame();
+    is_whole(&rig);
+}
+
+#[test]
 fn a_paper_that_cannot_be_read_says_why() {
     let mut rig = Rig::new("paper-broken");
     let broken = rig.file("broken.pdf", "%PDF-1.4\nand nothing more\n");

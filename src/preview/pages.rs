@@ -21,6 +21,8 @@ const STEPS: [i32; 12] = [25, 33, 50, 67, 80, 100, 125, 150, 200, 250, 300, 400]
 /// No page is drawn with more pixels than this, nor longer.
 const PIXELS: f32 = 24e6;
 const LONGEST: f32 = 8000.0;
+/// Neighbours of what shows are drawn too, as long as all together have no more pixels.
+const KEPT: i64 = 60_000_000;
 /// How many pages are drawn at the same time.
 const JOBS: usize = 3;
 /// Blank rows between two pages.
@@ -334,6 +336,15 @@ impl Pages {
         let (first, end) = (shown.start, shown.end);
         let near = [Some(end), first.checked_sub(1), Some(end + 1)];
         let near = near.into_iter().flatten().filter(|&page| page < self.places.len());
+        let pixels = |page: usize| {
+            let size = self.places[page].print.size;
+            i64::from(size.w) * i64::from(size.h)
+        };
+        let mut left = KEPT - shown.clone().map(pixels).sum::<i64>();
+        let near = near.take_while(|&page| {
+            left -= pixels(page);
+            left >= 0
+        });
         let wanted: Vec<usize> = shown.chain(near).collect();
         let places = &self.places;
         self.jobs.retain(|job| {

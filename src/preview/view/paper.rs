@@ -325,6 +325,8 @@ impl Preview {
             't' => self.toggle_contents(cx.ui.rect().w),
             'n' | ']' => self.step_chapter(true),
             'p' | '[' => self.step_chapter(false),
+            // the text of a paper has whole paragraphs for lines: it is never shown unwrapped
+            'w' => matches!(self.content, Content::Code(_)),
             _ => false,
         }
     }

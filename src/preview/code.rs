@@ -2,8 +2,10 @@
 //! nothing of files, and whoever holds it hands it the keys and the pointer.
 
 use std::borrow::Cow;
+use std::num::NonZero;
 use std::ops::Range;
 use std::sync::Arc;
+use std::thread;
 
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::ThemeRole;
@@ -15,8 +17,12 @@ use qxtui::{Color, Point, Rect};
 use super::scroll::Rows;
 use super::text::{TAB, Text};
 
-/// A longer text isn't wrapped: where each of its rows begins would take too long to find.
-const WRAPPED: usize = 4 << 20;
+/// How much of a text one thread wraps: with more of it, others help.
+const SHARE: usize = 1 << 20;
+const THREADS: usize = 8;
+/// A text with a longer line, in columns, isn't wrapped: that line would be gone through for
+/// every frame.
+const LONGEST: i32 = 1 << 20;
 
 /// A line and a byte in it.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,13 +160,8 @@ impl Code {
         self.area = area;
         if !same_wide {
             self.starts.clear();
-            if self.wrap && self.text.widest > area.w && self.text.all().len() <= WRAPPED {
-                let mut row = 0;
-                self.starts.push(0);
-                for line in 0..self.text.len() {
-                    row += 1 + breaks(self.text.line(line), area.w).len() as u32;
-                    self.starts.push(row);
-                }
+            if self.wrap && (area.w + 1..=LONGEST).contains(&self.text.widest) {
+                self.starts = starts(&self.text, area.w);
             }
         }
         self.rows.fit(area.h, self.row_of(self.text.len()));
@@ -674,6 +675,35 @@ fn hang(line: &str, columns: i32) -> i32 {
         (Some((first, _)), _) => first,
         (None, _) => 0,
     }
+}
+
+/// The row each line begins at when the text is wrapped to `columns`, and the one after them all.
+fn starts(text: &Text, columns: i32) -> Vec<u32> {
+    let threads = (text.all().len() / SHARE + 1).min(THREADS);
+    let threads = threads.min(thread::available_parallelism().map_or(1, NonZero::get));
+    let mut starts = vec![0; text.len() + 1];
+    let share = text.len().div_ceil(threads).max(1);
+    let count = |from: usize, rows: &mut [u32]| {
+        for (line, rows) in (from..).zip(rows) {
+            *rows = 1 + breaks(text.line(line), columns).len() as u32;
+        }
+    };
+    thread::scope(|scope| {
+        let mut shares = starts[1..].chunks_mut(share).enumerate();
+        let own = shares.next();
+        for (at, rows) in shares {
+            scope.spawn(move || count(at * share, rows));
+        }
+        if let Some((_, rows)) = own {
+            count(0, rows);
+        }
+    });
+    let mut row = 0;
+    for start in &mut starts {
+        row += *start;
+        *start = row;
+    }
+    starts
 }
 
 /// Where the rows after the first begin when a line is wrapped to `columns`: after a blank, or

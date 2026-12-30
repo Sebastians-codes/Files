@@ -107,6 +107,28 @@ fn pages_lie_under_one_another_and_one_reads_the_upper_one() {
 }
 
 #[test]
+fn neighbours_are_kept_ready_until_they_are_too_many_pixels() {
+    let mut pages = pages(Zoom::Fit);
+    let next = |pages: &mut Pages| {
+        let mut wanted = Vec::new();
+        while let Some((page, print)) = pages.wants() {
+            pages.begun(page, print, Cancel::default());
+            wanted.push(page);
+        }
+        wanted
+    };
+    pages.go_to_page(5);
+    assert_eq!(next(&mut pages), [5, 6, 4]);
+    // 24 million each: the next one still is within what may be kept, the one before is not
+    pages.fit(Rect::new(0, 2, 63, 20), Size::new(24, 48));
+    pages.set_zoom(Zoom::By(400));
+    pages.go_to_page(5);
+    let size = pages.places[5].print.size;
+    assert!(i64::from(size.w) * i64::from(size.h) > KEPT / 3, "{size:?}");
+    assert_eq!(next(&mut pages), [5, 6]);
+}
+
+#[test]
 fn whole_pages_are_turned_and_others_scrolled() {
     let mut whole = pages(Zoom::Whole);
     let down = KeyEvent::of(Key::PageDown);
