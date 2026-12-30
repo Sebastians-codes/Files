@@ -189,6 +189,14 @@ impl Stage {
                 self.paint_picture(canvas, cover, margins(cover), cell);
                 y = if self.image.is_empty() { cover.bottom() } else { self.image.bottom() } + 1;
             }
+            // without a cover, a note stands for it where there is a row to spare
+            if !has_cover && y >= area.y + 2 {
+                let accent = canvas.color(ThemeRole::Accent);
+                let at = Rect::new(area.x + area.w / 2 - 1, y - 2, 2, 1);
+                let mark = Part::Mark { sign: Sign::Music, ink: accent, ground: bg };
+                canvas.part(mark, at, PartState::default());
+                canvas.text(at.x, at.y, "♪", TextStyle { fg: accent, ..dim });
+            }
             Rect::new(area.x + (area.w - wide) / 2, y, wide, rows)
         };
         for (y, (name, value)) in (table.y..area.bottom()).zip(details) {

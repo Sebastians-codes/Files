@@ -249,6 +249,13 @@ fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
     };
     let left = x + (wide - width::of_text(&said)) / 2;
     let middle = area.y + area.h / 2;
+    // the kind's sign over the ending, where the page has a row for it
+    if area.h >= 3 {
+        let at = Rect::new(x + (wide - 2) / 2, middle - 1, 2, 1);
+        let mark = Part::Mark { sign: kind.sign(), ink: tint, ground: theme.faint };
+        canvas.part(mark, at, PartState::default());
+        canvas.text(at.x, at.y, kind.letter(), ink(tint, theme.faint));
+    }
     canvas.text(left, middle, &said, ink(tint, theme.faint));
     canvas.style(left, middle, width::of_text(&said), Style::BOLD);
 }

@@ -602,9 +602,10 @@ impl Files {
         ui.set_collapsed(panes.split, shows.big);
         ui.set_collapsed(panes.big, !shows.big);
         ui.set_collapsed(panes.side, !shows.side);
-        // what is put away must not play or read on
+        // what is put away, or lies under the large one, must not play or read on
+        let beside = |shows: Shows| shows.side && !shows.big;
         for (pane, shown, before) in
-            [(panes.side, shows.side, was.side), (panes.big, shows.big, was.big)]
+            [(panes.side, beside(shows), beside(was)), (panes.big, shows.big, was.big)]
         {
             if before && !shown {
                 ui.with(self, pane, |preview, cx| preview.clear(cx));
@@ -970,7 +971,7 @@ fn first_places(env: &Env) -> Vec<Item> {
     let home = env.desktop.home.clone();
     vec![
         Item::Head("PLACES"),
-        place("Home".to_owned(), home, (Sign::Folder, "⌂", theme.accent)),
+        place("Home".to_owned(), home, (Sign::Home, "⌂", theme.accent)),
         trash_place(&env.ops.data),
     ]
 }
@@ -993,12 +994,12 @@ fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
     let mut items = vec![Item::Head("PLACES")];
     for found in desktop::places::places(dirs) {
         let look = match found.kind {
-            PlaceKind::Home => (Sign::Folder, "⌂", theme.accent),
-            PlaceKind::Documents => (Sign::File, "≡", theme.text),
-            PlaceKind::Downloads => (Sign::ArrowDown, "↓", theme.success),
-            PlaceKind::Pictures => (Sign::Folder, "▨", theme.success),
-            PlaceKind::Music => (Sign::Bell, "♪", theme.warning),
-            PlaceKind::Videos => (Sign::Play, "▶", theme.danger),
+            PlaceKind::Home => (Sign::Home, "⌂", theme.accent),
+            PlaceKind::Documents => (Sign::Text, "≡", theme.text),
+            PlaceKind::Downloads => (Sign::Download, "↓", theme.success),
+            PlaceKind::Pictures => (Sign::Picture, "▨", theme.success),
+            PlaceKind::Music => (Sign::Music, "♪", theme.warning),
+            PlaceKind::Videos => (Sign::Film, "▶", theme.danger),
             _ => folder,
         };
         let name = found.name.to_string_lossy().into_owned();
@@ -1552,6 +1553,25 @@ mod tests {
             key(&mut ui, &mut app, Key::Space);
             assert!(!app.shows.big && !app.shows.side);
         }
+    }
+
+    #[test]
+    fn the_preview_beside_is_put_away_while_the_large_one_covers_it() {
+        let (mut ui, mut app, _) = window("app-covered");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'j', false);
+        press(&mut ui, &mut app, 'i', false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(app.shows.side);
+        let side = |ui: &mut Ui<Files>, app: &Files| {
+            ui.get_mut(app.panes.side).and_then(|preview| preview.path().map(Path::to_owned))
+        };
+        let shown = side(&mut ui, &app);
+        assert!(shown.is_some());
+        key(&mut ui, &mut app, Key::Space);
+        assert_eq!(side(&mut ui, &app), None);
+        key(&mut ui, &mut app, Key::Escape);
+        assert_eq!(side(&mut ui, &app), shown);
     }
 
     #[test]

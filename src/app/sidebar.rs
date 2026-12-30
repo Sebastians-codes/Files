@@ -144,8 +144,9 @@ pub fn set_drives(items: &mut Vec<Item>, drives: Vec<(Volume, Option<Usage>)>) {
         });
         let name = if path.as_os_str() == "/" { "System".to_owned() } else { volume.name };
         let (sign, letter) = match volume.kind {
-            DriveKind::Internal => (Sign::Save, "▤"),
-            _ => (Sign::ArrowUp, "↑"),
+            DriveKind::Internal => (Sign::Drive, "▤"),
+            DriveKind::Removable => (Sign::Usb, "↑"),
+            DriveKind::Optical => (Sign::Drive, "↑"),
         };
         Some(Item::Place { name, path, sign, letter, tint: theme.dim, full })
     });
