@@ -1480,9 +1480,7 @@ impl App for Files {
                 ui.picture_then(still, cells, then);
             }
             Msg::Drawn(path, look, picture) => {
-                if let Some(held) = self.peeks.with_photos(&path) {
-                    held.made = Some((look, picture));
-                }
+                self.peeks.painted(&path, look, picture, self.before.is_some());
             }
             Msg::Plain(look, picture) => _ = self.peeks.plain.insert(look, Some(picture)),
             Msg::Rise(path, up) => {
@@ -2237,6 +2235,22 @@ pub(super) mod tests {
         }
         drop_on(&mut ui, &mut app, &input, "m20", &from.join("c"));
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("m20/c").exists());
+    }
+
+    #[test]
+    fn a_pasted_path_with_the_pointer_on_a_tab_goes_to_the_folder_shown() {
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-tab");
+        press(&mut ui, &mut app, 't', true);
+        until(&mut ui, &mut app, |app| app.tabs.len() == 2);
+        app.open(&mut ui, home.join("box"));
+        until(&mut ui, &mut app, |app| app.listing().len() == 0);
+        app.go_to_tab(0);
+        app.titles(&mut ui);
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        assert_eq!(cell_of(&mut ui, &mut app, "box").1, 0, "the tab is what the pointer is on");
+        paste_on(&mut ui, &mut app, &input, "box", &from.join("c"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+        assert!(!home.join("box/c").exists());
     }
 
     #[test]
@@ -3418,6 +3432,22 @@ pub(super) mod tests {
         carry(&mut ui, &mut app, "inner", onto, false);
         mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+    }
+
+    #[test]
+    fn nothing_is_dragged_out_of_a_drives_trash() {
+        let (mut ui, mut app, home) = carrying("app-carry-drive-trash");
+        let uid = rustix::process::getuid().as_raw();
+        let files = home.join(format!(".Trash-{uid}/files"));
+        std::fs::create_dir_all(files.join("kept")).unwrap();
+        std::fs::write(files.join("thrown"), "x").unwrap();
+        app.open(&mut ui, files.clone());
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let onto = at(&mut ui, &mut app, "kept");
+        carry(&mut ui, &mut app, "thrown", onto, false);
+        assert!(ui.drag().is_none());
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        assert!(files.join("thrown").exists() && app.jobs.is_empty());
     }
 
     #[test]

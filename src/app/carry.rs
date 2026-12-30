@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Drag, DragData, DropEffect, MenuItem, Ui};
+use qxtui::core::{ContextMenu, Drag, DragData, DropEffect, MenuItem, Offer, Ui};
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
 use super::{Files, Msg, peek};
-use crate::ops::Op;
+use crate::ops::{Op, in_drive_trash};
 use crate::settings::Drag as Rule;
 
 /// How long a drag rests on a folder before it is opened.
@@ -105,7 +105,7 @@ impl Press {
 
 impl Files {
     pub fn is_trash(&self, path: &Path) -> bool {
-        path.starts_with(self.env.ops.data.join("Trash"))
+        path.starts_with(self.env.ops.data.join("Trash")) || in_drive_trash(path)
     }
 
     /// A press on the entry `at` of the pane in use. `None`: it is no beginning of a drag,
@@ -309,6 +309,10 @@ impl Files {
     }
 
     pub fn over_tab(&self, drag: &Drag, tab: usize) -> DropEffect {
+        // where a pasted path was let go nobody says: no tab is meant
+        if drag.offer().is_some_and(Offer::is_pasted) {
+            return DropEffect::None;
+        }
         let Some(into) = self.tabs.get(tab).map(|tab| tab.folder.path().to_owned()) else {
             return DropEffect::None;
         };
