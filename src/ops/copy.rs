@@ -88,6 +88,7 @@ impl Job<'_> {
             });
         if lasting && !self.resuming {
             self.journal = Journal::open(self.dirs, moving, sources, into);
+            self.send_progress();
         }
         for (source, target) in items {
             if !self.control.go() {

@@ -83,7 +83,7 @@ pub fn look(path: &Path, types: &Types, thumbs: &Thumbs) -> Result<Looked, Faile
             Body::Media { format, small: small.filter_map(|e| thumbs.cached(path, e)).next() }
         }
         Kind::Pdf | Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => {
-            Body::Nothing("No preview for this kind of file")
+            Body::Nothing("No preview")
         }
     };
     Ok(Looked { facts, body })

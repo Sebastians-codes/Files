@@ -85,9 +85,6 @@ pub enum Op {
     /// Out of an archive into `into`. All of it: one thing as it is, several in a folder named
     /// after the archive. `only` these [`Member::name`]s: each as it is, without the folders
     /// they are all in.
-    ///
-    /// The passphrase goes to `bsdtar` on its command line, which other users of the machine can
-    /// read while it runs: `bsdtar` takes it no other way without a terminal.
     Extract {
         archive: PathBuf,
         into: PathBuf,
@@ -133,6 +130,8 @@ pub struct Progress {
     /// Bytes a second, lately.
     pub speed: u64,
     pub current: PathBuf,
+    /// It is in the journal: cut off from now on, it can be finished later.
+    pub noted: bool,
 }
 
 /// Something is where something else is to go.
