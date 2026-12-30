@@ -6,9 +6,9 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qxtui::Size;
-use qxtui::core::Picture;
+use qxtui::core::{Cancel, Picture};
 
-use super::lanes::Lanes;
+use super::lanes::{Lanes, Work};
 use crate::preview::{Edge, Failed, Thumb, Thumbs, Types};
 
 /// Past this many, those out of view are dropped, and fetched from the cache when back.
@@ -16,6 +16,14 @@ const KEPT: usize = 600;
 
 /// A file as it was when its picture was asked for, and how large it is to be.
 pub type Of = (PathBuf, i128, Edge);
+
+impl Work for Of {
+    type Thing = (PathBuf, Edge);
+
+    fn thing(&self) -> Self::Thing {
+        (self.0.clone(), self.2)
+    }
+}
 
 struct Held {
     time: i128,
@@ -38,19 +46,15 @@ impl Pictures {
         types: &Types,
         done: impl Fn(Of, Option<Thumb>) + Clone + Send + 'static,
     ) {
-        let (cache, tell) = (thumbs.clone(), done.clone());
-        let quick = move |of: &Of| {
-            let thumb = cache.cached(&of.0, of.2);
-            thumb.map(|thumb| tell(of.clone(), Some(thumb))).is_some()
-        };
+        let cache = thumbs.clone();
+        let quick = move |of: &Of| cache.cached(&of.0, of.2).map(Some);
         let (thumbs, types) = (thumbs.clone(), Arc::clone(types));
         let at_once = thumbs.at_once();
-        self.lanes.start(at_once, quick, move |of, cancel| {
+        let slow = move |of: &Of, cancel: &Cancel| {
             let made = thumbs.get(&of.0, &types(&of.0), of.2, cancel);
-            if !matches!(made, Err(Failed::Cancelled)) {
-                done(of, made.ok());
-            }
-        });
+            (!matches!(made, Err(Failed::Cancelled))).then(|| made.ok())
+        };
+        self.lanes.start(at_once, quick, slow, done);
     }
 
     /// The picture of `path`; while a new one is made, the one there was.

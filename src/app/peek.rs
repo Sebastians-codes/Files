@@ -15,7 +15,7 @@ use qxtui::Size;
 use qxtui::core::{Cancel, Picture};
 
 use super::folder_art::{self, Image, Tones};
-use super::lanes::Lanes;
+use super::lanes::{Lanes, Work};
 use crate::desktop::places::PlaceKind;
 use crate::preview::{Edge, Failed, Thumb, Thumbs, Types, media};
 use crate::read::{Watch, watch_folder};
@@ -48,6 +48,14 @@ pub struct Of {
     wish: Wish,
     /// Counts the changes in it since it is held.
     change: u32,
+}
+
+impl Work for Of {
+    type Thing = (PathBuf, Wish);
+
+    fn thing(&self) -> Self::Thing {
+        (self.path.clone(), self.wish)
+    }
 }
 
 /// What a folder's own picture was made for.
@@ -144,20 +152,19 @@ impl Peeks {
         let quick = move |of: &Of| {
             let kept =
                 |file: &Path, _: &str, edge| cache.cached(file, edge).map(Some).ok_or(Unmade);
-            let found = look(of, &Cancel::default(), kept, &by_name, &tell);
-            found.map(|found| tell(News::Found(of.clone(), found))).is_ok()
+            look(of, &Cancel::default(), kept, &by_name, &tell).ok()
         };
         let (thumbs, types, tell) = (thumbs.clone(), Arc::clone(types), Arc::clone(&told));
         let at_once = thumbs.at_once();
-        self.lanes.start(at_once, quick, move |of, cancel| {
+        let slow = move |of: &Of, cancel: &Cancel| {
             let made = |file: &Path, mime: &str, edge| match thumbs.get(file, mime, edge, cancel) {
                 Err(Failed::Cancelled) => Err(Unmade),
                 made => Ok(made.ok()),
             };
-            if let Ok(found) = look(&of, cancel, made, &types, &tell) {
-                tell(News::Found(of, found));
-            }
-        });
+            look(of, cancel, made, &types, &tell).ok()
+        };
+        let tell = Arc::clone(&told);
+        self.lanes.start(at_once, quick, slow, move |of, found| tell(News::Found(of, found)));
         let painting = Arc::clone(&self.painting);
         std::thread::spawn(move || {
             loop {
@@ -204,14 +211,15 @@ impl Peeks {
         }
     }
 
-    /// Takes in what was found, and says whether the folder had nothing to show before.
+    /// Takes in what was found, and says whether the folder had nothing to show before. What was
+    /// found before it changed is shown until it has been looked into again.
     pub fn made(&mut self, of: &Of, found: Found) -> bool {
-        let Some(held) = self.held.get_mut(&of.path).filter(|held| held.of == *of) else {
+        let Some(held) = self.held.get_mut(&of.path).filter(|held| held.of.wish == of.wish) else {
             return false;
         };
         let Found { photos, watch } = found;
         let first = held.photos.is_empty() && !photos.is_empty();
-        held.known = true;
+        held.known = held.of == *of;
         held.watch = watch;
         held.photos = photos.into();
         held.asked = None;
@@ -592,7 +600,8 @@ mod tests {
         // changed: asked again, and what it showed stays meanwhile
         peeks.want(vec![(path("a"), 2)], &near(&["a"]), wish);
         assert_eq!((queued(&peeks), peeks.held[&path("a")].photos.len()), (vec![path("a")], 1));
-        assert!(!peeks.made(&first, none()), "an old answer");
+        let other = Of { wish: Wish { hidden: true, ..wish }, ..first.clone() };
+        assert!(!peeks.made(&other, none()), "nobody wants that any more");
         assert!(peeks.with_photos(&path("a")).is_some());
         // the last photo is gone: a picture still being painted comes too late
         let second = peeks.lanes.all().swap_remove(0);
@@ -641,5 +650,27 @@ mod tests {
         let changed = want(&mut peeks);
         assert_eq!(changed.len(), 1);
         assert!(changed[0] != of);
+    }
+
+    #[test]
+    fn a_folder_that_changes_all_the_time_shows_what_was_found_and_is_asked_again() {
+        let mut peeks = Peeks::default();
+        let wish =
+            Wish { size: Size::new(40, 30), hidden: false, limit: 0, shown: FolderPictures::Local };
+        let path = PathBuf::from("a");
+        let want = |peeks: &mut Peeks, time| {
+            peeks.want(vec![(path.clone(), time)], &HashSet::from([path.clone()]), wish);
+            peeks.lanes.all()
+        };
+        let asked = want(&mut peeks, 1).swap_remove(0);
+        peeks.again(&path);
+        let after = want(&mut peeks, 2).swap_remove(0);
+        assert!(after != asked);
+        assert!(peeks.made(&asked, Found { photos: vec![Image::new(1, 1)], watch: None }));
+        assert!(peeks.with_photos(&path).is_some());
+        assert_eq!(want(&mut peeks, 2), std::slice::from_ref(&after), "it has changed since");
+        assert!(!peeks.made(&after, Found { photos: Vec::new(), watch: None }));
+        assert!(want(&mut peeks, 2).is_empty());
+        assert!(peeks.with_photos(&path).is_none());
     }
 }
