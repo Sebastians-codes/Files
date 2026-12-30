@@ -174,6 +174,7 @@ pub enum Msg {
     Found(u64, crate::read::Found),
     FindText(String),
     FindEnter,
+    FindWithin(Within),
     Reveal,
     Job(u64, ops::Event),
     Done(u64, ops::Summary),
@@ -1245,6 +1246,10 @@ impl App for Files {
                     self.enter(ui);
                 }
             }
+            Msg::FindWithin(within) => {
+                self.open_find(ui, within);
+                self.changed(ui);
+            }
             Msg::Reveal => self.reveal_in_folder(ui),
             Msg::Job(id, event) => self.job_news(ui, id, event),
             Msg::Done(id, summary) => self.job_done(ui, id, summary),
@@ -2116,6 +2121,29 @@ mod tests {
         key(&mut ui, &mut app, Key::Escape);
         assert!(app.tab().find.is_none());
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    }
+
+    #[test]
+    fn contents_is_pressed_in_the_search_bar_and_the_field_keeps_the_keyboard() {
+        let (mut ui, mut app, _) = window("app-find-bar");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'S', false);
+        frames(&mut ui, &mut app);
+        let strip = ui.rect(app.bar.within);
+        assert_eq!(strip.w, 19, "both words and their caps");
+        click(&mut ui, &mut app, strip.right() - 4, strip.y);
+        assert!(app.tab().find.as_ref().is_some_and(|find| find.within == Within::Contents));
+        assert_eq!(ui.focused(), Some(app.bar.field.raw()));
+        click(&mut ui, &mut app, strip.x + 2, strip.y);
+        assert!(app.tab().find.as_ref().is_some_and(|find| find.within == Within::Names));
+        // sorted, the way back to the best first stands beside them and is pressed
+        app.sort_by(Sort::Name);
+        frames(&mut ui, &mut app);
+        let strip = ui.rect(app.bar.within);
+        let row = ui.screen().row_text(strip.y);
+        assert!(row.contains("Best first"), "{row}");
+        click(&mut ui, &mut app, strip.right() + 4, strip.y);
+        assert!(app.listing().look.sort == Sort::Found);
     }
 
     #[test]
