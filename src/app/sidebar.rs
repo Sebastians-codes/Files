@@ -6,7 +6,7 @@ use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
-use qxtui::core::{Cx, Flags, View, Widget};
+use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
 
@@ -52,6 +52,8 @@ pub struct Sidebar {
     hover: Option<usize>,
     /// The first row in view, where there are more than the window holds.
     top: i32,
+    /// The place that what is dragged over the window would go into.
+    over: Option<usize>,
 }
 
 impl Widget<Files> for Sidebar {
@@ -78,7 +80,7 @@ impl Widget<Files> for Sidebar {
                         *path == cx.app.tab().folder.path() && !matches!(role, Role::Connect);
                     // a drive that is not mounted has nothing to show yet
                     let away = matches!(role, Role::Drive(v) if v.mounted.is_none());
-                    let hover = cx.hovered() && self.hover == Some(at);
+                    let hover = self.over == Some(at) || cx.hovered() && self.hover == Some(at);
                     let (fg, lit) = row_colors(canvas, current);
                     let bg = if current || hover { lit } else { theme.panel_bg };
                     let band = Rect::new(0, y, width, 1);
@@ -179,6 +181,50 @@ impl Widget<Files> for Sidebar {
         }
     }
 
+    fn drag_over(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &mut Drag,
+        at: qxtui::Point,
+    ) -> DropEffect {
+        // where a pasted path was let go nobody says: it is taken, and no place is meant
+        if drag.offer().is_some_and(Offer::is_pasted) {
+            return cx.app.drop_effect(drag);
+        }
+        let over = item_at(&cx.app.places, at.y + self.top).filter(|&at| holds(&cx.app.places[at]));
+        let effect = over.map_or(DropEffect::None, |_| cx.app.drop_effect(drag));
+        let over = over.filter(|_| effect != DropEffect::None);
+        if std::mem::replace(&mut self.over, over) != over {
+            cx.ui.repaint();
+        }
+        effect
+    }
+
+    fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
+        self.over = None;
+        cx.ui.repaint();
+    }
+
+    fn dropped(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &Drag,
+        at: qxtui::Point,
+        _effect: DropEffect,
+    ) {
+        if drag.offer().is_some_and(Offer::is_pasted) {
+            let into = cx.app.tab().folder.path().to_owned();
+            return cx.app.take_drop(&mut cx.ui, drag, into);
+        }
+        let Some(at) = item_at(&cx.app.places, at.y + self.top) else { return };
+        if let Item::Place { path, .. } = &cx.app.places[at]
+            && holds(&cx.app.places[at])
+        {
+            let path = path.clone();
+            cx.app.take_drop(&mut cx.ui, drag, path);
+        }
+    }
+
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {
         self.hover = None;
         cx.ui.repaint();
@@ -251,6 +297,16 @@ fn height(item: &Item) -> i32 {
     match item {
         Item::Place { full: Some(_), .. } => 2,
         _ => 1,
+    }
+}
+
+/// Whether a place is a folder that files can be put into.
+fn holds(item: &Item) -> bool {
+    match item {
+        Item::Place { role: Role::Recent | Role::Connect, .. } => false,
+        Item::Place { role: Role::Drive(volume), .. } => volume.mounted.is_some(),
+        Item::Place { .. } => true,
+        Item::Head(_) | Item::Gap => false,
     }
 }
 
