@@ -322,6 +322,21 @@ pub fn small(
     shot(None)
 }
 
+/// The PNG's middle filling `size`, four bytes a pixel.
+pub fn cover(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Failed> {
+    let Size { w, h } = size;
+    let filter =
+        format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=rgba");
+    let arguments = |command: &mut Command| {
+        command.args(["-v", "error", "-protocol_whitelist", "pipe", "-f", "png_pipe"]);
+        command.args(["-i", "pipe:0", "-vf", &filter, "-frames:v", "1"]);
+        command.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    };
+    let limits = Limits { bytes: bytes(size), ..Limits::default() };
+    let pixels = tool::piped("ffmpeg", arguments, png, limits, cancel)?;
+    if pixels.len() == bytes(size) { Ok(pixels) } else { Err(Failed::Because(UNREADABLE.into())) }
+}
+
 fn bytes(size: Size) -> usize {
     size.w as usize * size.h as usize * 4
 }
@@ -449,6 +464,20 @@ mod tests {
         let info = read_probe(said, Format::Png);
         assert_eq!(info.picture, Some(Look { width: 40.0, height: 30.0, rate: None }));
         assert_eq!(info.length, None);
+    }
+
+    #[test]
+    fn a_small_picture_fills_the_size_asked_for() {
+        let red = |command: &mut Command| {
+            command.args(["-v", "error", "-f", "lavfi", "-i", "color=c=red:s=8x2"]);
+            command.args(["-frames:v", "1", "-f", "image2pipe", "-c:v", "png", "pipe:1"]);
+        };
+        let png = tool::output("ffmpeg", red, Limits::default(), &Cancel::default()).unwrap();
+        let pixels = cover(png.into(), Size::new(6, 4), &Cancel::default()).unwrap();
+        assert_eq!(pixels.len(), 6 * 4 * 4);
+        assert!(pixels[0] > 200 && pixels[1] < 40 && pixels[3] == 255);
+        let broken = cover([1, 2, 3].into(), Size::new(6, 4), &Cancel::default());
+        assert!(broken.is_err());
     }
 
     #[test]

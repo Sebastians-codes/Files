@@ -1,6 +1,7 @@
 //! The window.
 
 mod actions;
+mod folder_art;
 mod format;
 mod jobs;
 mod kind;
@@ -8,6 +9,7 @@ mod model;
 mod open;
 mod paint;
 mod pathbar;
+mod peek;
 mod rename_many;
 mod rows;
 mod settings_page;
@@ -15,14 +17,16 @@ mod sidebar;
 mod thumbs;
 mod views;
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
+use std::time::Duration;
 
 use qxtui::Color;
 use qxtui::Point;
+use qxtui::anim::{Easing, Transition};
 use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
@@ -38,6 +42,7 @@ use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
+use peek::Peeks;
 use sidebar::{Item, Sidebar};
 use thumbs::Pictures;
 use views::{Column, Mode, Pane};
@@ -113,7 +118,10 @@ pub enum Msg {
     Answer(u64, Option<usize>),
     Drives(Vec<drives::Volume>),
     Usage(PathBuf, drives::Usage),
-    Places(Vec<Item>),
+    Places(Vec<Item>, HashMap<PathBuf, PlaceKind>),
+    Peek(peek::Of, Vec<folder_art::Image>),
+    /// How far up what has just been found in a folder has come.
+    Rise(PathBuf, f32),
     CutOff(Vec<ops::Unfinished>),
     Offered(Id<Modal<Files>>, Option<usize>),
     Quit,
@@ -183,6 +191,9 @@ pub struct Files {
     panes: Panes,
     shows: Shows,
     pictures: Pictures,
+    peeks: Peeks,
+    /// The user's folders that carry a sign, by where they are.
+    known: HashMap<PathBuf, PlaceKind>,
     permissions: actions::Permissions,
     renaming: Option<rename_many::RenameMany>,
     /// The file each preview, beside and large, was last given, as it was then.
@@ -648,6 +659,19 @@ impl Files {
     }
 
     /// Paints what the listing or the path changed.
+    /// Takes in what was found in a folder; the first pictures of one come up softly, unless
+    /// the theme holds things still.
+    fn peeked(&mut self, ui: &mut Ui<Self>, of: peek::Of, photos: Vec<folder_art::Image>) {
+        if !self.peeks.made(&of, photos) || ui.theme().shapes.glide == 0 {
+            return;
+        }
+        if let Some(held) = self.peeks.held.get_mut(&of.path) {
+            held.rise = 0.0;
+            let up = Transition { duration: RISE, easing: Easing::OutCubic, ..Default::default() };
+            ui.animate(0.0, 1.0, up, move |up| Msg::Rise(of.path.clone(), up));
+        }
+    }
+
     fn changed(&mut self, ui: &mut Ui<Self>) {
         self.follow(ui);
         self.status(ui);
@@ -887,7 +911,8 @@ impl App for Files {
                 }
                 sidebar::set_drives(&mut self.places, self.drives.clone());
             }
-            Msg::Places(places) => {
+            Msg::Places(places, known) => {
+                self.known = known;
                 self.places = places;
                 sidebar::set_drives(&mut self.places, self.drives.clone());
             }
@@ -935,6 +960,12 @@ impl App for Files {
                 let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
                 self.pictures.made(of, made);
             }
+            Msg::Peek(of, photos) => self.peeked(ui, of, photos),
+            Msg::Rise(path, up) => {
+                if let Some(held) = self.peeks.held.get_mut(&path) {
+                    held.rise = up;
+                }
+            }
         }
         self.changed(ui);
     }
@@ -968,21 +999,26 @@ fn trash_place(data: &Path) -> Item {
     place("Trash".to_owned(), data.join("Trash/files"), look)
 }
 
+/// How the user's own folders look beside the folder and in its list; `None` for the plain ones.
+fn place_look(kind: PlaceKind, theme: &Theme) -> Option<PlaceLook> {
+    Some(match kind {
+        PlaceKind::Home => (Sign::Folder, "⌂", theme.accent),
+        PlaceKind::Documents => (Sign::File, "≡", theme.text),
+        PlaceKind::Downloads => (Sign::ArrowDown, "↓", theme.success),
+        PlaceKind::Pictures => (Sign::Folder, "▨", theme.success),
+        PlaceKind::Music => (Sign::Bell, "♪", theme.warning),
+        PlaceKind::Videos => (Sign::Play, "▶", theme.danger),
+        _ => return None,
+    })
+}
+
 /// The user's folders and bookmarks. Looks at each, and one may be on a mount that is gone.
 fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
     let theme = Theme::default();
     let folder = (Sign::Folder, "■", theme.dim);
     let mut items = vec![Item::Head("PLACES")];
     for found in desktop::places::places(dirs) {
-        let look = match found.kind {
-            PlaceKind::Home => (Sign::Folder, "⌂", theme.accent),
-            PlaceKind::Documents => (Sign::File, "≡", theme.text),
-            PlaceKind::Downloads => (Sign::ArrowDown, "↓", theme.success),
-            PlaceKind::Pictures => (Sign::Folder, "▨", theme.success),
-            PlaceKind::Music => (Sign::Bell, "♪", theme.warning),
-            PlaceKind::Videos => (Sign::Play, "▶", theme.danger),
-            _ => folder,
-        };
+        let look = place_look(found.kind, &theme).unwrap_or(folder);
         let name = found.name.to_string_lossy().into_owned();
         items.push(place(name, found.path, look));
     }
@@ -995,6 +1031,13 @@ fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
     }
     items.push(trash_place(data));
     items
+}
+
+/// The user's folders that carry a sign.
+fn known(dirs: &desktop::Dirs) -> HashMap<PathBuf, PlaceKind> {
+    let places = desktop::places::places(dirs).into_iter();
+    let signed = places.filter(|place| folder_art::signed(place.kind));
+    signed.map(|place| (place.path, place.kind)).collect()
 }
 
 /// Under a previewed file's name: "3.0 kB · Today 12:44 · Picture".
@@ -1013,6 +1056,9 @@ fn detail(facts: &crate::preview::Facts) -> String {
     said.extend(kind.map(|kind| kind.word().to_owned()));
     said.join(" · ")
 }
+
+/// How long what is found in a folder takes to come up.
+const RISE: Duration = Duration::from_millis(280);
 
 /// Tells a file's type; the database is read by whoever asks first, off the window's thread.
 fn types(dirs: &desktop::Dirs) -> Types {
@@ -1082,6 +1128,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let pictures = Pictures::default();
     let sender = ui.sender();
     pictures.start(&env.cache, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
+    let peeks = Peeks::default();
+    let sender = ui.sender();
+    peeks.start(&env.cache, &types, move |of, photos| sender.post(Msg::Peek(of, photos)));
     let status = ui.add(page, Label::new("").height(1));
     ui.on(strip, |event| match event {
         TabsEvent::Selected(at) => Some(Msg::Tab(at)),
@@ -1119,6 +1168,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         panes,
         shows,
         pictures,
+        peeks,
+        known: HashMap::new(),
         previewing: [None, None],
         permissions: Default::default(),
         renaming: None,
@@ -1130,7 +1181,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     files.status(ui);
     let (desktop, ops, sender) = (files.env.desktop.clone(), files.env.ops.clone(), ui.sender());
     std::thread::spawn(move || {
-        sender.post(Msg::Places(places(&desktop, &ops.data)));
+        sender.post(Msg::Places(places(&desktop, &ops.data), known(&desktop)));
         let cut_off = ops::unfinished(&ops);
         if !cut_off.is_empty() {
             sender.post(Msg::CutOff(cut_off));

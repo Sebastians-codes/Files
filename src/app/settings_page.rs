@@ -101,6 +101,7 @@ impl Files {
         self.hidden = now.hidden;
         if (before.thumbnails, before.thumbnail_limit) != (now.thumbnails, now.thumbnail_limit) {
             self.pictures.forget();
+            self.peeks.forget();
         }
         self.look_again();
         if before.preview != now.preview {
