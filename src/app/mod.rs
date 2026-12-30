@@ -1989,9 +1989,9 @@ mod tests {
     #[test]
     fn a_start_without_settings_shows_the_grid_and_the_list_is_kept_where_chosen() {
         let (mut ui, mut app, _) = window("app-start-grid");
-        until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        ui.frame(&mut app, &mut Vec::new());
-        assert!(app.is_grid() && app.tab().across > 1);
+        // the columns are known once the listing has been laid out
+        until(&mut ui, &mut app, |app| app.tab().across > 1);
+        assert!(app.is_grid());
         press(&mut ui, &mut app, 'v', false);
         assert!(!app.is_grid());
 
