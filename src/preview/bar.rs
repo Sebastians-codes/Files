@@ -100,7 +100,7 @@ impl Plan {
                     all.push((Length, time, 2, 2));
                 }
                 if sound {
-                    all.push((Sound, sign + i32::from(large), 1, 3));
+                    all.push((Sound, LOUD.len() as i32, 1, 3));
                 }
                 all
             }
@@ -343,6 +343,7 @@ impl Brush<'_, '_> {
             self.canvas.fill_rect(area, self.bg);
         }
         let wide = qxtui::render::width::of_text(plain);
+        debug_assert!(wide <= area.w, "{plain} runs out of its {} columns", area.w);
         self.write(area.x + (area.w - wide) / 2, area.y + area.h / 2, plain, ink);
     }
 

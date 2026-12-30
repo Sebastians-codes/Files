@@ -3,6 +3,7 @@
 
 mod details;
 pub use details::Column;
+pub(super) use details::excerpt;
 mod flow;
 pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
@@ -189,6 +190,21 @@ impl Widget<Files> for Pane {
         let found = Pane::index(cx.app, self.width, at.x, at.y).map_or(u64::MAX, |at| at as u64);
         cx.app.aside.set(false);
         found
+    }
+
+    fn hover_item(&self, cx: &View<'_, Files>, x: i32, y: i32) -> Option<u64> {
+        let rect = cx.rect();
+        cx.app.look_at_side(self.right);
+        let found = Pane::index(cx.app, self.width, x - rect.x, y - rect.y);
+        cx.app.aside.set(false);
+        found.map(|at| at as u64)
+    }
+
+    fn tooltip(&self, cx: &View<'_, Files>, item: u64) -> Option<String> {
+        cx.app.look_at_side(self.right);
+        let hint = usize::try_from(item).ok().and_then(|at| cx.app.hit_hint(at, self.width));
+        cx.app.aside.set(false);
+        hint
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {

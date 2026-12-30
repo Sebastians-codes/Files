@@ -55,7 +55,7 @@ macro_rules! choice {
     };
 }
 
-choice!(View {
+choice!(View starts Grid {
     Details = "details" "Details",
     Compact = "compact" "Compact",
     Grid = "grid" "Grid",
