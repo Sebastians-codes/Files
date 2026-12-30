@@ -140,7 +140,7 @@ pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
         pictured.then_some((path, facts.modified.into()))
     });
     let wanted = wanted.collect();
-    app.pictures.want(wanted, edge);
+    app.wanted[usize::from(app.tab().right)].pictures = (wanted, Some(edge));
     want_peeks(app, size, cell, shown);
 }
 
@@ -183,7 +183,7 @@ fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) 
         .filter_map(|at| folder_at(app, at))
         .filter_map(|(path, time)| Some((path, time?)))
         .collect();
-    app.peeks.want(folders, &near, wish);
+    app.wanted[usize::from(app.tab().right)].folders = (folders, near, Some(wish));
 }
 
 /// Has the pictures of the folders that show painted, those there are none of yet. A folder
@@ -258,6 +258,7 @@ pub fn paint(
         let cursor = listing.cursor_row() == Some(at);
         let lit = listing.is_selected(at);
         let hovered = hover == Some(at);
+        let calm = cx.app.aside.get();
         let (fg, mut bg) = row_colors(canvas, lit);
         // with shapes a row is marked by its frame and bar, which would cut into the picture
         if canvas.has_shapes() {
@@ -267,11 +268,14 @@ pub fn paint(
             };
             bg = base.mix(theme.accent, if lit { 0.22 } else { 0.1 });
         }
+        if calm && lit {
+            bg = crate::app::paint::calm_colors(canvas).1;
+        }
         // the cursor alone is a line under the name: a ground would read as selected
         let marked = lit || hovered;
         if marked {
             // the ground says it: a row's bar at the left would cut into the picture
-            let state = PartState { focus: true, hover: !lit, ..PartState::default() };
+            let state = PartState { focus: !calm, hover: !lit, ..PartState::default() };
             canvas.part(Part::Row(bg), tile, state);
             canvas.fill_rect(tile, bg);
         }
@@ -285,7 +289,7 @@ pub fn paint(
         let name = entry.name.to_string_lossy();
         let room = tile.w - 2;
         // the cursor's name is drawn whole, over its neighbours, so after all of them
-        if cursor {
+        if cursor && !calm {
             whole = Some((tile, wrapped(&name, room), text, ground, lit));
         } else {
             line(canvas, tile, tile.y + art.h, &middle(&name, room), ink(text, ground));

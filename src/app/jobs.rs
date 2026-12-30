@@ -252,7 +252,8 @@ impl Files {
         self.history.add(summary.record);
         self.find_changed(ui, &moved);
         self.load_shelves(ui);
-        for tab in &mut self.tabs {
+        self.each_half(|app, at| {
+            let tab = &mut app.tabs[at];
             if let Some((folder, names)) = &made
                 && tab.folder.path() == folder
                 && !names.is_empty()
@@ -264,7 +265,7 @@ impl Files {
             if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {
                 tab.folder.refresh();
             }
-        }
+        });
     }
 
     pub fn undo(&mut self, ui: &mut Ui<Self>, again: bool) {

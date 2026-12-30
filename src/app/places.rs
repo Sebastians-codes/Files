@@ -212,9 +212,7 @@ impl Files {
     }
 
     pub(super) fn load_shelves(&mut self, ui: &Ui<Self>) {
-        for at in 0..self.tabs.len() {
-            self.load_shelf(ui, at);
-        }
+        self.each_half(|app, at| app.load_shelf(ui, at));
     }
 
     /// The trash of home and those of the drives mounted now.
@@ -230,24 +228,25 @@ impl Files {
     }
 
     fn loaded(&mut self, serial: u64, loaded: Loaded) {
-        let tabs = self.tabs.iter_mut();
-        for tab in tabs {
-            let Some(shelf) = &mut tab.shelf else { continue };
+        let mut loaded = Some(loaded);
+        self.each_half(|app, at| {
+            let tab = &mut app.tabs[at];
+            let Some(shelf) = &mut tab.shelf else { return };
             if shelf.serial != serial {
-                continue;
+                return;
             }
+            let Some(loaded) = loaded.take() else { return };
             shelf.results.take(&loaded.hits, true);
             shelf.trashed = loaded.trashed.into_iter().map(|t| (t.file.clone(), t)).collect();
             shelf.recent = loaded.recent.into_iter().collect();
             shelf.loaded = true;
             tab.listing.update(shelf.results.shown(&tab.listing.look));
-            return;
-        }
+        });
     }
 
     /// The rows of the current shelf again, in the order now asked for.
     pub(super) fn show_shelf(&mut self) {
-        let tab = &mut self.tabs[self.current];
+        let tab = self.tab_mut();
         if let Some(shelf) = &tab.shelf {
             tab.listing.update(shelf.results.shown(&tab.listing.look));
         }
@@ -632,13 +631,13 @@ impl Files {
     /// Takes the tabs out of what is to be unmounted: they would keep it busy.
     fn leave(&mut self, ui: &mut Ui<Self>, mounts: &[PathBuf]) {
         let home = self.home().to_owned();
-        for at in 0..self.tabs.len() {
-            let path = self.tabs[at].folder.path();
+        self.each_half(|app, at| {
+            let path = app.tabs[at].folder.path();
             if mounts.iter().any(|mount| path.starts_with(mount)) {
-                self.drop_usage(ui, at);
-                self.reread(ui, at, home.clone());
+                app.drop_usage(ui, at);
+                app.reread(ui, at, home.clone());
             }
-        }
+        });
     }
 
     fn mounts_of(&self, chosen: impl Fn(&drives::Volume) -> bool) -> Vec<PathBuf> {
