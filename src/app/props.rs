@@ -27,6 +27,10 @@ const WIDEST: i32 = 64;
 /// What the open window shows.
 pub struct Properties {
     paths: Vec<PathBuf>,
+    /// The paths are what was marked, not a folder asked about on its own.
+    marked: bool,
+    /// The window is up: it waits for the rows, so that it opens in its place.
+    open: bool,
     /// Which window a thread's news is for.
     number: u64,
     rows: Vec<(&'static str, String)>,
@@ -89,7 +93,11 @@ impl Properties {
         if rows.is_empty() {
             return rows;
         }
-        let exact = |bytes: u64| format!("{} ({} bytes)", format::size(bytes), grouped(bytes));
+        // the exact count, where the short form has rounded it away
+        let exact = |bytes: u64| {
+            let short = format::size(bytes);
+            if bytes < 1000 { short } else { format!("{short} ({} bytes)", grouped(bytes)) }
+        };
         let mut size = exact(t.bytes);
         if self.counting {
             size.push_str(", counting…");
@@ -303,21 +311,38 @@ impl Files {
         if paths.is_empty() {
             return;
         }
-        let title = match paths.as_slice() {
-            [one] => format!("Properties of “{}”", jobs::shown(one)),
-            many => format!("Properties of {} items", many.len()),
-        };
         self.properties_opened += 1;
         let number = self.properties_opened;
         let stop = Arc::new(AtomicBool::new(false));
         self.properties = Some(Properties {
             paths: paths.clone(),
+            marked,
+            open: false,
             number,
             rows: Vec::new(),
             total: Tally::default(),
             counting: true,
             stop: stop.clone(),
         });
+
+        let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
+        std::thread::spawn(move || {
+            sender.post(Msg::Properties(number, News::Said(said(&dirs, &paths))));
+            count(&paths, &stop, |total, done| {
+                sender.post(Msg::Properties(number, News::Counted(total, done)));
+            });
+        });
+    }
+
+    /// Opens the window on the rows that have arrived.
+    fn show_properties(&mut self, ui: &mut Ui<Self>) {
+        let Some(shown) = self.properties.as_mut().filter(|shown| !shown.open) else { return };
+        shown.open = true;
+        let title = match shown.paths.as_slice() {
+            [one] => format!("Properties of “{}”", jobs::shown(one)),
+            many => format!("Properties of {} items", many.len()),
+        };
+        let marked = shown.marked;
         let mut window = Modal::new(title).chip("Close");
         // both act on what is marked, and neither on what lies on a shelf
         if marked && self.tab().shelf.is_none() {
@@ -336,14 +361,6 @@ impl Files {
             ModalEvent::Dismissed => Some(Msg::PropertiesGone),
             ModalEvent::Moved => None,
         });
-
-        let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
-        std::thread::spawn(move || {
-            sender.post(Msg::Properties(number, News::Said(said(&dirs, &paths))));
-            count(&paths, &stop, |total, done| {
-                sender.post(Msg::Properties(number, News::Counted(total, done)));
-            });
-        });
     }
 
     pub fn properties_news(&mut self, ui: &mut Ui<Self>, number: u64, news: News) {
@@ -351,7 +368,10 @@ impl Files {
             return;
         };
         match news {
-            News::Said(rows) => shown.rows = rows,
+            News::Said(rows) => {
+                shown.rows = rows;
+                self.show_properties(ui);
+            }
             News::Counted(total, done) => {
                 shown.total = total;
                 shown.counting = !done;

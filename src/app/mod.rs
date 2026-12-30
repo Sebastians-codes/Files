@@ -838,7 +838,7 @@ impl Files {
                     item("Rename", "F2", Msg::Rename),
                     item("Compress…", "", Msg::AskCompress),
                     item("Permissions…", "", Msg::Permissions),
-                    item("Properties…", "Alt+Enter", Msg::AskProperties(None)),
+                    item("Properties…", "I", Msg::AskProperties(None)),
                     item("Move to trash", "Del", Msg::Trash),
                     item("Delete for good", "Shift+Del", Msg::DeleteAsk),
                 ];
@@ -1196,6 +1196,8 @@ impl Files {
                     '+' | '=' if grid => self.resize_grid(1),
                     '-' if grid => self.resize_grid(-1),
                     'i' => self.toggle_side(ui),
+                    // Alt+Enter does this too, but hyq keeps that one for itself
+                    'I' => self.open_properties(ui, None),
                     'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),

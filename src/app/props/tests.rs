@@ -136,6 +136,16 @@ fn the_window_leads_on_to_the_permissions() {
     assert!(said.contains("Permissions of"), "{said}");
 }
 
+/// hyq keeps Alt+Enter for itself, so there is a plain key too.
+#[test]
+fn a_plain_key_opens_it_as_well() {
+    let (mut ui, mut app, home) = window("app-props-key");
+    until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    go_to(&mut ui, &mut app, &home.join("note"));
+    press(&mut ui, &mut app, 'I', false);
+    assert_eq!(row(&mut ui, &mut app, "Name").unwrap(), "note");
+}
+
 #[test]
 fn numbers_and_rights_are_said_as_read() {
     assert_eq!(grouped(0), "0");
