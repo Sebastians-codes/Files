@@ -43,7 +43,7 @@ use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Picture, Sender, Styled, Ui};
 use qxtui::terminal::pictures::{Format, Still};
-use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PosixTerminal};
+use qxtui::terminal::{Key, KeyEvent, KeyKind, MouseEvent, MouseKind, PosixTerminal};
 use qxtui::widgets::{
     Container, Label, Modal, Prompt, PromptEvent, Split, SplitEvent, TabStrip, TabsEvent,
 };
@@ -530,6 +530,23 @@ impl Files {
         }
     }
 
+    /// One step backwards in the folder for each press of Escape: the filter, the search, the
+    /// marks, and with nothing left open the place one was at before.
+    fn escape(&mut self, ui: &mut Ui<Self>) {
+        if !self.listing().look.filter.is_empty() {
+            self.filter(String::new());
+        } else if self.tab().find.is_some() {
+            self.close_find(ui);
+        } else if self.listing().marked() {
+            self.listing_mut().clear();
+        } else {
+            // a step that leads here would be a press that does nothing
+            let now = self.spot();
+            while self.tabs[self.current].back.pop_if(|spot| *spot == now).is_some() {}
+            self.back(ui);
+        }
+    }
+
     fn up(&mut self, ui: &mut Ui<Self>) {
         if self.tab().find.is_some() {
             return self.close_find(ui);
@@ -745,12 +762,13 @@ impl Files {
 
     fn ask_filter(&mut self, ui: &mut Ui<Self>) {
         let said = self.listing().look.filter.clone();
+        let before = said.clone();
         let prompt = ui.open(Prompt::new("Find in this folder", "name or *.jpg").text(&said));
-        ui.on(prompt, |event| match event {
+        ui.on(prompt, move |event| match event {
             PromptEvent::Changed(text) | PromptEvent::Submitted(text) => {
                 Some(Msg::Filter(text.clone()))
             }
-            PromptEvent::Cancelled => Some(Msg::Filter(String::new())),
+            PromptEvent::Cancelled => Some(Msg::Filter(before.clone())),
         });
     }
 
@@ -1279,14 +1297,7 @@ impl Files {
                 Key::Delete => self.trash(ui),
                 Key::F2 => self.rename(ui),
                 Key::F5 => self.read_again(ui),
-                Key::Escape => {
-                    if !self.listing().look.filter.is_empty() {
-                        self.filter(String::new());
-                    } else if self.tab().find.is_some() {
-                        self.close_find(ui);
-                    }
-                    self.listing_mut().clear();
-                }
+                Key::Escape => self.escape(ui),
                 Key::Tab => self.turn_tab(ui, 1),
                 Key::BackTab => self.turn_tab(ui, self.tabs.len() - 1),
                 Key::Char if !key.ctrl && !key.alt => match ch {
@@ -1571,6 +1582,13 @@ impl App for Files {
     }
 
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        // a held Escape would run through the whole history; and the modifier keys, which come
+        // with the asking for repeats, mean nothing alone
+        if matches!(key.key, Key::Shift | Key::Ctrl | Key::Alt)
+            || (key.key == Key::Escape && key.kind == KeyKind::Repeat)
+        {
+            return true;
+        }
         // a window made small folds the preview away, and what is not to be seen keeps no keys
         let side = ui.rect(self.panes.side);
         if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
@@ -1737,6 +1755,8 @@ fn place_preview(ui: &mut Ui<Files>, panes: Panes, said: &Settings, at: settings
 
 /// The window on `home`, without a terminal yet.
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
+    // repeats are told apart only where releases are asked for
+    ui.key_releases(true);
     let loaded = Settings::load(&env.settings);
     let said = loaded.settings;
     format::set_style(said.sizes, said.dates);

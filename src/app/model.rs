@@ -102,6 +102,11 @@ impl Listing {
         self.picked.len()
     }
 
+    /// Whether something was marked, or marking is going on: the cursor's own row is neither.
+    pub fn marked(&self) -> bool {
+        self.visual || !self.picked.is_empty()
+    }
+
     /// The bytes of the picked files.
     pub fn picked_bytes(&self) -> u64 {
         let Some(shown) = &self.shown else { return 0 };
