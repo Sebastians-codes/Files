@@ -13,7 +13,6 @@ mod contents;
 mod cut;
 mod find;
 mod foot;
-mod glass;
 mod header;
 pub mod kind;
 mod load;
