@@ -13,7 +13,7 @@ use qxtui::core::{Cancel, DragPicture, DropEffect};
 use qxtui::render::width;
 use qxtui::{Color, Point, Size};
 
-use super::folder_art::{self, Tones};
+use super::folder_art::{self, Pose, Tones};
 use super::image::{self, Image, Rgb, circle, rgb, rounded};
 use super::kind::Kind;
 use super::letters::{Letters, Weight, Words};
@@ -60,7 +60,7 @@ pub struct Colours {
 impl Colours {
     pub fn of(theme: &Theme) -> Self {
         Self {
-            tones: Tones::of(theme),
+            tones: Tones::of(theme, 0.0),
             page: theme.faint,
             ground: theme.get(ThemeRole::Bar),
             title: theme.title,
@@ -167,7 +167,7 @@ impl Order {
             if thing.kind == Kind::Folder {
                 let (w, h) = (wide as usize, (wide * 0.8) as usize);
                 let tones = self.colours.tones;
-                return folder_art::folder(thing.known, &thing.photos, 1.0, w, h, tones);
+                return folder_art::folder(thing.known, &thing.photos, Pose::REST, w, h, tones);
             }
             let (size, inner) = print_sizes(wide, photo.as_ref().is_some_and(|p| p.w >= p.h));
             let mut print = Image::new(size.w as usize, size.h as usize);
@@ -542,3 +542,6 @@ fn blur(pixels: &mut [f32], w: usize, reach: usize) {
         run(pixels, x, w, h);
     }
 }
+
+#[cfg(test)]
+mod tests;

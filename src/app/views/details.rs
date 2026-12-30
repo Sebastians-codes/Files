@@ -14,7 +14,7 @@ use super::super::kind::Kind;
 use super::super::model::Listing;
 use super::super::paint::{calm_colors, ink, row_colors};
 use super::super::place_look;
-use super::{Files, Flow, Shape, cut};
+use super::{Files, Flow, Shape, Under, pale};
 use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Hit, Line, Sort};
 
@@ -395,8 +395,9 @@ pub fn paint(
     canvas: &mut Canvas<'_>,
     flow: &Flow,
     shown: Range<usize>,
-    hover: Option<usize>,
+    under: Under,
 ) {
+    let hover = under.into.or(under.hover);
     let columns = columns(&cx.app.settings.columns, canvas.width());
     head(cx, canvas, &columns);
     let listing = cx.app.seen().listing;
@@ -426,7 +427,7 @@ pub fn paint(
         let Some(entry) = listing.entry(at) else { continue };
         let found = listing.shown.as_ref().and_then(|s| Some((s.hit(&entry)?, s.path())));
         let cursor = listing.cursor_row() == Some(at);
-        let state = (lit(at), cursor, hover == Some(at), cut(cx.app, &entry), calm);
+        let state = (lit(at), cursor, hover == Some(at), pale(cx.app, &entry), calm);
         let known = known(cx, &entry);
         row(canvas, y(at), &entry, state, &columns, known, found);
     }

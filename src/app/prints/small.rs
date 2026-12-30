@@ -8,7 +8,7 @@ use qxtui::core::canvas::Canvas;
 use qxtui::render::{Cell, TextStyle, width};
 use qxtui::{Color, Point, Rect, Size};
 
-use super::super::folder_art;
+use super::super::folder_art::{self, Pose};
 use super::super::image::Image;
 use super::super::kind::Kind;
 use super::{Mark, Order};
@@ -136,7 +136,8 @@ impl Print {
             let ground = theme.overlay_ground();
             let mut canvas = canvas.clipped(area);
             let wide = Rect::new(wide.x - area.x, 0, wide.w, wide.h);
-            return folder_art::blocks(&mut canvas, wide, self.known, inside, 1.0, ground);
+            let pose = (Pose::REST, false);
+            return folder_art::blocks(&mut canvas, wide, self.known, inside, pose, ground);
         }
         let ground = theme.faint;
         canvas.fill_rect(area, ground);

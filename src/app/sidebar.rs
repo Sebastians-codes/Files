@@ -193,9 +193,11 @@ impl Widget<Files> for Sidebar {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.drop_effect(drag, &into);
         }
-        let over = item_at(&cx.app.places, at.y + self.top).filter(|&at| holds(&cx.app.places[at]));
+        let over = item_at(&cx.app.places, at.y + self.top);
+        // the list of recent files takes none, and is one to say so
         let over = over.and_then(|at| match &cx.app.places[at] {
-            Item::Place { path, .. } => Some((at, path.clone())),
+            Item::Place { path, role: Role::Recent, .. } => Some((at, path.clone())),
+            item @ Item::Place { path, .. } if holds(item) => Some((at, path.clone())),
             _ => None,
         });
         let effect =

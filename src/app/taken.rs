@@ -1,6 +1,8 @@
 //! What follows the pointer as files are dragged: put together when the drag begins, made
 //! beside the window, which goes on meanwhile, and handed over when it is there.
 
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Size;
@@ -30,12 +32,25 @@ pub struct Taken {
 }
 
 struct Running {
+    paths: HashSet<PathBuf>,
     job: Cancel,
     wait: AnimId,
     /// What the drag gets if the job takes too long.
     plain: Option<Small>,
     /// What the bottom line says while the pointer is over nothing that takes them.
     said: String,
+}
+
+impl Taken {
+    /// Whether a drag of this window's own files is under way.
+    pub fn is_carrying(&self) -> bool {
+        self.running.is_some()
+    }
+
+    /// Whether the one that is takes what lies at `path`.
+    pub fn holds(&self, path: &Path) -> bool {
+        self.running.as_ref().is_some_and(|running| running.paths.contains(path))
+    }
 }
 
 /// The look of a drag.
@@ -97,9 +112,16 @@ impl Files {
         }
     }
 
-    /// The drag of `count` things has begun: makes its look.
-    pub(super) fn dress_drag(&mut self, ui: &mut Ui<Self>, at: usize, label: &str, count: usize) {
+    /// The drag of `paths` has begun: makes its look.
+    pub(super) fn dress_drag(
+        &mut self,
+        ui: &mut Ui<Self>,
+        at: usize,
+        label: &str,
+        paths: HashSet<PathBuf>,
+    ) {
         self.undress_drag(ui);
+        let count = paths.len();
         let order = self.gather(ui, at, label);
         let bytes = self.listing().taken_bytes();
         let mut said = format!("{count} item{} taken", if count == 1 { "" } else { "s" });
@@ -122,7 +144,7 @@ impl Files {
             Msg::Dressed(turn, Some(Made { pictures, small }))
         });
         let wait = ui.after(WAIT, move || Msg::Dressed(turn, None));
-        self.taken.running = Some(Running { job, wait, plain, said });
+        self.taken.running = Some(Running { paths, job, wait, plain, said });
     }
 
     /// The look of the drag `turn` is there; without one, it takes longer than it may.
@@ -147,6 +169,9 @@ impl Files {
         if let Some(running) = self.taken.running.take() {
             running.job.cancel();
             ui.cancel(running.wait);
+            if !self.cut {
+                self.peeks.plain.retain(|look, _| !look.pale);
+            }
         }
     }
 
@@ -155,3 +180,6 @@ impl Files {
         self.taken.running.as_ref().map(|running| running.said.clone())
     }
 }
+
+#[cfg(test)]
+mod tests;

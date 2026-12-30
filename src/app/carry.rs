@@ -36,9 +36,9 @@ impl Carried {
         self.paths.iter().filter(moves).cloned().collect()
     }
 
-    /// Whether `into` lies in one of them.
+    /// Whether `into` is one of them or lies in one.
     pub(super) fn holds(&self, into: &Path) -> bool {
-        self.paths.iter().any(|path| path != into && into.starts_with(path))
+        self.paths.iter().any(|path| into.starts_with(path))
     }
 
     /// Whether all of them lie on the disk `into` is on.
@@ -150,14 +150,14 @@ impl Files {
             mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
             paths,
         };
-        let count = carried.paths.len();
+        let (count, taken) = (carried.paths.len(), carried.paths.iter().cloned().collect());
         let look = DragLook { coming: true, ..DragLook::default() };
         let said = label.clone();
         let data =
             DragData { payload: Box::new(carried), label, count, look, ..DragData::default() };
         let begun = ui.begin_drag(pane, data, Point::new(event.x, event.y));
         if begun {
-            self.dress_drag(ui, press.at, &said, count);
+            self.dress_drag(ui, press.at, &said, taken);
             self.status(ui);
         }
         begun

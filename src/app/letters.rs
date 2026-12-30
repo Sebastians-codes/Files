@@ -207,3 +207,31 @@ fn font(others: &[char], weight: Weight, cancel: &Cancel) -> Option<String> {
     let found = tool::output("fc-match", arguments, Limits::default(), cancel).ok()?;
     String::from_utf8(found).ok().filter(|file| !file.is_empty())
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn words_are_set_in_columns_and_others_are_drawn_whole() {
+        let letters = Letters::default();
+        let say = |line: &str| letters.say(line, Weight::Plain, 16, &Cancel::default()).unwrap();
+        let [short, long, gap] = ["not", "notes", "n tes"].map(say);
+        // five columns to three, to within the rounding
+        assert!((short.w * 5).abs_diff(long.w * 3) <= 5, "{} and {}", short.w, long.w);
+        assert_eq!((gap.w, gap.h, gap.base), (long.w, long.h, long.base));
+        // the same letters, but for the one left out
+        let column = |words: &Words, at: usize| {
+            let (from, to) = (at * words.w / 5, (at + 1) * words.w / 5);
+            words.ink(from + 1..to - 1).any(|(_, inked)| inked)
+        };
+        assert_eq!([0, 1, 2, 3, 4].map(|at| column(&long, at)), [true; 5]);
+        assert_eq!([0, 1, 2, 3, 4].map(|at| column(&gap, at)), [true, false, true, true, true]);
+
+        // not on the sheet: its ink from edge to edge, and nothing of the post before it
+        let other = say("Ωμέγα");
+        assert!(other.ink(0..1).all(|(_, inked)| inked));
+        assert!(other.ink(other.w - 1..other.w).all(|(_, inked)| inked));
+        assert!(other.w < long.w * 5 / 4, "{} beside {}", other.w, long.w);
+    }
+}

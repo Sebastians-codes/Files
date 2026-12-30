@@ -5,16 +5,17 @@ use std::ops::Range;
 use std::path::{Path, PathBuf};
 
 use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::theme::Theme;
 use qxtui::core::{Picture, Ui, View};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::{Color, Rect, Size};
 
-use super::super::folder_art::{self, Tones};
+use super::super::folder_art::{self, Pose, Tones};
 use super::super::kind::Kind;
-use super::super::paint::{ink, row_colors};
+use super::super::paint::{calm_colors, ink, paler, row_colors, solid};
 use super::super::peek::{Look, Wish};
-use super::{Files, Flow, Shape, Wanted, cut};
+use super::{Files, Flow, Shape, Under, Wanted, pale};
 use crate::app::Msg;
 use crate::preview::Edge;
 use crate::read::Entry;
@@ -212,28 +213,35 @@ pub fn draw_folders(
     drawn: &mut HashSet<PathBuf>,
 ) {
     let pixels = pixels(size, ui.cell_pixels());
-    let tones = Tones::of(ui.theme());
     for at in shown {
         let Some((path, _)) = folder_at(app, at) else { continue };
-        let known = app.known.get(&path).copied();
-        let plain = Look { known, size: pixels, tones, step: 0 };
-        // it also stands in until a folder's own has been painted
+        let plain = look(app, ui.theme(), &path, pixels);
+        let own = app.peeks.held.get(&path).is_some_and(|held| !held.photos.is_empty());
+        // for a folder with something to show it stands in until that has been painted
+        let plain = match own {
+            true => Look { tones: Tones::of(ui.theme(), 0.0), open: 0, pale: false, ..plain },
+            false => plain,
+        };
         app.peeks.plain.entry(plain).or_insert_with(|| {
-            let (w, h) = (plain.size.w as usize, plain.size.h as usize);
-            let image = folder_art::folder(known, &[], 0.0, w, h, tones);
-            let still = Still::pixels(plain.size, Format::Rgba, image.rgba);
+            let still = Still::pixels(plain.size, Format::Rgba, plain.draw(&[]).rgba);
             ui.picture_then(still, art(size), move |picture| Msg::Plain(plain, picture));
             None
         });
         if drawn.contains(&path) {
             continue;
         }
-        app.peeks.paint(&path, |rise| {
-            let step = (rise * STEPS).round() as u8;
-            Look { step, ..plain }
-        });
+        let look = look(app, ui.theme(), &path, pixels);
+        app.peeks.paint(&path, |rise| Look { step: (rise * STEPS).round() as u8, ..look });
         drawn.insert(path);
     }
+}
+
+/// How a folder with nothing inside would look now.
+fn look(app: &Files, theme: &Theme, path: &Path, size: Size) -> Look {
+    let open = (app.openness(path) * STEPS).round();
+    let tones = Tones::of(theme, open / STEPS);
+    let known = app.known.get(path).copied();
+    Look { known, size, tones, step: 0, open: open as u8, pale: app.is_pale(path) }
 }
 
 /// Whether the entries `shown` have the pictures that only had to be fetched or painted.
@@ -251,16 +259,22 @@ pub fn has_pictures(app: &Files, shown: Range<usize>) -> bool {
 }
 
 /// The picture there is of a folder: its own, else that of all its kind.
-fn sign<'a>(app: &'a Files, path: &Path, size: Size, tones: Tones) -> Option<&'a Picture> {
+fn sign<'a>(app: &'a Files, theme: &Theme, path: &Path, size: Size) -> Option<&'a Picture> {
     let own = app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     if let Some(picture) = own.and_then(|held| held.picture(size)) {
         return Some(picture);
     }
-    let known = app.known.get(path).copied();
-    let plain = &app.peeks.plain;
-    // until the right one is there, one of another size or in other colours
-    let like = || plain.iter().find_map(|(one, p)| p.as_ref().filter(|_| one.known == known));
-    plain.get(&Look { known, size, tones, step: 0 }).and_then(Option::as_ref).or_else(like)
+    let (look, plain) = (look(app, theme, path, size), &app.peeks.plain);
+    // until the right one is there, the one most like it
+    let like = || {
+        let there =
+            plain.iter().filter(|(one, picture)| one.known == look.known && picture.is_some());
+        let nearest = there.min_by_key(|(one, _)| {
+            (one.size != size, one.pale != look.pale, one.open.abs_diff(look.open))
+        });
+        nearest.and_then(|(_, picture)| picture.as_ref())
+    };
+    plain.get(&look).and_then(Option::as_ref).or_else(like)
 }
 
 /// The picture that each folder of the listing on the screen has for a sign.
@@ -271,11 +285,11 @@ pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
     let super::Mode::Grid(size) = super::mode(seen.view, pane.w) else {
         return Vec::new();
     };
-    let (size, tones) = (pixels(size, ui.cell_pixels()), Tones::of(ui.theme()));
+    let size = pixels(size, ui.cell_pixels());
     let Some(shown) = &seen.listing.shown else { return Vec::new() };
     let entries = (0..seen.listing.len()).filter_map(|at| seen.listing.entry(at));
     let folders = entries.filter(|entry| Kind::of(entry.kind, entry.name) == Kind::Folder);
-    folders.map(|entry| sign(app, &shown.path_of(&entry), size, tones)).collect()
+    folders.map(|entry| sign(app, ui.theme(), &shown.path_of(&entry), size)).collect()
 }
 
 /// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
@@ -289,7 +303,7 @@ fn folder(
 ) {
     if canvas.has_shapes() && cx.graphics().colors != Colors::None {
         let pixels = pixels(size, cx.graphics().cell);
-        if let Some(picture) = sign(cx.app, path, pixels, Tones::of(canvas.theme())) {
+        if let Some(picture) = sign(cx.app, canvas.theme(), path, pixels) {
             canvas.picture(area, picture.id(), canvas.bounds(), ground);
             return;
         }
@@ -298,7 +312,8 @@ fn folder(
     let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     let photos = held.map_or(&[][..], |held| &held.photos[..]);
     let rise = held.map_or(1.0, |held| held.rise);
-    folder_art::blocks(canvas, area, known, photos, rise, ground);
+    let pose = (Pose { rise, open: cx.app.openness(path) }, cx.app.is_pale(path));
+    folder_art::blocks(canvas, area, known, photos, pose, ground);
 }
 
 pub fn paint(
@@ -307,7 +322,7 @@ pub fn paint(
     size: GridSize,
     flow: &Flow,
     shown: Range<usize>,
-    hover: Option<usize>,
+    under: Under,
 ) {
     let theme = canvas.theme();
     let (listing, calm) = (cx.app.seen().listing, cx.app.seen().calm);
@@ -318,21 +333,24 @@ pub fn paint(
         let tile = flow.rect(at, listing.offset);
         let cursor = listing.cursor_row() == Some(at);
         let lit = listing.is_selected(at);
-        let hovered = hover == Some(at);
+        let (into, hovered) = (under.into == Some(at), under.hover == Some(at));
+        let pale = pale(cx.app, &entry);
         let (fg, mut bg) = row_colors(canvas, lit);
         // with shapes a row is marked by its frame and bar, which would cut into the picture
         if canvas.has_shapes() {
-            let base = match theme.panel_bg.is_rgb() {
-                true => theme.panel_bg,
-                false => theme.overlay_ground(),
-            };
-            bg = base.mix(theme.accent, if lit { 0.22 } else { 0.1 });
+            bg = solid(theme).mix(theme.accent, if lit { 0.22 } else { 0.1 });
         }
         if calm && lit {
-            bg = crate::app::paint::calm_colors(canvas).1;
+            bg = calm_colors(canvas).1;
+        }
+        if pale {
+            bg = paler(theme, theme.panel_bg, bg);
+        }
+        if into {
+            bg = solid(theme).mix(theme.accent, 0.16);
         }
         // the cursor alone is a line under the name: a ground would read as selected
-        let marked = lit || hovered;
+        let marked = lit || hovered || into;
         if marked {
             // the ground says it: a row's bar at the left would cut into the picture
             let state = PartState { focus: !calm, hover: !lit, ..PartState::default() };
@@ -343,16 +361,24 @@ pub fn paint(
         let area = Rect::new(tile.x + 1, tile.y, art.w, art.h);
         match listing.shown.as_ref().filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder) {
             Some(shown) => folder(cx, canvas, size, area, &shown.path_of(&entry), ground),
-            None => picture(cx, canvas, area, &entry),
+            None => picture(cx, canvas, area, &entry, (pale, ground)),
         }
-        let text = if cut(cx.app, &entry) { theme.dim } else { fg };
+        let text = match () {
+            () if into => theme.title,
+            () if pale => theme.dim,
+            () => fg,
+        };
         let name = entry.name.to_string_lossy();
         let room = tile.w - 2;
         // the cursor's name is drawn whole, over its neighbours, so after all of them
         if cursor && !calm {
-            whole = Some((tile, wrapped(&name, room), text, ground, lit));
+            whole = Some((tile, wrapped(&name, room), text, ground, lit || into));
         } else {
-            line(canvas, tile, tile.y + art.h, &middle(&name, room), ink(text, ground));
+            let y = tile.y + art.h;
+            let (left, wide) = line(canvas, tile, y, &middle(&name, room), ink(text, ground));
+            if into {
+                canvas.style(left, y, wide, Style::BOLD);
+            }
         }
     }
     if let Some((tile, lines, text, ground, lit)) = whole {
@@ -378,12 +404,21 @@ fn line(canvas: &mut Canvas<'_>, tile: Rect, y: i32, said: &str, style: TextStyl
     (left, wide)
 }
 
-fn picture(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, area: Rect, entry: &Entry<'_>) {
+fn picture(
+    cx: &View<'_, Files>,
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    entry: &Entry<'_>,
+    (pale, ground): (bool, Color),
+) {
     let theme = canvas.theme();
     let shown = cx.app.seen().listing.shown.as_ref();
     let path = shown.map(|shown| shown.path_of(entry));
     let graphics = cx.graphics();
-    let made = path.and_then(|path| cx.app.pictures.of(&path));
+    let made = path.and_then(|path| {
+        let paler = cx.app.pales.of(&path).filter(|_| pale);
+        paler.or_else(|| cx.app.pictures.of(&path))
+    });
     if let Some((picture, size)) = made
         && graphics.colors != Colors::None
         && cx.app.settings.thumbnails
@@ -392,23 +427,26 @@ fn picture(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, area: Rect, entry: &En
         let x = area.x + (area.w - cells.w) / 2;
         let y = area.y + (area.h - cells.h) / 2;
         let at = Rect::new(x, y, cells.w, cells.h);
-        canvas.picture(at, picture.id(), canvas.bounds(), theme.panel_bg);
+        let under = if pale { ground } else { theme.panel_bg };
+        canvas.picture(at, picture.id(), canvas.bounds(), under);
         return;
     }
-    card(canvas, area, Kind::of(entry.kind, entry.name), entry);
+    card(canvas, area, Kind::of(entry.kind, entry.name), entry, pale.then_some(ground));
 }
 
-/// The page that stands where there is no picture, and says what the file is.
-fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
+/// The page that stands where there is no picture, and says what the file is. It is pale on the
+/// ground `on`.
+fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>, on: Option<Color>) {
     let theme = canvas.theme();
-    let tint = kind.colour(theme);
+    let shown = |colour| on.map_or(colour, |ground| paler(theme, ground, colour));
+    let (tint, page) = (shown(kind.colour(theme)), shown(theme.faint));
     let fill = |canvas: &mut Canvas<'_>, part: Rect, colour| {
         canvas.part(Part::Control(colour), part, PartState::default());
         canvas.fill_rect(part, colour);
     };
     let wide = (area.w * 7 / 13).max(5);
     let x = area.x + (area.w - wide) / 2;
-    fill(canvas, Rect::new(x, area.y, wide, area.h), theme.faint);
+    fill(canvas, Rect::new(x, area.y, wide, area.h), page);
     // an ending the card has no room for isn't said: the sign alone tells the kind
     let ending = String::from_utf8_lossy(entry.extension()).to_uppercase();
     let letters = width::of_text(&ending);
@@ -420,16 +458,16 @@ fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
         Some(_) => (area.h >= 3).then_some(middle - 1),
     };
     if let Some(y) = sign {
-        let mark = Part::Mark { sign: kind.sign(), ink: tint, ground: theme.faint };
+        let mark = Part::Mark { sign: kind.sign(), ink: tint, ground: page };
         // a sign is drawn in the middle of its cells, a character can only stand in one
         let room = 2 - wide % 2;
         let at = Rect::new(x + (wide - room) / 2, y, room, 1);
         canvas.part(mark, at, PartState::default());
         let under = said.as_ref().map_or(wide, |_| letters);
-        canvas.text(x + (wide - under) / 2 + under / 2, y, kind.letter(), ink(tint, theme.faint));
+        canvas.text(x + (wide - under) / 2 + under / 2, y, kind.letter(), ink(tint, page));
     }
     if let Some(said) = said {
-        let style = TextStyle { bold: true, ..ink(tint, theme.faint) };
+        let style = TextStyle { bold: true, ..ink(tint, page) };
         canvas.text_within(x, middle, wide, &said, style);
     }
 }

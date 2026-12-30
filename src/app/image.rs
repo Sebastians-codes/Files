@@ -83,6 +83,20 @@ impl Image {
         self.fill(&[outline], f32::MAX, |_, _| colour);
     }
 
+    /// Leaves the part `left` of it: over `ground` where there is one, else see-through.
+    pub fn fade(&mut self, left: f32, ground: Option<Rgb>) {
+        for pixel in self.rgba.as_chunks_mut::<4>().0 {
+            match ground {
+                Some([r, g, b]) => {
+                    let [or, og, ob, a] = *pixel;
+                    let under = mixed([r, g, b, 255], [or, og, ob], left);
+                    *pixel = [under[0], under[1], under[2], a];
+                }
+                None => pixel[3] = (f32::from(pixel[3]) * left).round() as u8,
+            }
+        }
+    }
+
     /// Puts `image` in the place of what is here, from `(x, y)` on.
     pub fn put(&mut self, image: &Image, x: usize, y: usize) {
         self.join(image, x, y, |_, pixel| pixel);
