@@ -4,31 +4,18 @@
 use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
-use super::{Files, Msg, format, place_preview};
-use crate::settings::{OPTIONS, Preview, Values};
+use super::{Files, Msg, format, path_rows, place_preview, start};
+use crate::settings::{OPTIONS, Preview, Settings, Start, Values};
 
 /// Options that do nothing yet: each comes back with what it does.
-const NOT_YET: &[&str] = &[
-    "cursor-details",
-    "git",
-    "grid-for-pictures",
-    "endings",
-    "follow-links",
-    "keys",
-    "start",
-    "start-folder",
-];
+const NOT_YET: &[&str] = &["git", "keys"];
 
 /// Choices of the others that do nothing yet.
 const NOT_YET_CHOICES: &[(&str, &str)] =
-    // a cell has no half rows to take from the normal height
-    &[
-        ("rows", "tight"),
-        ("view", "compact"),
-        ("view", "gallery"),
-        ("view", "columns"),
-        ("view", "tree"),
-    ];
+    &[("view", "compact"), ("view", "gallery"), ("view", "columns"), ("view", "tree")];
+
+#[cfg(test)]
+mod tests;
 
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)
@@ -82,7 +69,7 @@ impl Files {
         }
         let sections =
             sections.into_iter().map(|(title, items)| SettingsSection::new(title, items));
-        ui.open(SettingsView::new("Settings", sections.collect()));
+        self.page = Some(ui.open(SettingsView::new("Settings", sections.collect())));
     }
 
     pub fn edit_setting(&mut self, ui: &mut Ui<Self>, at: usize) {
@@ -99,6 +86,7 @@ impl Files {
         if !(OPTIONS[at].set)(&mut self.settings, word) || self.settings == before {
             return;
         }
+        self.start_in(&before);
         let now = self.settings.clone();
         format::set_style(now.sizes, now.dates);
         self.hidden = now.hidden;
@@ -107,6 +95,13 @@ impl Files {
             self.peeks.forget();
         }
         self.look_again();
+        if before.rows != now.rows {
+            for bar in self.panes.path.into_iter().chain([self.panes.page_path]) {
+                if let Some(style) = ui.style_mut(bar.raw()) {
+                    style.height = Some(path_rows(now.rows));
+                }
+            }
+        }
         if before.preview != now.preview {
             let side = now.preview != Preview::Off;
             if side {
@@ -119,5 +114,40 @@ impl Files {
             self.show_two(ui, now.split);
         }
         self.save();
+        self.keep_tabs();
+        if (before.columns, before.start_folder) != (now.columns, now.start_folder) {
+            self.write_page_anew(ui, OPTIONS[at].title);
+        }
+    }
+
+    /// A folder to start in and starting in a folder go together: naming one means it, and
+    /// where none is named it is the one open now.
+    fn start_in(&mut self, before: &Settings) {
+        let named = !self.settings.start_folder.is_empty();
+        if self.settings.start_folder != before.start_folder {
+            match (named, self.settings.start) {
+                (true, _) => self.settings.start = Start::Folder,
+                (false, Start::Folder) => self.settings.start = Start::default(),
+                (false, _) => {}
+            }
+        } else if self.settings.start == Start::Folder && !named {
+            self.settings.start_folder = start::written(self.tab().folder.path(), self.home());
+        }
+    }
+
+    /// The page says the texts that are set in words of its own: it is made again where one is
+    /// new, as far down and with the same search.
+    fn write_page_anew(&mut self, ui: &mut Ui<Self>, title: &str) {
+        let Some((page, filter)) =
+            self.page.and_then(|page| Some((page, ui.get(page)?.filter().to_owned())))
+        else {
+            return;
+        };
+        ui.close(page);
+        self.open_settings(ui);
+        if let Some(view) = self.page.and_then(|page| ui.get_mut(page)) {
+            view.set_filter(filter);
+            view.select(title);
+        }
     }
 }

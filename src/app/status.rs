@@ -25,7 +25,7 @@ impl Widget<Files> for StatusLine {
         let theme = canvas.theme();
         canvas.fill(Color::DEFAULT);
         let end = canvas.width() - 1;
-        let used = 1 + canvas.text_fit(1, 0, end - 1, &self.said, ink(theme.text, Color::DEFAULT));
+        let used = canvas.text_fit(0, 0, end, &self.said, ink(theme.text, Color::DEFAULT));
         let fitting = (1..=self.details.len()).rev().map(|n| self.details[..n].join(" · "));
         let mut fitting = fitting.map(|said| (end - width::of_text(&said), said));
         if let Some((x, said)) = fitting.find(|&(x, _)| x >= used + 3) {

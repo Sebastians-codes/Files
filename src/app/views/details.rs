@@ -14,16 +14,17 @@ use super::super::kind::Kind;
 use super::super::model::Listing;
 use super::super::paint::{calm_colors, ink, row_colors};
 use super::super::place_look;
-use super::{Files, Flow, Shape, cut};
+use super::{Files, Flow, Shape, Spacing, cut};
 use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Hit, Line, Sort};
+use crate::settings::Rows;
 
-/// The row of the column heads and the rule under them.
-const HEAD: i32 = 2;
-
-pub fn flow(width: i32, step: i32) -> Shape {
+pub fn flow(width: i32, spacing: Spacing) -> Shape {
+    let Spacing { step, rows } = spacing;
+    // the row of the column heads, and the rule under them where there is room to spare
+    let head = if rows == Rows::Tight { 1 } else { 2 };
     let pitch = Size::new((width - 1).max(1), step);
-    Shape { head: HEAD, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step }
+    Shape { head, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step }
 }
 
 /// The column whose head is on cell `x`.
@@ -169,7 +170,7 @@ fn columns(setting: &str, width: i32) -> Columns {
 }
 
 fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
-    let listing = cx.app.seen().listing;
+    let (listing, spacing) = (cx.app.seen().listing, cx.app.seen().spacing);
     let theme = canvas.theme();
     let after = columns.shown.iter().map(|s| (s.x, s.wide, s.column.sort(), s.column.title()));
     for (x, wide, column, title) in std::iter::once((3, 0, Sort::Name, "Name")).chain(after) {
@@ -188,7 +189,11 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
         };
         canvas.text(x, 0, &said, style);
     }
-    canvas.hline(1, 1, canvas.width() - 2, theme.border, '─');
+    if spacing.rows == Rows::Tight {
+        canvas.style(1, 0, canvas.width() - 2, Style::UNDERLINE);
+    } else {
+        canvas.hline(1, 1, canvas.width() - 2, theme.border, '─');
+    }
 }
 
 /// One run of rows that lie together: the selection reads as one block.
@@ -218,7 +223,7 @@ fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
 fn row(
     canvas: &mut Canvas<'_>,
     y: i32,
-    entry: &Entry<'_>,
+    (entry, name): (&Entry<'_>, &str),
     (lit, cursor, hover, cut, calm): (bool, bool, bool, bool, bool),
     c: &Columns,
     known: Option<PlaceKind>,
@@ -248,15 +253,14 @@ fn row(
     if lit && !calm && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
-    let name = entry.name.to_string_lossy();
     let room = c.name_end - 5 - if entry.link { 2 } else { 0 };
-    let wrote = canvas.text_fit(5, y, room, &name, strong);
+    let wrote = canvas.text_fit(5, y, room, name, strong);
     if entry.link {
         canvas.text(5 + wrote + 1, y, "↗", ink(theme.dim, ground));
     }
     if let Some((hit, root)) = found {
         let marked = ink(theme.accent, ground);
-        mark(canvas, (5, y), wrote, &name, &hit.spots, marked);
+        mark(canvas, (5, y), wrote, name, &hit.spots, marked);
         let after = 5 + wrote + 2 + if entry.link { 2 } else { 0 };
         // where a name alone does not tell which of several it is
         let below = hit.folder_below(root);
@@ -385,7 +389,7 @@ fn content(
 }
 
 /// The permission bits as `ls` writes them.
-fn permissions(mode: u16) -> String {
+pub fn permissions(mode: u16) -> String {
     let bit = |shift: u32, letter| if mode & (1 << shift) != 0 { letter } else { '-' };
     (0..9).rev().map(|at| bit(at, ['x', 'w', 'r'][at as usize % 3])).collect()
 }
@@ -401,7 +405,7 @@ pub fn paint(
     head(cx, canvas, &columns);
     let listing = cx.app.seen().listing;
     let lit = |at: usize| listing.is_selected(at);
-    let (step, calm) = (cx.app.seen().step, cx.app.seen().calm);
+    let (step, calm) = (cx.app.seen().spacing.step, cx.app.seen().calm);
     let y = |at: usize| flow.rect(at, listing.offset).y;
     let mut at = shown.start;
     while at < shown.end {
@@ -428,7 +432,8 @@ pub fn paint(
         let cursor = listing.cursor_row() == Some(at);
         let state = (lit(at), cursor, hover == Some(at), cut(cx.app, &entry), calm);
         let known = known(cx, &entry);
-        row(canvas, y(at), &entry, state, &columns, known, found);
+        let name = cx.app.name_of(&entry);
+        row(canvas, y(at), (&entry, &name), state, &columns, known, found);
     }
 }
 

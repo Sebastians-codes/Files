@@ -27,9 +27,12 @@ mod rename_many;
 mod rows;
 mod settings_page;
 mod sidebar;
+mod start;
+mod status;
 mod thumbs;
 mod views;
 
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
@@ -45,15 +48,15 @@ use qxtui::core::{App, ContextMenu, Id, MenuItem, Picture, Sender, Styled, Ui};
 use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PosixTerminal};
 use qxtui::widgets::{
-    Container, Label, Modal, Prompt, PromptEvent, Split, SplitEvent, TabStrip, TabsEvent,
+    Container, Modal, Prompt, PromptEvent, SettingsView, Split, SplitEvent, TabStrip, TabsEvent,
 };
 use qxtui::{Point, Size};
 
 use crate::desktop::{self, bookmarks, drives, network, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types, ViewerEvent};
-use crate::read::{Folder, Look, Shown, Sort, State, Within};
-use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
+use crate::read::{Entry, Folder, Look, Shown, Sort, State, Within};
+use crate::settings::{self, FolderView, Folders, Settings, Tabs, View as ViewKind};
 use crate::usage::{UsageEvent, UsageView};
 use before::Before;
 use jobs::Job;
@@ -61,8 +64,10 @@ use model::Listing;
 use pathbar::PathBar;
 use peek::{News, Peeks};
 use sidebar::{Item, Role, Sidebar};
+use start::Begin;
+use status::StatusLine;
 use thumbs::Pictures;
-use views::{Column, Mode, Pane};
+use views::{Column, Mode, Pane, Spacing};
 
 const SIDEBAR: i32 = 24;
 /// The most a preview takes beside the folder, in cells, and under it, in rows, until its line
@@ -99,6 +104,8 @@ struct Tab {
     listing: Listing,
     /// How this folder is looked at.
     view: FolderView,
+    /// Whether it is a grid for the pictures in it alone; nothing until its rows can tell.
+    by_itself: Option<bool>,
     back: Vec<Spot>,
     forward: Vec<Spot>,
     /// Set while the tab shows disk use.
@@ -216,6 +223,8 @@ pub enum Msg {
     Offered(Id<Modal<Files>>, Option<usize>),
     Quit,
     Go(String),
+    /// Where the link in this folder leads, and whether that is for a tab of its own.
+    Led(PathBuf, PathBuf, bool),
     /// A path typed, and what turned out to be there.
     Went(PathBuf, io::Result<(PathBuf, bool)>),
     Preview(PreviewEvent),
@@ -297,6 +306,16 @@ pub struct Env {
     pub runtime: PathBuf,
 }
 
+impl Env {
+    fn trash_folder(&self) -> PathBuf {
+        self.ops.data.join("Trash/files")
+    }
+
+    fn recent_file(&self) -> PathBuf {
+        self.desktop.data_home.join("recently-used.xbel")
+    }
+}
+
 /// A file a preview was given, with its size and time of change.
 type Previewed = Option<(PathBuf, Option<(u64, i64)>)>;
 
@@ -319,7 +338,13 @@ pub struct Files {
     /// Counts the searches.
     searches: u64,
     strip: Id<TabStrip>,
-    status: Id<Label>,
+    status: Id<StatusLine>,
+    /// The settings page, where one was opened.
+    page: Option<Id<SettingsView<Files>>>,
+    /// Opened for a folder: its tabs are not the ones to begin with next time.
+    asked: bool,
+    /// The tabs as last written down.
+    kept_tabs: Tabs,
     /// The first `g` of `gg`, the first `y` of `yy` and so on.
     pending: Option<char>,
     jobs: Vec<Job>,
@@ -437,6 +462,7 @@ impl Files {
             shelf,
             laid: None,
             view,
+            by_itself: None,
             folder: Files::read(ui, path, &look),
             listing: Listing::new(look),
             back: Vec::new(),
@@ -474,7 +500,7 @@ impl Files {
             self.leave();
         }
         let tab = &mut self.tabs[at];
-        tab.view = view;
+        (tab.view, tab.by_itself) = (view, None);
         let mut listing = Listing::new(look.clone());
         // going up leaves the cursor on the folder that was left
         if let Ok(below) = tab.folder.path().strip_prefix(&path)
@@ -561,10 +587,9 @@ impl Files {
     /// Goes into the folder under the cursor, or opens the file there.
     fn enter(&mut self, ui: &mut Ui<Self>) {
         match self.here() {
-            Some((path, true)) if self.settings.opens == settings::Opens::Tab => {
-                self.new_tab(ui, path);
+            Some((path, true)) => {
+                self.open_folder(ui, path, self.settings.opens == settings::Opens::Tab);
             }
-            Some((path, true)) => self.open(ui, path),
             Some((path, false)) if self.in_archive() => self.open_member(ui, path, true),
             Some((path, false)) if inside::browsable(&path) => self.open(ui, path),
             Some((path, false)) => self.open_file(ui, path),
@@ -575,9 +600,60 @@ impl Files {
     /// What the middle button does with the entry it was pressed on.
     fn middle(&mut self, ui: &mut Ui<Self>) {
         match (self.settings.middle, self.here()) {
-            (settings::Middle::Tab, Some((path, true))) => self.new_tab(ui, path),
+            (settings::Middle::Tab, Some((path, true))) => self.open_folder(ui, path, true),
             (settings::Middle::Tab | settings::Middle::Open, _) => self.enter(ui),
             (settings::Middle::Nothing, _) => {}
+        }
+    }
+
+    /// Opens the folder under the cursor. Where a link's leads is asked off the window's thread:
+    /// a disk that doesn't answer has it opened under the link's own name.
+    fn open_folder(&mut self, ui: &mut Ui<Self>, path: PathBuf, in_tab: bool) {
+        let listing = self.listing();
+        let link = listing.entry(listing.cursor).is_some_and(|entry| entry.link);
+        if link && self.settings.follow_links && !self.in_archive() {
+            let (from, sender) = (self.tab().folder.path().to_owned(), ui.sender());
+            std::thread::spawn(move || {
+                let leads = start::in_time(path.clone(), |path| path.canonicalize().ok());
+                sender.post(Msg::Led(from, leads.flatten().unwrap_or(path), in_tab));
+            });
+        } else if in_tab {
+            self.new_tab(ui, path);
+        } else {
+            self.open(ui, path);
+        }
+    }
+
+    /// A folder of mostly pictures is a grid where that is wished for and nobody chose
+    /// otherwise for it. Its first rows tell: what comes later doesn't turn the view round.
+    fn suit(&mut self, at: usize) {
+        let tab = &self.tabs[at];
+        if tab.by_itself.is_some() || tab.shelf.is_some() {
+            return;
+        }
+        let listing = tab.find.as_ref().map_or(&tab.listing, |find| &find.behind);
+        let Some(shown) = listing.shown.as_ref().filter(|s| s.settled || !s.is_empty()) else {
+            return;
+        };
+        let by_itself = self.settings.grid_for_pictures
+            && tab.view.view != ViewKind::Grid
+            && !self.folders.has(tab.folder.path(), &self.settings)
+            && mostly_pictures(shown);
+        let tab = &mut self.tabs[at];
+        tab.by_itself = Some(by_itself);
+        if by_itself {
+            tab.view.view = ViewKind::Grid;
+        }
+    }
+
+    /// What an entry is called in a view: without its ending where those are left out and the
+    /// sign or picture beside the name says the same.
+    fn name_of<'a>(&self, entry: &Entry<'a>) -> Cow<'a, str> {
+        let name = entry.name.to_string_lossy();
+        let whole = self.settings.endings || self.tab().find.is_some();
+        match whole {
+            true => name,
+            false => without_ending(name, kind::Kind::of(entry.kind, entry.name)),
         }
     }
 
@@ -627,7 +703,12 @@ impl Files {
         if tab.shelf.is_some() {
             return;
         }
-        self.folders.set(tab.folder.path(), tab.view, &mut self.settings);
+        let mut view = tab.view;
+        if tab.by_itself == Some(true) && !self.settings.folder_views {
+            // what all folders share is not to follow from what is in this one
+            view.view = self.settings.view;
+        }
+        self.folders.set(tab.folder.path(), view, &mut self.settings);
         self.save();
     }
 
@@ -645,11 +726,13 @@ impl Files {
         self.each_half(|app, at| {
             let before = app.tabs[at].folder_listing().look.clone();
             let (view, look) = app.look_at(app.tabs[at].folder.path(), before);
+            let shown = app.tabs[at].view.view;
+            (app.tabs[at].view, app.tabs[at].by_itself) = (view, None);
+            app.suit(at);
             let tab = &mut app.tabs[at];
-            if tab.view.view != view.view {
+            if tab.view.view != shown {
                 (tab.listing.offset, tab.listing.reveal) = (0, true);
             }
-            tab.view = view;
             tab.folder_listing().look = look.clone();
             if let Some(find) = &tab.find {
                 let own = &tab.listing.look;
@@ -670,13 +753,14 @@ impl Files {
         self.tab().view.view == ViewKind::Grid
     }
 
-    /// The rows from one line of a half's list to the next.
-    fn step_of(&self, tab: &Tab) -> i32 {
+    /// How close the entries of a half stand.
+    fn spacing_of(&self, tab: &Tab) -> Spacing {
         // a hit in a file's contents has its line under its name, and so has what a shelf says
         // of a file
         let lines = tab.find.as_ref().is_some_and(|f| f.within == Within::Contents)
             || tab.shelf.as_ref().is_some_and(|s| s.kind != places::ShelfKind::Archive);
-        if lines || self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
+        let rows = self.settings.rows;
+        Spacing { step: if lines || rows == settings::Rows::Roomy { 2 } else { 1 }, rows }
     }
 
     /// A line up or down, over a section's heading.
@@ -693,6 +777,7 @@ impl Files {
         self.leave();
         let tab = &mut self.tabs[self.current];
         tab.view.view = view;
+        tab.by_itself = Some(false);
         // the offset counts other rows now
         (tab.listing.offset, tab.listing.reveal) = (0, true);
         self.remember();
@@ -765,11 +850,7 @@ impl Files {
 
     /// Looks at `typed` off the window's thread: it may be on a mount that does not answer.
     fn go(&mut self, ui: &mut Ui<Self>, typed: &str) {
-        let path = match typed.strip_prefix('~') {
-            Some("") => self.home().to_owned(),
-            Some(under) if under.starts_with('/') => self.home().join(&under[1..]),
-            _ => self.tab().folder.path().join(typed),
-        };
+        let path = start::spelled(typed, self.home(), self.tab().folder.path());
         let sender = ui.sender();
         std::thread::spawn(move || {
             let found = resolve(&path)
@@ -839,6 +920,7 @@ impl Files {
         if self.stays() {
             return;
         }
+        self.keep_tabs();
         if let Some(strip) = ui.get_mut(self.strip) {
             let home = &self.env.desktop.home;
             strip.set_titles(self.tabs.iter().map(|tab| tab.title(home)));
@@ -1180,9 +1262,40 @@ impl Files {
         if let Some(says) = &self.says {
             said = format!(" {says}");
         }
-        if let Some(label) = ui.get_mut(self.status) {
-            label.set_text(&said);
+        let details = self.details();
+        if let Some(line) = ui.get_mut(self.status) {
+            (line.said, line.details) = (said, details);
         }
+    }
+
+    /// What the bottom line says of the entry under the cursor, what matters most first.
+    fn details(&self) -> Vec<String> {
+        let listing = self.listing();
+        let hides = !self.settings.cursor_details
+            || self.tab().usage.is_some()
+            || listing.picked_count() > 1;
+        let entry = listing.cursor_row().filter(|_| !hides).and_then(|at| listing.entry(at));
+        let Some(entry) = entry else { return Vec::new() };
+        let mut said = Vec::new();
+        if let Some(facts) = entry.facts {
+            if !entry.is_folder() {
+                said.push(format::size(facts.size));
+            }
+            if let Ok(since) = u64::try_from(facts.modified)
+                && since > 0
+            {
+                let time = SystemTime::UNIX_EPOCH + Duration::from_nanos(since);
+                said.push(format::date(time, SystemTime::now()));
+            }
+        }
+        said.push(kind::Kind::of(entry.kind, entry.name).word().to_owned());
+        if entry.link {
+            said.push("Link".to_owned());
+        }
+        if let Some(facts) = entry.facts.filter(|facts| facts.mode & 0o777 != 0) {
+            said.push(views::permissions(facts.mode));
+        }
+        said
     }
 
     /// The keys of QxFiles, with the arrows and the usual chords beside them.
@@ -1396,6 +1509,7 @@ impl App for Files {
                             app.load_shelf(ui, at);
                         } else {
                             tab.folder_listing().update(shown);
+                            app.suit(at);
                         }
                     }
                 });
@@ -1403,7 +1517,7 @@ impl App for Files {
             Msg::Enter => self.enter(ui),
             Msg::OpenInTab => {
                 if let Some((path, true)) = self.here() {
-                    self.new_tab(ui, path);
+                    self.open_folder(ui, path, true);
                 }
             }
             Msg::Back => self.back(ui),
@@ -1470,6 +1584,14 @@ impl App for Files {
             Msg::Offered(modal, chip) => self.offered(ui, modal, chip),
             Msg::Quit => ui.quit(),
             Msg::Go(typed) => self.go(ui, &typed),
+            Msg::Led(from, path, in_tab) => {
+                // unless another folder was opened meanwhile
+                match self.tab().folder.path() == from {
+                    true if in_tab => self.new_tab(ui, path),
+                    true => self.open(ui, path),
+                    false => {}
+                }
+            }
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::OpenSettings => self.open_settings(ui),
@@ -1734,8 +1856,41 @@ fn place_preview(ui: &mut Ui<Files>, panes: Panes, said: &Settings, at: settings
     Split::hold_second(ui, panes.content, usual, chosen);
 }
 
-/// The window on `home`, without a terminal yet.
-fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
+/// Whether pictures and videos are what a folder is for, by a few hundred of its rows.
+fn mostly_pictures(shown: &Shown) -> bool {
+    let rows = shown.iter().step_by(shown.len() / 500 + 1);
+    let seen = rows.len();
+    let kinds = rows.map(|entry| kind::Kind::of(entry.kind, entry.name));
+    let pictures = kinds.filter(|kind| matches!(kind, kind::Kind::Picture | kind::Kind::Video));
+    let pictures = pictures.count();
+    pictures >= 4 && pictures * 3 >= seen * 2
+}
+
+/// `name` without its ending, where that is what tells the `kind`.
+fn without_ending(name: Cow<'_, str>, kind: kind::Kind) -> Cow<'_, str> {
+    use kind::Kind::{Broken, File, Folder, Special};
+    if matches!(kind, Broken | File | Folder | Special) {
+        return name;
+    }
+    let Some(at) = name.rfind('.').filter(|&at| at > 0) else { return name };
+    // "x.tar.gz" has two of them
+    let at = name[..at].strip_suffix(".tar").filter(|left| !left.is_empty()).map_or(at, str::len);
+    match name {
+        Cow::Borrowed(name) => Cow::Borrowed(&name[..at]),
+        Cow::Owned(mut name) => {
+            name.truncate(at);
+            Cow::Owned(name)
+        }
+    }
+}
+
+/// The rows a path has over a folder: the second keeps the folder's own head off it.
+fn path_rows(rows: settings::Rows) -> i32 {
+    if rows == settings::Rows::Tight { 1 } else { 2 }
+}
+
+/// The window, without a terminal yet.
+fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
     let loaded = Settings::load(&env.settings);
     let said = loaded.settings;
     format::set_style(said.sizes, said.dates);
@@ -1753,8 +1908,8 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         }
     });
     let strip = ui.add(page, tabs.height(1));
-    // its second row keeps the folder's own head off the path
-    let page_path = ui.add(page, PathBar::default().height(2));
+    let path_rows = path_rows(said.rows);
+    let page_path = ui.add(page, PathBar::default().height(path_rows));
     let bar = find::Bar::new(ui, page);
     let split = ui.add(page, Split::new(0.2).grow(1.0));
     let (_, content) = Split::panes(ui, split, Sidebar::default(), Split::new(0.5));
@@ -1769,7 +1924,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let column = [left, right];
     let path = column.map(|column| {
         let right = column == right;
-        ui.add(column, PathBar::of(right).height(2))
+        ui.add(column, PathBar::of(right).height(path_rows))
     });
     let holder = column.map(|column| ui.add(column, Container::column()));
     let folder = [false, true].map(|right| ui.add(holder[usize::from(right)], Pane::on(right)));
@@ -1814,7 +1969,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
             News::Painted(path, look, image) => Msg::Painted(path, look, image),
         })
     });
-    let status = ui.add(page, Label::new("").height(1));
+    let status = ui.add(page, StatusLine::default().height(1));
     ui.on(strip, |event| match event {
         TabsEvent::Selected(at) => Some(Msg::Tab(at)),
         TabsEvent::Closed(at) => Some(Msg::CloseTab(at)),
@@ -1824,6 +1979,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let width = ui.size().w.max(1);
     Split::set_ratio(ui, split, (SIDEBAR as f32 / width as f32).min(0.4));
     let cache = env.cache.clone();
+    let kept_tabs = Tabs::load(&env.settings);
     let mut files = Files {
         places: first_places(&env),
         own: first_places(&env),
@@ -1846,6 +2002,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         searches: 0,
         strip,
         status,
+        page: None,
+        asked: false,
+        kept_tabs,
         pending: None,
         jobs: Vec::new(),
         last_job: 0,
@@ -1881,13 +2040,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         #[cfg(test)]
         asked_to_quit: 0,
     };
-    let tab = files.tab_on(ui, start);
-    files.tabs.push(tab);
-    files.load_shelf(ui, 0);
-    if files.settings.split {
-        let path = files.tab().folder.path().to_owned();
-        files.add_half(ui, path);
-    }
+    files.begin(ui, begin.into());
     files.fit_halves(ui);
     // what is pasted or dropped before the first key goes to the folder that has the keyboard
     files.focus_folder(ui);
@@ -1919,20 +2072,29 @@ pub fn resolve(path: &Path) -> io::Result<PathBuf> {
 /// Settings and folder views, as they were and as they are now.
 type Kept = (Settings, Folders);
 
+enum Write {
+    Changes(Box<(Kept, Kept)>),
+    Tabs(Tabs),
+}
+
 /// Writes settings on a thread of its own, one after another; the last are written before the
 /// program ends.
 struct Saver {
-    send: Option<mpsc::Sender<(Kept, Kept)>>,
+    send: Option<mpsc::Sender<Write>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Saver {
     fn start(config: PathBuf, sender: Sender<Files>) -> Saver {
-        let (send, got) = mpsc::channel::<(Kept, Kept)>();
+        let (send, got) = mpsc::channel();
         let thread = std::thread::spawn(move || {
-            for (before, now) in got {
-                if let Err(error) = keep(&config, &before, &now) {
-                    sender.post(Msg::Say(format!("Settings not kept: {error}")));
+            for write in got {
+                let (what, done) = match write {
+                    Write::Changes(kept) => ("Settings", keep(&config, &kept.0, &kept.1)),
+                    Write::Tabs(tabs) => ("Tabs", tabs.save(&config)),
+                };
+                if let Err(error) = done {
+                    sender.post(Msg::Say(format!("{what} not kept: {error}")));
                 }
             }
         });
@@ -1940,8 +2102,12 @@ impl Saver {
     }
 
     fn save(&self, before: Kept, now: Kept) {
+        self.write(Write::Changes(Box::new((before, now))));
+    }
+
+    fn write(&self, what: Write) {
         if let Some(send) = &self.send {
-            let _ = send.send((before, now));
+            let _ = send.send(what);
         }
     }
 }
@@ -1990,15 +2156,11 @@ pub fn run(start: Start) -> io::Result<()> {
     let settings = desktop.config_home.join("files");
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(PathBuf::new, PathBuf::from);
     let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings, runtime };
-    let said = Settings::load(&env.settings).settings;
-    let chosen = (said.start == settings::Start::Folder && !said.start_folder.is_empty())
-        .then(|| PathBuf::from(said.start_folder));
-    let folder = start
-        .folder
-        .or(chosen)
-        .or_else(|| std::env::current_dir().ok())
-        .unwrap_or_else(|| env.desktop.home.clone());
-    let mut files = build(&mut ui, env, folder);
+    let begin = match start.folder {
+        Some(folder) => Begin::Asked(folder),
+        None => start::begin(&env, std::env::current_dir().ok()),
+    };
+    let mut files = build(&mut ui, env, begin);
     files.listing_mut().seek(start.select);
     // Shift+click takes a range; a terminal that keeps Shift leaves v and Shift+arrows
     ui.shift_mouse(true);
@@ -2029,7 +2191,7 @@ pub(super) mod tests {
     }
 
     /// A window that starts with `settings` in its file.
-    fn window_with(test: &str, settings: &str) -> (Ui<Files>, Files, PathBuf) {
+    pub fn window_with(test: &str, settings: &str) -> (Ui<Files>, Files, PathBuf) {
         let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
         let _ = std::fs::remove_dir_all(&at);
         std::fs::create_dir_all(at.join("home/box")).unwrap();
@@ -2038,7 +2200,14 @@ pub(super) mod tests {
             std::fs::create_dir_all(at.join("config/files")).unwrap();
             std::fs::write(at.join("config/files/settings"), settings).unwrap();
         }
-        let env = Env {
+        let mut ui = Ui::new(100, 30);
+        let app = build(&mut ui, env_at(&at), at.join("home"));
+        (ui, app, at.join("home"))
+    }
+
+    /// The folders a window works with, all of them below `at`.
+    pub fn env_at(at: &Path) -> Env {
+        Env {
             desktop: desktop::Dirs {
                 home: at.join("home"),
                 config_home: at.join("config"),
@@ -2049,10 +2218,7 @@ pub(super) mod tests {
             cache: at.join("cache"),
             settings: at.join("config/files"),
             runtime: at.join("run"),
-        };
-        let mut ui = Ui::new(100, 30);
-        let app = build(&mut ui, env, at.join("home"));
-        (ui, app, at.join("home"))
+        }
     }
 
     /// Draws frames, which takes in the news, until `done` says so.
@@ -3018,7 +3184,7 @@ pub(super) mod tests {
     }
 
     /// Until what was asked for shows and is laid out.
-    fn frames(ui: &mut Ui<Files>, app: &mut Files) {
+    pub fn frames(ui: &mut Ui<Files>, app: &mut Files) {
         until(ui, app, |app| app.before.is_none());
         for _ in 0..3 {
             ui.frame(app, &mut Vec::new());
@@ -3053,7 +3219,7 @@ pub(super) mod tests {
         }
     }
 
-    fn click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
+    pub fn click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
         for kind in [MouseKind::Press, MouseKind::Release] {
             let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
             let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };

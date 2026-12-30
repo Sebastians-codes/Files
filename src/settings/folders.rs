@@ -97,7 +97,8 @@ impl Folders {
         if !settings.folder_views {
             return share(view, settings);
         }
-        if view != FolderView::of(settings) {
+        // the shared view chosen for a folder of pictures keeps it from being a grid by itself
+        if view != FolderView::of(settings) || settings.grid_for_pictures {
             self.own.push((path.to_owned(), view));
             let over = self.own.len().saturating_sub(KEPT);
             self.own.drain(..over);

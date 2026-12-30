@@ -30,6 +30,14 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// As it would be with `folder` on a disk of its own.
+    #[cfg(test)]
+    pub fn across(&self, folder: &Path) -> Self {
+        let mounts = format!("1 0 8:1 / / rw\n2 1 8:2 / {} rw\n", folder.display()).into_bytes();
+        let (paths, unpacked) = (self.paths.clone(), self.unpacked.clone());
+        Self { paths, folders: self.folders, mounts, unpacked }
+    }
+
     /// Those of them that a drop into `into` would do something with.
     fn sources(&self, into: &Path) -> Vec<PathBuf> {
         let moves = |path: &&PathBuf| path.parent() != Some(into) && !into.starts_with(path);

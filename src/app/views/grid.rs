@@ -18,7 +18,7 @@ use super::{Files, Flow, Shape, Wanted, cut};
 use crate::app::Msg;
 use crate::preview::Edge;
 use crate::read::Entry;
-use crate::settings::{Choice, FolderPictures, GridSize};
+use crate::settings::{Choice, FolderPictures, GridSize, Rows};
 
 /// The steps a folder's pictures come up in.
 pub const STEPS: f32 = 8.0;
@@ -37,20 +37,29 @@ pub fn art(size: GridSize) -> Size {
     }
 }
 
-/// A tile with the blank column and row after it.
-fn pitch(size: GridSize) -> Size {
-    let art = art(size);
-    Size::new(art.w + 3, art.h + 2)
+/// The blank columns and rows after a tile.
+fn gap(rows: Rows) -> Size {
+    match rows {
+        Rows::Tight => Size::new(0, 0),
+        Rows::Normal => Size::new(1, 1),
+        Rows::Roomy => Size::new(3, 2),
+    }
+}
+
+/// From one tile to the next.
+fn pitch(size: GridSize, rows: Rows) -> Size {
+    let (art, gap) = (art(size), gap(rows));
+    Size::new(art.w + 2 + gap.w, art.h + 1 + gap.h)
 }
 
 /// Tiles beside each other, the margin and the scrollbar's column left out.
-fn across(size: GridSize, width: i32) -> i32 {
-    ((width - 2) / pitch(size).w).max(1)
+fn across(size: GridSize, rows: Rows, width: i32) -> i32 {
+    ((width - 2) / pitch(size, rows).w).max(1)
 }
 
 /// `size`, or the largest below it that still puts a few beside each other.
 pub fn fitting(mut size: GridSize, width: i32) -> GridSize {
-    while across(size, width) < FEWEST && stepped(size, -1) != size {
+    while across(size, Rows::Normal, width) < FEWEST && stepped(size, -1) != size {
         size = stepped(size, -1);
     }
     size
@@ -117,9 +126,9 @@ fn wrapped(name: &str, room: i32) -> Vec<String> {
     lines
 }
 
-pub fn flow(size: GridSize, width: i32) -> Shape {
-    let across = across(size, width) as usize;
-    Shape { head: 0, left: 1, pitch: pitch(size), gap: Size::new(1, 1), across, heading: 1 }
+pub fn flow(size: GridSize, rows: Rows, width: i32) -> Shape {
+    let across = across(size, rows, width) as usize;
+    Shape { head: 0, left: 1, pitch: pitch(size, rows), gap: gap(rows), across, heading: 1 }
 }
 
 /// Adds the pictures of the tiles that show to what is `wanted`.
@@ -346,7 +355,7 @@ pub fn paint(
             None => picture(cx, canvas, area, &entry),
         }
         let text = if cut(cx.app, &entry) { theme.dim } else { fg };
-        let name = entry.name.to_string_lossy();
+        let name = cx.app.name_of(&entry);
         let room = tile.w - 2;
         // the cursor's name is drawn whole, over its neighbours, so after all of them
         if cursor && !calm {
@@ -483,7 +492,7 @@ mod tests {
 
     #[test]
     fn a_click_between_tiles_is_on_none() {
-        let flow = flow(GridSize::Medium, 50).lay([], 10);
+        let flow = flow(GridSize::Medium, Rows::Normal, 50).lay([], 10);
         assert_eq!(flow.at(1, 0, 0,), Some(0));
         assert_eq!(flow.at(17, 0, 0,), Some(1));
         assert_eq!(flow.at(1, 7, 1,), Some(6));

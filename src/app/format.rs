@@ -6,16 +6,34 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use crate::settings::{Dates, Sizes};
 
 // how the user wants them said: one for the whole window, set as the settings are read
-static SIZES: AtomicU8 = AtomicU8::new(0);
-static DATES: AtomicU8 = AtomicU8::new(0);
+#[cfg(not(test))]
+static STYLE: [AtomicU8; 2] = [AtomicU8::new(0), AtomicU8::new(0)];
+
+#[cfg(test)]
+thread_local! {
+    // tests run beside each other, each with a window of its own
+    static STYLE: [AtomicU8; 2] = const { [AtomicU8::new(0), AtomicU8::new(0)] };
+}
+
+#[cfg(not(test))]
+fn style<T>(of: impl FnOnce(&[AtomicU8; 2]) -> T) -> T {
+    of(&STYLE)
+}
+
+#[cfg(test)]
+fn style<T>(of: impl FnOnce(&[AtomicU8; 2]) -> T) -> T {
+    STYLE.with(of)
+}
 
 pub fn set_style(sizes: Sizes, dates: Dates) {
-    SIZES.store(sizes as u8, Ordering::Relaxed);
-    DATES.store(dates as u8, Ordering::Relaxed);
+    style(|[size, date]| {
+        size.store(sizes as u8, Ordering::Relaxed);
+        date.store(dates as u8, Ordering::Relaxed);
+    });
 }
 
 pub fn size(bytes: u64) -> String {
-    let style = SIZES.load(Ordering::Relaxed);
+    let style = style(|[sizes, _]| sizes.load(Ordering::Relaxed));
     if style == Sizes::Bytes as u8 {
         return format!("{bytes} B");
     }
@@ -80,7 +98,7 @@ const MONTHS: [&str; 12] =
 pub fn full(time: SystemTime, now: SystemTime) -> String {
     let Some(Day { year, month, day, hour, minute }) = local(time) else { return String::new() };
     let said = format!("{day} {} {year}, {hour:02}:{minute:02}", MONTHS[month]);
-    match DATES.load(Ordering::Relaxed) {
+    match style(|[_, dates]| dates.load(Ordering::Relaxed)) {
         ago_too if ago_too == Dates::Ago as u8 => {
             format!("{said}  ({})", ago(now.duration_since(time).map_or(0, |d| d.as_secs())))
         }
@@ -90,7 +108,7 @@ pub fn full(time: SystemTime, now: SystemTime) -> String {
 
 /// The time of day for today, the day for this year, else the year too.
 pub fn date(time: SystemTime, now: SystemTime) -> String {
-    let style = DATES.load(Ordering::Relaxed);
+    let style = style(|[_, dates]| dates.load(Ordering::Relaxed));
     if style == Dates::Ago as u8 {
         return ago(now.duration_since(time).map_or(0, |d| d.as_secs()));
     }
