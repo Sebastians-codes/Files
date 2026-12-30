@@ -372,6 +372,8 @@ fn a_key_that_scrolls_photos_brings_them_in_one_frame() {
 #[test]
 fn a_preview_stays_until_the_next_one_is_there() {
     let mut film = Film::new("blinks-preview", false);
+    let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+    film.app.update(&mut film.ui, Msg::Set(view, "details".to_owned()));
     film.app.set_shows(&mut film.ui, Shows { side: true, big: false });
     film.watch("folder", |film| film.words().contains("4 items"));
     // the size is known once the whole picture is there
