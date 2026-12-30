@@ -357,7 +357,7 @@ impl Files {
         if key.ctrl && matches!(ch, '1' | '2') {
             self.leave_usage(ui);
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
-        } else if key.ctrl && ch == '3' || key.key == Key::Escape {
+        } else if key.key == Key::Escape {
             self.leave_usage(ui);
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
