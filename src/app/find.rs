@@ -168,6 +168,9 @@ impl Widget<Files> for Modes {
 impl Files {
     /// Searches below the open folder, or goes back to what is typed, looking in `within`.
     pub fn open_find(&mut self, ui: &mut Ui<Self>, within: Within) {
+        if self.tab().shelf.is_some() {
+            return ui.toast("Search in a folder");
+        }
         // results are shown as rows, in the folder's place
         if self.tab().usage.is_some() {
             self.leave_usage(ui);

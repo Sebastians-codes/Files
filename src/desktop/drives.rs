@@ -225,6 +225,33 @@ fn failure(stderr: &[u8]) -> DriveError {
     }
 }
 
+/// The names of the programs that hold something below one of `mounts` open or stand in it,
+/// as `proc` (`/proc`) tells of those we may look into.
+pub fn users(proc: &Path, mounts: &[PathBuf]) -> Vec<String> {
+    let under = |link: PathBuf| {
+        std::fs::read_link(link).is_ok_and(|at| mounts.iter().any(|m| at.starts_with(m)))
+    };
+    let mut names: Vec<String> = Vec::new();
+    for process in std::fs::read_dir(proc).into_iter().flatten().flatten() {
+        if process.file_name().to_str().and_then(|n| n.parse::<u32>().ok())
+            == Some(std::process::id())
+        {
+            continue;
+        }
+        let at = process.path();
+        let mut open = std::fs::read_dir(at.join("fd")).into_iter().flatten().flatten();
+        if under(at.join("cwd")) || open.any(|fd| under(fd.path())) {
+            let name = std::fs::read_to_string(at.join("comm")).unwrap_or_default();
+            let name = name.trim().to_owned();
+            if !name.is_empty() && !names.contains(&name) {
+                names.push(name);
+            }
+        }
+    }
+    names.sort();
+    names
+}
+
 /// One line of `lsblk -P`: `KEY="value"` pairs, awkward bytes as `\xHH`.
 fn pairs(line: &[u8]) -> Vec<(&[u8], Vec<u8>)> {
     let mut out = Vec::new();

@@ -1,27 +1,48 @@
 //! Places, drives and network folders, down the left.
 
+use std::path::PathBuf;
+
 use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Flags, View, Widget};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::core::MenuItem;
 
 use super::paint::{ink, row_colors};
-use super::{Files, format};
+use super::places::Act;
+use super::{Files, Msg, format};
 use crate::desktop::drives::{DriveKind, Usage, Volume};
 
+/// What a place is, and so what can be done with it.
+#[derive(Clone, Debug)]
+pub enum Role {
+    Folder,
+    Trash,
+    Recent,
+    /// A bookmark, by its address.
+    Mark(String),
+    Drive(Box<Volume>),
+    /// A network folder.
+    Share,
+    /// The way to another network folder.
+    Connect,
+}
+
+#[derive(Clone)]
 pub enum Item {
     Head(&'static str),
     Place {
         name: String,
-        path: std::path::PathBuf,
+        path: PathBuf,
         sign: Sign,
         /// Shown where the cell is too small for the sign.
         letter: &'static str,
         tint: Color,
         /// How full the drive is, of 100, and the bytes that are free.
         full: Option<(u8, u64)>,
+        role: Role,
     },
     Gap,
 }
@@ -29,6 +50,8 @@ pub enum Item {
 #[derive(Default)]
 pub struct Sidebar {
     hover: Option<usize>,
+    /// The first row in view, where there are more than the window holds.
+    top: i32,
 }
 
 impl Widget<Files> for Sidebar {
@@ -42,15 +65,19 @@ impl Widget<Files> for Sidebar {
         let theme = canvas.theme();
         canvas.fill(theme.panel_bg);
         let width = canvas.width();
-        let mut y = 0;
+        self.top = self.top.min((rows(&cx.app.places) - canvas.height()).max(0));
+        let mut y = -self.top;
         for (at, item) in cx.app.places.iter().enumerate() {
             match item {
                 Item::Gap => {}
                 Item::Head(title) => {
                     canvas.text(1, y, title, ink(theme.dim, theme.panel_bg));
                 }
-                Item::Place { name, path, sign, letter, tint, full } => {
-                    let current = *path == cx.app.tab().folder.path();
+                Item::Place { name, path, sign, letter, tint, full, role } => {
+                    let current = *path == cx.app.tab().folder.path()
+                        && !matches!(role, Role::Connect);
+                    // a drive that is not mounted has nothing to show yet
+                    let away = matches!(role, Role::Drive(v) if v.mounted.is_none());
                     let hover = cx.hovered() && self.hover == Some(at);
                     let (fg, lit) = row_colors(canvas, current);
                     let bg = if current || hover { lit } else { theme.panel_bg };
@@ -61,7 +88,12 @@ impl Widget<Files> for Sidebar {
                         canvas.part(Part::Row(bg), band, state);
                         canvas.fill_rect(band, bg);
                     }
-                    let tint = if current { fg } else { *tint };
+                    let fg = if away && !current { theme.dim } else { fg };
+                    let tint = match () {
+                        () if current => fg,
+                        () if away => theme.faint,
+                        () => *tint,
+                    };
                     let mark = Part::Mark { sign: *sign, ink: tint, ground: bg };
                     canvas.part(mark, Rect::new(2, y, 2, 1), PartState::default());
                     canvas.text(2, y, letter, ink(tint, bg));
@@ -105,22 +137,43 @@ impl Widget<Files> for Sidebar {
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
-        if event.kind != MouseKind::Motion {
-            return false;
+        let step = match event.kind {
+            MouseKind::WheelUp => -3,
+            MouseKind::WheelDown => 3,
+            MouseKind::Motion => 0,
+            _ => return false,
+        };
+        let rect = cx.ui.rect();
+        let most = (rows(&cx.app.places) - rect.h).max(0);
+        let top = (self.top + step).clamp(0, most);
+        let scrolled = std::mem::replace(&mut self.top, top) != top;
+        if scrolled {
+            cx.ui.repaint();
         }
-        let at = item_at(&cx.app.places, event.y - cx.ui.rect().y);
-        std::mem::replace(&mut self.hover, at) != at
+        let at = item_at(&cx.app.places, event.y - rect.y + self.top);
+        std::mem::replace(&mut self.hover, at) != at || step != 0
+    }
+
+    fn menu(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {
+        match item_at(&cx.app.places, at.y + self.top).map(|at| &cx.app.places[at]) {
+            Some(Item::Place { path, role, .. }) => cx.app.place_menu(path, role),
+            _ => Vec::new(),
+        }
     }
 
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
-        let Some((at, row)) = row_at(&cx.app.places, at.y) else { return };
-        if let Item::Place { path, .. } = &cx.app.places[at] {
+        let Some((at, row)) = row_at(&cx.app.places, at.y + self.top) else { return };
+        if let Item::Place { path, role, .. } = &cx.app.places[at] {
             let path = path.clone();
-            // the second row is how full a drive is, and leads to what fills it
-            if row == 1 {
-                cx.app.show_usage(&mut cx.ui, path);
-            } else {
-                cx.app.open(&mut cx.ui, path);
+            match role {
+                Role::Connect => cx.app.side(&mut cx.ui, Act::AskAddress),
+                Role::Drive(volume) if volume.mounted.is_none() => {
+                    let device = volume.device.clone();
+                    cx.app.mount(&mut cx.ui, device);
+                }
+                // the second row is how full a drive is, and leads to what fills it
+                _ if row == 1 => cx.app.show_usage(&mut cx.ui, path),
+                _ => cx.app.open(&mut cx.ui, path),
             }
             cx.app.changed(&mut cx.ui);
         }
@@ -132,38 +185,76 @@ impl Widget<Files> for Sidebar {
     }
 }
 
-/// Puts the mounted file systems under the places, in place of what was there.
-pub fn set_drives(items: &mut Vec<Item>, drives: Vec<(Volume, Option<Usage>)>) {
-    if let Some(at) = items.iter().position(|item| matches!(item, Item::Gap)) {
-        items.truncate(at);
-    }
-    let theme = qxtui::core::theme::Theme::default();
-    let mounted = drives.into_iter().filter_map(|(volume, usage)| {
-        let path = volume.mounted?;
-        // where the system starts from is nobody's device to browse
-        if path.starts_with("/boot") || path.starts_with("/efi") {
-            return None;
-        }
-        let full = usage.filter(|u| u.total > 0).map(|u| {
-            let used = u.total.saturating_sub(u.available);
-            ((used.saturating_mul(100) / u.total) as u8, u.available)
-        });
-        let name = if path.as_os_str() == "/" { "System".to_owned() } else { volume.name };
-        let (sign, letter) = match volume.kind {
-            DriveKind::Internal => (Sign::Drive, "▤"),
-            DriveKind::Removable => (Sign::Usb, "↑"),
-            DriveKind::Optical => (Sign::Drive, "↑"),
+impl Files {
+    /// Makes the sidebar of what is known now.
+    pub(super) fn arrange(&mut self) {
+        let theme = qxtui::core::theme::Theme::default();
+        let mut items = self.own.clone();
+        let mut section = |title, found: Vec<Item>| {
+            if !found.is_empty() {
+                items.extend([Item::Gap, Item::Head(title)]);
+                items.extend(found);
+            }
         };
-        Some(Item::Place { name, path, sign, letter, tint: theme.dim, full })
-    });
-    let mounted: Vec<Item> = mounted.collect();
-    if !mounted.is_empty() {
-        items.extend([Item::Gap, Item::Head("DEVICES")]);
-        items.extend(mounted);
+        let place = |name, path, (sign, letter): (Sign, &'static str), role| {
+            let (tint, full) = (theme.dim, None);
+            Item::Place { name, path, sign, letter, tint, full, role }
+        };
+        let marks = self.marks.iter().filter_map(|mark| {
+            let path = mark.path()?;
+            let own = || path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            let name = mark.label.clone().unwrap_or_else(own);
+            Some(place(name, path, (Sign::Folder, "■"), Role::Mark(mark.uri.clone())))
+        });
+        section("BOOKMARKS", marks.collect());
+        section("DEVICES", self.drives.iter().filter_map(device).collect());
+        let shares = self.shares.iter().map(|share| {
+            let look = (Sign::Drive, "⇄");
+            place(share.name.clone(), share.path.clone(), look, Role::Share)
+        });
+        let connect = "Connect to server…".to_owned();
+        let connect = place(connect, PathBuf::new(), (Sign::Folder, "+"), Role::Connect);
+        section("NETWORK", shares.chain([connect]).collect());
+        self.places = items;
     }
 }
 
-/// The place on row `y`: a drive takes two, its name and how full it is.
+fn device((volume, usage): &(Volume, Option<Usage>)) -> Option<Item> {
+    let mounted = volume.mounted.as_deref();
+    // where the system starts from is nobody's device to browse
+    if mounted.is_some_and(|at| at.starts_with("/boot") || at.starts_with("/efi")) {
+        return None;
+    }
+    let full = usage.filter(|u| u.total > 0).map(|u| {
+        let used = u.total.saturating_sub(u.available);
+        ((used.saturating_mul(100) / u.total) as u8, u.available)
+    });
+    let root = mounted.is_some_and(|at| at.as_os_str() == "/");
+    let name = if root { "System".to_owned() } else { volume.name.clone() };
+    let (sign, letter) = match volume.kind {
+        DriveKind::Internal => (Sign::Drive, "▤"),
+        DriveKind::Removable => (Sign::Usb, "↑"),
+        DriveKind::Optical => (Sign::Drive, "↑"),
+    };
+    let path = mounted.unwrap_or(&volume.device).to_path_buf();
+    let tint = qxtui::core::theme::Theme::default().dim;
+    let role = Role::Drive(Box::new(volume.clone()));
+    Some(Item::Place { name, path, sign, letter, tint, full, role })
+}
+
+fn rows(items: &[Item]) -> i32 {
+    items.iter().map(height).sum()
+}
+
+/// A drive takes two rows, its name and how full it is.
+fn height(item: &Item) -> i32 {
+    match item {
+        Item::Place { full: Some(_), .. } => 2,
+        _ => 1,
+    }
+}
+
+/// The place on row `y`.
 fn item_at(items: &[Item], y: i32) -> Option<usize> {
     row_at(items, y).map(|(at, _)| at)
 }
@@ -172,10 +263,7 @@ fn item_at(items: &[Item], y: i32) -> Option<usize> {
 fn row_at(items: &[Item], y: i32) -> Option<(usize, i32)> {
     let mut row = 0;
     for (at, item) in items.iter().enumerate() {
-        let rows = match item {
-            Item::Place { full: Some(_), .. } => 2,
-            _ => 1,
-        };
+        let rows = height(item);
         if y >= row && y < row + rows {
             return matches!(item, Item::Place { .. }).then_some((at, y - row));
         }

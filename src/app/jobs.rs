@@ -7,6 +7,7 @@ use std::path::{Path, PathBuf};
 use qxtui::core::{Id, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
+use super::places::ShelfKind;
 use super::{Files, Msg, disk, format, model};
 use crate::ops::{self, Answer, Conflict, Control, Event, New, Op, Progress, Side, Step, Summary};
 
@@ -250,6 +251,7 @@ impl Files {
             .collect();
         self.history.add(summary.record);
         self.find_changed(ui, &moved);
+        self.load_shelves(ui);
         for tab in &mut self.tabs {
             if let Some((folder, names)) = &made
                 && tab.folder.path() == folder
@@ -350,6 +352,11 @@ impl Files {
 
     /// Cut or copy: held until pasted.
     pub fn hold(&mut self, ui: &mut Ui<Self>, cut: bool) {
+        // what is cut out of the trash would leave its note behind
+        if cut && self.shelf_kind() == Some(ShelfKind::Trash) {
+            ui.toast("Put it back, or copy it out");
+            return;
+        }
         let paths = self.listing().targets();
         if paths.is_empty() {
             return;
@@ -364,6 +371,10 @@ impl Files {
     }
 
     pub fn paste(&mut self, ui: &mut Ui<Self>) {
+        if self.tab().shelf.is_some() {
+            ui.toast("Paste into a folder");
+            return;
+        }
         if self.tab().find.is_some() {
             ui.toast("Paste into a folder, not among search results");
             return;
@@ -435,6 +446,10 @@ impl Files {
     }
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {
+        if self.shelf_kind() == Some(ShelfKind::Trash) {
+            ui.toast("Put it back first");
+            return;
+        }
         let listing = self.listing();
         let targets = listing.targets();
         if targets.len() > 1 {
@@ -454,6 +469,10 @@ impl Files {
     }
 
     pub fn make(&mut self, ui: &mut Ui<Self>, folder: bool) {
+        if self.tab().shelf.is_some() {
+            ui.toast("Make it in a folder");
+            return;
+        }
         if self.tab().find.is_some() {
             ui.toast("Make it in a folder, not among search results");
             return;

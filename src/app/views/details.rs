@@ -347,7 +347,11 @@ fn content(
     count: usize,
     (quiet, marked): (TextStyle, TextStyle),
 ) {
-    let mut head = format!("{}: ", line.number);
+    // line 0 is said of the file, and is none of its lines
+    let mut head = match line.number {
+        0 => String::new(),
+        number => format!("{number}: "),
+    };
     if count > 1 {
         head = format!("{count} lines · {head}");
     }
