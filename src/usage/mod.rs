@@ -5,10 +5,12 @@
 mod arcs;
 mod glide;
 mod paint;
+mod scan;
 mod treemap;
 mod view;
 
 pub use arcs::{Arc, LEVELS, Piece, lay, under};
 pub use paint::{Dial, Window, paint};
+pub use scan::Scan;
 pub use treemap::squarify;
 pub use view::{UsageEvent, UsageView};

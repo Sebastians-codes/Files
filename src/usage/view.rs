@@ -25,10 +25,20 @@ pub enum UsageEvent {
     Menu(Vec<u64>, Point),
 }
 
+/// Where the view's pieces come from: the folder that the keys lead to from the root, with
+/// what is below it as deep as the rings go. None where it is no longer there.
+pub type Source = Box<dyn Fn(&[u64]) -> Option<Piece>>;
+
 pub struct UsageView {
-    root: Piece,
-    /// The way from the root to the folder in the middle.
-    at: Vec<u32>,
+    source: Source,
+    /// The way from the root to the folder in the middle: each step's key and name.
+    way: Vec<(u64, String)>,
+    root: String,
+    middle: Piece,
+    /// Counts the times the middle changed.
+    version: u64,
+    /// The folders still to be counted.
+    left: u32,
     arcs: Vec<Arc>,
     /// The list's row the keyboard is on, once it was used.
     chosen: Option<usize>,
@@ -63,7 +73,7 @@ struct Rings {
     picture: Option<Picture>,
     dial: Dial,
     /// What it was painted from: the folder, what stands out, where and in what colours.
-    of: (Vec<u32>, Vec<u32>, Dial, Vec<Color>),
+    of: (u64, Vec<u32>, Dial, Vec<Color>),
     ground: Color,
     dull: Color,
 }
@@ -91,63 +101,137 @@ impl Rings {
 }
 
 impl UsageView {
-    pub fn new(root: Piece) -> Self {
-        let arcs = lay(&root);
-        let (at, chosen, pointed, places, blocks, pictures, rings) = Default::default();
-        let (wanted, gliding) = Default::default();
-        Self { root, at, arcs, chosen, pointed, places, blocks, pictures, rings, wanted, gliding }
+    pub fn new(source: Source) -> Self {
+        let middle = source(&[]).unwrap_or_default();
+        let arcs = lay(&middle);
+        let root = middle.name.clone();
+        let (way, version, left, chosen, pointed) = Default::default();
+        let (places, blocks, pictures, rings, wanted, gliding) = Default::default();
+        Self {
+            source,
+            way,
+            root,
+            middle,
+            version,
+            left,
+            arcs,
+            chosen,
+            pointed,
+            places,
+            blocks,
+            pictures,
+            rings,
+            wanted,
+            gliding,
+        }
+    }
+
+    /// A view of a tree that is all there. Its pieces are named by where they are in it.
+    pub fn of(tree: Piece) -> Self {
+        fn number(piece: &mut Piece) {
+            for (n, below) in piece.below.iter_mut().enumerate() {
+                below.key = n as u64;
+                number(below);
+            }
+        }
+        let mut tree = tree;
+        number(&mut tree);
+        Self::new(Box::new(move |keys| {
+            let path: Vec<u32> = keys.iter().map(|&k| k as u32).collect();
+            tree.get(&path).cloned()
+        }))
+    }
+
+    /// Takes what the source has now, with `left` folders still to be counted. Where the
+    /// folder in the middle is gone, the nearest one above it takes its place.
+    pub fn refresh(&mut self, left: u32) {
+        self.left = left;
+        loop {
+            let keys = self.keys(&[]);
+            match (self.source)(&keys) {
+                Some(middle) => {
+                    let chosen = self.chosen.and_then(|n| self.middle.below.get(n));
+                    let chosen = chosen.map(|c| c.key);
+                    let chosen = chosen
+                        .map(|key| middle.below.iter().position(|p| p.key == key).unwrap_or(0));
+                    let pointed = self.pointed.take().map(|path| (self.keys(&path), path));
+                    self.show(middle, chosen);
+                    // what the pointer is on stays lit while it keeps its place
+                    self.pointed =
+                        pointed.filter(|(keys, path)| self.keys(path) == *keys).map(|p| p.1);
+                    return;
+                }
+                None if self.way.pop().is_none() => return,
+                None => {}
+            }
+        }
+    }
+
+    fn show(&mut self, middle: Piece, chosen: Option<usize>) {
+        self.arcs = lay(&middle);
+        self.middle = middle;
+        self.version += 1;
+        (self.chosen, self.pointed) = (chosen, None);
     }
 
     fn keys(&self, path: &[u32]) -> Vec<u64> {
-        let mut piece = &self.root;
-        let way = self.at.iter().chain(path);
-        way.map_while(|&n| {
-            piece = piece.below.get(n as usize)?;
-            Some(piece.key)
-        })
-        .collect()
+        let mut keys: Vec<u64> = self.way.iter().map(|(key, _)| *key).collect();
+        let mut piece = &self.middle;
+        for &n in path {
+            let Some(below) = piece.below.get(n as usize) else { break };
+            keys.push(below.key);
+            piece = below;
+        }
+        keys
     }
 
     /// Looks at the piece `path` leads to from the folder in the middle, if it has pieces.
     fn enter(&mut self, path: &[u32]) -> Option<UsageEvent> {
-        let mut at = self.at.clone();
-        at.extend_from_slice(path);
-        if self.root.get(&at)?.below.is_empty() {
+        let piece = self.middle.get(path)?;
+        if piece.smaller > 0 {
+            return None;
+        }
+        if piece.below.is_empty() {
             return Some(UsageEvent::Opened(self.keys(path)));
         }
-        {
-            // the glide follows the arc that was taken, if it is one
-            let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == path).cloned();
-            let (arcs, colours) = self.glide_from();
-            let chosen = self.chosen.map(|_| 0);
-            self.go(at, chosen);
-            self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: true });
+        let keys = self.keys(path);
+        let middle = (self.source)(&keys)?;
+        let mut piece = &self.middle;
+        for &n in path {
+            piece = &piece.below[n as usize];
+            self.way.push((piece.key, piece.name.clone()));
         }
-        Some(UsageEvent::Entered(self.keys(&[])))
+        // the glide follows the arc that was taken, if it is one
+        let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == path).cloned();
+        let (arcs, colours) = self.glide_from();
+        self.show(middle, self.chosen.map(|_| 0));
+        self.gliding = None;
+        self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: true });
+        Some(UsageEvent::Entered(keys))
     }
 
     fn leave(&mut self) -> Option<UsageEvent> {
-        let mut at = self.at.clone();
-        if let Some(from) = at.pop() {
-            self.go(at, Some(from as usize));
-            let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == [from]).cloned();
-            let (arcs, colours) = self.glide_from();
-            self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: false });
+        let from = self.way.pop()?.0;
+        let keys = self.keys(&[]);
+        let Some(middle) = (self.source)(&keys) else {
+            self.refresh(self.left);
             return Some(UsageEvent::Entered(self.keys(&[])));
-        }
-        None
+        };
+        let chosen = middle.below.iter().position(|p| p.key == from);
+        self.show(middle, chosen);
+        self.gliding = None;
+        let came = chosen.map(|n| [n as u32]);
+        let taken =
+            self.arcs.iter().find(|a| a.smaller == 0 && came.is_some_and(|c| a.path == c)).cloned();
+        let (arcs, colours) = self.glide_from();
+        self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: false });
+        Some(UsageEvent::Entered(keys))
     }
 
     /// The layout as it is painted now, for a glide to move.
     fn glide_from(&self) -> (Vec<Arc>, Vec<[u8; 3]>) {
         let colours = self.rings.as_ref().map(|r| r.colours(&self.arcs, &[]));
         (self.arcs.clone(), colours.unwrap_or_default())
-    }
-
-    fn go(&mut self, at: Vec<u32>, chosen: Option<usize>) {
-        self.arcs = self.root.get(&at).map(lay).unwrap_or_default();
-        (self.at, self.chosen, self.pointed) = (at, chosen, None);
-        (self.wanted, self.gliding) = (None, None);
     }
 
     fn switch(&mut self) {
@@ -161,16 +245,12 @@ impl UsageView {
         pointed.or_else(|| self.chosen.map(|n| vec![n as u32])).unwrap_or_default()
     }
 
-    fn middle(&self) -> &Piece {
-        self.root.get(&self.at).unwrap_or(&self.root)
-    }
-
     /// The way from the middle to what lies at a cell, and at the pixel where one is known.
     fn hit(&self, at: Point, pixel: Option<(f64, f64)>) -> Option<Vec<u32>> {
         let Places { chart, list, first, cell } = self.places;
         if list.contains(at.x, at.y) {
             let row = first + (at.y - list.y) as usize;
-            return (row < self.middle().below.len()).then(|| vec![row as u32]);
+            return (row < self.middle.below.len()).then(|| vec![row as u32]);
         }
         if !chart.contains(at.x, at.y) {
             return None;
@@ -186,7 +266,7 @@ impl UsageView {
             let (ring, turn) = rings.dial.at(x, y)?;
             return under(&self.arcs, ring, turn).map(|n| self.arcs[n].path.clone());
         }
-        let sizes: Vec<u64> = self.middle().below.iter().map(|p| p.size).collect();
+        let sizes: Vec<u64> = self.middle.below.iter().map(|p| p.size).collect();
         let tiles = squarify(&sizes, chart);
         tiles.iter().position(|t| t.contains(at.x, at.y)).map(|n| vec![n as u32])
     }
@@ -358,7 +438,7 @@ impl<A: App> Widget<A> for UsageView {
         let theme = cx.ui.theme();
         let (hues, ground, dull) = (palette(theme), ground(theme.panel_bg), theme.dim.to_rgb());
         let lit = self.lit();
-        let of = (self.at.clone(), lit.clone(), dial, hues);
+        let of = (self.version, lit.clone(), dial, hues);
         if let Some(mut way) = self.wanted.take() {
             let rings = Rings { picture: None, dial, of, ground, dull };
             let small = glide::half(dial);
@@ -402,18 +482,19 @@ impl<A: App> Widget<A> for UsageView {
         canvas.fill(panel);
         let size = canvas.size();
         let Places { chart, list, first, .. } = self.places;
-        let middle = self.middle();
+        let middle = &self.middle;
         let total = middle.size.max(1) as f64;
 
-        let mut way = self.root.name.clone();
-        let mut piece = &self.root;
-        for &n in &self.at {
-            piece = &piece.below[n as usize];
+        let mut way = self.root.clone();
+        for (_, name) in &self.way {
             way.push_str(" › ");
-            way.push_str(&piece.name);
+            way.push_str(name);
         }
         canvas.text(2, 0, &way, strong(title));
-        let sum = format!("{}  ·  {} files", size_text(middle.size), count_text(middle.files));
+        let mut sum = format!("{}  ·  {} files", size_text(middle.size), count_text(middle.files));
+        if self.left > 0 {
+            sum = format!("counting, {} folders to go  ·  {sum}", count_text(self.left.into()));
+        }
         let mut right = 2;
         if self.pictures {
             let switch = switch_at(size);
@@ -537,18 +618,22 @@ impl<A: App> Widget<A> for UsageView {
         let path = self.lit();
         let smaller = self.arcs.iter().find(|a| a.smaller > 0 && a.path == path);
         let line = match smaller {
-            Some(a) => Some((format!("{} smaller", a.smaller), a.size, a.files)),
+            Some(a) => Some((format!("{} smaller", a.smaller), a.size, a.files, None)),
             None if path.is_empty() => None,
-            None => middle.get(&path).map(|p| (p.name.clone(), p.size, p.files)),
+            None => middle.get(&path).map(|p| (p.name.clone(), p.size, p.files, p.note)),
         };
-        if let Some((name, bytes, files)) = line {
+        if let Some((name, bytes, files, note)) = line {
             let share = bytes as f64 / total * 100.0;
-            let line = format!(
+            let mut line = format!(
                 "{name}  ·  {}  ·  {share:.1} %  ·  {} {}",
                 size_text(bytes),
                 count_text(files),
                 if files == 1 { "file" } else { "files" },
             );
+            if let Some(note) = note {
+                line.push_str("  ·  ");
+                line.push_str(note);
+            }
             canvas.text_fit(2, size.h - 1, size.w - 4, &line, plain(text));
         }
         let keys = if self.pictures {
@@ -560,7 +645,7 @@ impl<A: App> Widget<A> for UsageView {
     }
 
     fn key(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: &KeyEvent) -> bool {
-        let rows = self.middle().below.len();
+        let rows = self.middle.below.len();
         match key.key {
             Key::Up => self.chosen = Some(self.chosen.map_or(0, |n| n.saturating_sub(1))),
             Key::Down => {
@@ -601,7 +686,7 @@ impl<A: App> Widget<A> for UsageView {
                 let done = match pointed {
                     Some(path) if path.is_empty() => self.leave(),
                     // a click on a file chooses it; only Enter opens one
-                    Some(path) if self.middle().get(&path).is_some_and(|p| p.below.is_empty()) => {
+                    Some(path) if self.middle.get(&path).is_some_and(|p| p.below.is_empty()) => {
                         self.chosen = path.first().map(|&n| n as usize);
                         cx.ui.repaint();
                         None
@@ -614,7 +699,10 @@ impl<A: App> Widget<A> for UsageView {
                 }
             }
             MouseKind::Press if event.button == 2 => {
-                let Some(path) = pointed.filter(|p| !p.is_empty()) else { return false };
+                let piece = |p: &Vec<u32>| self.middle.get(p).is_some_and(|x| x.smaller == 0);
+                let Some(path) = pointed.filter(|p| !p.is_empty() && piece(p)) else {
+                    return false;
+                };
                 let keys = self.keys(&path);
                 cx.ui.emit(UsageEvent::Menu(keys, Point::new(event.x, event.y)));
             }
@@ -677,6 +765,37 @@ mod tests {
                 assert!(hole.y <= cells.y && cells.y < hole.y + hole.h);
             }
         }
+    }
+
+    #[test]
+    fn going_in_and_out_asks_the_source_and_keeps_the_row_it_came_from() {
+        let file = |n: &str, size| Piece::file(n, size);
+        let inner = Piece::folder("in", vec![file("a", 5), file("b", 3)]);
+        let tree = Piece::folder("r", vec![file("big", 17), inner]);
+        let mut view = UsageView::of(tree);
+        assert_eq!(view.enter(&[1]), Some(UsageEvent::Entered(vec![1])));
+        assert_eq!(view.middle.name, "in");
+        assert_eq!(view.enter(&[0]), Some(UsageEvent::Opened(vec![1, 0])));
+        assert_eq!(view.leave(), Some(UsageEvent::Entered(vec![])));
+        assert_eq!((view.middle.name.as_str(), view.chosen), ("r", Some(1)));
+        assert_eq!(view.leave(), None);
+    }
+
+    #[test]
+    fn a_folder_that_is_gone_gives_way_to_the_one_above_it() {
+        let there = std::rc::Rc::new(std::cell::Cell::new(true));
+        let source = there.clone();
+        let mut view = UsageView::new(Box::new(move |keys| {
+            let inner = Piece::folder("in", vec![Piece::file("a", 1)]);
+            match keys.len() {
+                0 => Some(Piece::folder("r", vec![inner])),
+                _ => source.get().then_some(inner),
+            }
+        }));
+        view.enter(&[0]);
+        there.set(false);
+        view.refresh(0);
+        assert_eq!((view.middle.name.as_str(), view.way.len()), ("r", 0));
     }
 
     #[test]

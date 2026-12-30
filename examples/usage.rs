@@ -1,17 +1,26 @@
-//! The disk use view on a made-up tree.
+//! The disk use view: on a made-up tree, or on the folder given, counted while it is shown.
 
 use std::io;
 
-use files::usage::{Piece, UsageView};
-use qxtui::core::{App, Ui};
+use files::read::Count;
+use files::usage::{Piece, Scan, UsageView};
+use qxtui::core::{App, Id, Ui};
 use qxtui::terminal::{KeyEvent, PosixTerminal};
 
-struct Shown;
+#[derive(Default)]
+struct Shown {
+    view: Option<Id<UsageView>>,
+}
 
 impl App for Shown {
-    type Msg = ();
+    /// How many folders are still to be counted.
+    type Msg = u32;
 
-    fn update(&mut self, _ui: &mut Ui<Self>, _msg: ()) {}
+    fn update(&mut self, ui: &mut Ui<Self>, left: u32) {
+        if let Some(view) = self.view.and_then(|id| ui.get_mut(id)) {
+            view.refresh(left);
+        }
+    }
 
     fn on_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) {
         if key.ch == 'q' {
@@ -132,8 +141,19 @@ fn home() -> Piece {
 fn main() -> io::Result<()> {
     let mut ui = Ui::new(80, 24);
     ui.connect(PosixTerminal::new()?)?;
-    let view = ui.root(UsageView::new(home()));
+    let view = match std::env::args_os().nth(1) {
+        Some(folder) => {
+            let sender = ui.sender();
+            let count = Count::files(folder, move |p| {
+                sender.post(p.left);
+            });
+            let scan = Scan::new(count, false);
+            UsageView::new(Box::new(move |keys| scan.piece(keys)))
+        }
+        None => UsageView::of(home()),
+    };
+    let view = ui.root(view);
     ui.focus(view);
-    ui.run(&mut Shown);
+    ui.run(&mut Shown { view: Some(view) });
     Ok(())
 }

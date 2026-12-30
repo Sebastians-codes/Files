@@ -16,19 +16,28 @@ pub struct Piece {
     pub below: Vec<Piece>,
     /// Whatever its maker knows it by; the view hands it back and never reads it.
     pub key: u64,
+    /// How many small pieces this one is, gathered by its maker; 0 for a piece of its own.
+    pub smaller: u32,
+    /// Why its size may not be all of it.
+    pub note: Option<&'static str>,
 }
 
 impl Piece {
     pub fn file(name: impl Into<String>, size: u64) -> Self {
-        Self { name: name.into(), size, files: 1, below: Vec::new(), key: 0 }
+        let name = name.into();
+        Self { name, size, files: 1, ..Self::default() }
     }
 
     /// Holds `below`, and is as large as all of it.
     pub fn folder(name: impl Into<String>, mut below: Vec<Piece>) -> Self {
-        below.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
+        // the gathered ones stay last, however much they are together
+        below.sort_by(|a, b| {
+            let gathered = (a.smaller > 0).cmp(&(b.smaller > 0));
+            gathered.then(b.size.cmp(&a.size)).then_with(|| a.name.cmp(&b.name))
+        });
         let size = below.iter().map(|p| p.size).sum();
         let files = below.iter().map(|p| p.files).sum();
-        Self { name: name.into(), size, files, below, key: 0 }
+        Self { name: name.into(), size, files, below, ..Self::default() }
     }
 
     /// The piece that `path` leads to, one index into [`below`](Self::below) a step.
@@ -70,14 +79,14 @@ fn spread(piece: &Piece, (from, to): (f64, f64), path: &mut Vec<u32>, arcs: &mut
     let mut at = from;
     for (n, below) in piece.below.iter().enumerate() {
         let wide = below.size as f64 * turns;
-        if wide < NARROW {
+        if wide < NARROW || below.smaller > 0 {
             let rest = &piece.below[n..];
             let size: u64 = rest.iter().map(|p| p.size).sum();
             if size as f64 * turns >= NARROW / 4.0 {
                 let mut path = path.clone();
                 path.push(n as u32);
                 let files = rest.iter().map(|p| p.files).sum();
-                let smaller = rest.len() as u32;
+                let smaller = rest.iter().map(|p| p.smaller.max(1)).sum();
                 let to = at + size as f64 * turns;
                 arcs.push(Arc { from: at, to, ring, path, smaller, size, files });
             }
