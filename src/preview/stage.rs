@@ -341,8 +341,7 @@ impl Stage {
             return Laid::default();
         }
         let at = [fit.at.x as f32, fit.at.y as f32];
-        let picture =
-            [at[0], at[1], at[0] + fit.image.w as f32, at[1] + fit.image.h as f32];
+        let picture = [at[0], at[1], at[0] + fit.image.w as f32, at[1] + fit.image.h as f32];
         let scale = of.w as f32 / (frame.w * set.cell.w.max(1)) as f32;
         let round = if set.viewer { 14.0 } else { 8.0 };
         let alpha = (self.light * 2.0).min(1.0);
@@ -389,12 +388,17 @@ impl Stage {
         {
             return canvas.picture(*at, picture.id(), area, set.ground);
         }
-        let seen = match &self.loupe {
-            Some(loupe) => outward(loupe.seen(), placed.frame, set.cell),
-            None => placed.picture,
-        };
         if set.viewer {
-            shadow(canvas, seen, set);
+            let (seen, frame) = match (&self.loupe, &self.fit) {
+                (Some(loupe), _) => (loupe.seen(), placed.frame),
+                (None, Some(fit)) => (on_screen(fit, placed.frame, set.cell), placed.frame),
+                (None, None) => {
+                    let Rect { w, h, .. } = placed.picture;
+                    let all = [0, 0, w * set.cell.w, h * set.cell.h].map(|side| side as f32);
+                    (all, placed.picture)
+                }
+            };
+            shadow(canvas, seen, frame, set);
         }
         if let Some(picture) = &self.picture {
             let at = if self.fit.is_some() { placed.frame } else { placed.picture };
@@ -513,7 +517,11 @@ impl Stage {
             None => {}
         }
         let over = self.at(at).map(|does| (does, at, px));
-        if std::mem::replace(&mut self.over, over) == over { Pointed::Nothing } else { Pointed::Done }
+        if std::mem::replace(&mut self.over, over) == over {
+            Pointed::Nothing
+        } else {
+            Pointed::Done
+        }
     }
 
     /// The pointer went elsewhere.
@@ -570,14 +578,26 @@ fn pixel(event: &MouseEvent, cell: Size) -> [f32; 2] {
     [along(event.px, event.x, cell.w), along(event.py, event.y, cell.h)]
 }
 
-/// A soft shadow around the cells of a picture.
-fn shadow(canvas: &mut Canvas<'_>, area: Rect, set: &Setting) {
+/// A soft shadow around a picture that is at `seen` within `frame`, in the screen's pixels.
+fn shadow(canvas: &mut Canvas<'_>, seen: Area, frame: Rect, set: &Setting) {
+    let area = outward(seen, frame, set.cell);
     if area.is_empty() || !canvas.has_shapes() {
         return;
     }
+    // a picture seldom ends where a cell does
+    let (x, y) = (area.x - frame.x, area.y - frame.y);
+    let part =
+        |pixels: f32, side: i32| (pixels * 16.0 / side as f32).round().clamp(0.0, 15.0) as u8;
+    let inset = [
+        part(seen[0] - (x * set.cell.w) as f32, set.cell.w),
+        part(seen[1] - (y * set.cell.h) as f32, set.cell.h),
+        part(((x + area.w) * set.cell.w) as f32 - seen[2], set.cell.w),
+        part(((y + area.h) * set.cell.h) as f32 - seen[3], set.cell.h),
+    ];
     canvas.shape(Shape {
         kind: ShapeKind::Shadow,
         area,
+        inset,
         radius: 56,
         blur: 24,
         strength: 200,
@@ -585,6 +605,15 @@ fn shadow(canvas: &mut Canvas<'_>, area: Rect, set: &Setting) {
         stands: Some(set.ground),
         ..Shape::default()
     });
+}
+
+/// Where the picture of frames made as `fit` says is within `frame`, in the screen's pixels.
+fn on_screen(fit: &Fit, frame: Rect, cell: Size) -> Area {
+    let wide = (frame.w * cell.w) as f32 / fit.pixels.w.max(1) as f32;
+    let high = (frame.h * cell.h) as f32 / fit.pixels.h.max(1) as f32;
+    let (left, top) = (fit.at.x as f32, fit.at.y as f32);
+    let (right, bottom) = (left + fit.image.w as f32, top + fit.image.h as f32);
+    [left * wide, top * high, right * wide, bottom * high]
 }
 
 /// The cells `area`, in pixels of `frame`, takes at least a part of.

@@ -8,8 +8,8 @@ use std::path::Path;
 use std::process::Command;
 use std::sync::Arc;
 
-use qxtui::{Color, Point, Size};
 use qxtui::core::Cancel;
+use qxtui::{Color, Point, Size};
 
 use super::header;
 use super::kind::Format;

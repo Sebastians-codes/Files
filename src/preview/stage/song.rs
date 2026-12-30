@@ -44,7 +44,8 @@ impl Stage {
             let x = area.x + (area.w - side - gap - wide) / 2;
             let y = area.y + ((area.h - rows) / 2).max(0);
             let words = Rect::new(x + side + gap, y, wide, rows.max(0));
-            let plan = self.planned(Size::new(wide + 2, if rows >= 10 { rows + 2 } else { 6 }), set);
+            let plan =
+                self.planned(Size::new(wide + 2, if rows >= 10 { rows + 2 } else { 6 }), set);
             let spacious = rows >= 10;
             let title = Rect { y: y + i32::from(spacious), h: 1 + i32::from(spacious), ..words };
             let artist = title.bottom() + i32::from(spacious);
@@ -144,7 +145,8 @@ impl Stage {
     pub fn pill_size(&self, area: Rect, set: &Setting) -> Option<Size> {
         let song = self.is_song().then(|| self.places(area, set).bar);
         let bar = song.unwrap_or_else(|| self.place(area, set).bar);
-        (set.colors != Colors::None && !bar.is_empty()).then(|| Size::new(bar.w * set.cell.w, bar.h * set.cell.h))
+        (set.colors != Colors::None && !bar.is_empty())
+            .then(|| Size::new(bar.w * set.cell.w, bar.h * set.cell.h))
     }
 
     pub(super) fn paint_song(&mut self, canvas: &mut Canvas<'_>, area: Rect, set: &Setting) {

@@ -30,9 +30,11 @@ pub mod thumbs;
 mod tones;
 pub mod tool;
 mod view;
+mod viewer;
 
 pub use alone::view;
 pub use kind::Kind;
 pub use thumbs::{Edge, Thumb, Thumbs};
 pub use tool::Failed;
 pub use view::{Facts, Preview, PreviewEvent, Types};
+pub use viewer::{Viewer, ViewerEvent};

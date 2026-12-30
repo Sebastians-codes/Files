@@ -552,11 +552,12 @@ impl Run {
             }
             let mut from = leg.from;
             let count = loop {
-                let count = self.show_leg(source, &mut frames, &mut plate, rate, &leg, fit, from, || {
-                    if !std::mem::replace(&mut seen, true) {
-                        notice(Note::Seen);
-                    }
-                });
+                let count =
+                    self.show_leg(source, &mut frames, &mut plate, rate, &leg, fit, from, || {
+                        if !std::mem::replace(&mut seen, true) {
+                            notice(Note::Seen);
+                        }
+                    });
                 match count {
                     // there is no frame so close to the end
                     Ok(0) if from > 0.0 && self.is_on(VIDEO, leg.number) => {

@@ -436,8 +436,11 @@ fn draw(
     let (step, first): ([f32; 4], [f32; 2]) = {
         let [of_wide, of_high] = [level.size.w as f32, level.size.h as f32];
         // the picture's own sides on the screen: the grid may have changed them a little
-        let [across, down] =
-            if straight { turned([wide, high], eye.turn) } else { side.map(|side| side * eye.zoom) };
+        let [across, down] = if straight {
+            turned([wide, high], eye.turn)
+        } else {
+            side.map(|side| side * eye.zoom)
+        };
         let (sx, sy) = (of_wide / across, of_high / down);
         let step = [cos * sx, sin * sx, -sin * sy, cos * sy];
         let from = if straight {
@@ -460,10 +463,8 @@ fn draw(
     for y in top..bottom.min(into.size.h as usize) {
         let line = &mut into.bytes[y * row + left * 4..y * row + right.max(left) * 4];
         let (x, down) = (left as f32, y as f32);
-        let mut at = [
-            first[0] + step[0] * x + step[1] * down,
-            first[1] + step[2] * x + step[3] * down,
-        ];
+        let mut at =
+            [first[0] + step[0] * x + step[1] * down, first[1] + step[2] * x + step[3] * down];
         for pixel in line.chunks_exact_mut(4) {
             sample(level, at, pixel);
             at = [at[0] + step[0], at[1] + step[2]];
@@ -490,13 +491,15 @@ fn sample(level: &Level, at: [f32; 2], into: &mut [u8]) {
     };
     let corners = [of(left, top), of(right, top), of(left, bottom), of(right, bottom)];
     let shares = [(256 - px) * (256 - py), px * (256 - py), (256 - px) * py, px * py];
-    let alpha: u32 = corners.iter().zip(shares).map(|(c, share)| u32::from(c[3]) * (share >> 8)).sum();
+    let alpha: u32 =
+        corners.iter().zip(shares).map(|(c, share)| u32::from(c[3]) * (share >> 8)).sum();
     if alpha == 0 {
         return;
     }
     if corners.iter().all(|corner| corner[3] == 255) {
         for n in 0..3 {
-            let sum: u32 = corners.iter().zip(shares).map(|(c, share)| u32::from(c[n]) * share).sum();
+            let sum: u32 =
+                corners.iter().zip(shares).map(|(c, share)| u32::from(c[n]) * share).sum();
             into[n] = (sum >> 16) as u8;
         }
         into[3] = 255;
@@ -532,7 +535,8 @@ fn half(of: &Level) -> Level {
     let row = of.size.w as usize * 4;
     let mut bytes = Vec::with_capacity(size.w as usize * 4 * size.h as usize);
     for y in 0..size.h as usize {
-        let (upper, lower) = (&of.bytes[2 * y * row..][..row], &of.bytes[(2 * y + 1) * row..][..row]);
+        let (upper, lower) =
+            (&of.bytes[2 * y * row..][..row], &of.bytes[(2 * y + 1) * row..][..row]);
         for (up, down) in upper.chunks_exact(8).zip(lower.chunks_exact(8)) {
             let four = [&up[..4], &up[4..], &down[..4], &down[4..]];
             let alpha: u32 = four.iter().map(|pixel| u32::from(pixel[3])).sum();
