@@ -26,6 +26,11 @@ pub fn paler(theme: &Theme, ground: Color, colour: Color) -> Color {
     ground.mix(colour, PALE)
 }
 
+/// The ink of its name and the ground of the folder a drop would go into, in every view.
+pub fn target_colors(theme: &Theme) -> (Color, Color) {
+    (theme.title, solid(theme).mix(theme.accent, 0.16))
+}
+
 /// A row's colours in the half not in use: the choice shows, and calmly.
 pub fn calm_colors(canvas: &Canvas<'_>) -> (Color, Color) {
     let theme = canvas.theme();

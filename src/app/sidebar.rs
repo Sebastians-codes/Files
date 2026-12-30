@@ -7,11 +7,11 @@ use qxtui::Rect;
 use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
-use qxtui::render::width;
+use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::carry;
-use super::paint::{ink, row_colors};
+use super::paint::{ink, row_colors, target_colors};
 use super::places::Act;
 use super::{Files, Msg, format};
 use crate::desktop::drives::{DriveKind, Usage, Volume};
@@ -81,8 +81,12 @@ impl Widget<Files> for Sidebar {
                         *path == cx.app.seen_in_use().path && !matches!(role, Role::Connect);
                     // a drive that is not mounted has nothing to show yet
                     let away = matches!(role, Role::Drive(v) if v.mounted.is_none());
-                    let hover = self.over == Some(at) || cx.hovered() && self.hover == Some(at);
-                    let (fg, lit) = row_colors(canvas, current);
+                    let into = self.over == Some(at);
+                    let hover = into || cx.hovered() && self.hover == Some(at);
+                    let (fg, lit) = match into {
+                        true => target_colors(theme),
+                        false => row_colors(canvas, current),
+                    };
                     let bg = if current || hover { lit } else { theme.panel_bg };
                     let band = Rect::new(0, y, width, 1);
                     if current || hover {
@@ -106,7 +110,10 @@ impl Widget<Files> for Sidebar {
                     let said = width::of_text(&free);
                     let fits = said > 0 && 5 + width::of_text(name) + 2 + said < width;
                     let room = if fits { width - 8 - said } else { width - 6 };
-                    canvas.text_fit(5, y, room, name, ink(fg, bg));
+                    let wrote = canvas.text_fit(5, y, room, name, ink(fg, bg));
+                    if into {
+                        canvas.style(5, y, wrote, Style::BOLD);
+                    }
                     if fits {
                         canvas.text(width - 1 - said, y, &free, ink(theme.dim, bg));
                     }

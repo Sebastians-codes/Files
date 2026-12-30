@@ -13,7 +13,7 @@ use qxtui::{Color, Rect, Size};
 
 use super::super::folder_art::{self, Pose, Tones};
 use super::super::kind::Kind;
-use super::super::paint::{calm_colors, ink, paler, row_colors, solid};
+use super::super::paint::{calm_colors, ink, paler, row_colors, solid, target_colors};
 use super::super::peek::{Look, Wish};
 use super::{Files, Flow, Shape, Under, Wanted, pale};
 use crate::app::Msg;
@@ -347,7 +347,7 @@ pub fn paint(
             bg = paler(theme, theme.panel_bg, bg);
         }
         if into {
-            bg = solid(theme).mix(theme.accent, 0.16);
+            bg = target_colors(theme).1;
         }
         // the cursor alone is a line under the name: a ground would read as selected
         let marked = lit || hovered || into;
@@ -364,7 +364,7 @@ pub fn paint(
             None => picture(cx, canvas, area, &entry, (pale, ground)),
         }
         let text = match () {
-            () if into => theme.title,
+            () if into => target_colors(theme).0,
             () if pale => theme.dim,
             () => fg,
         };

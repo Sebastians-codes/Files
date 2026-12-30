@@ -135,9 +135,19 @@ impl Print {
             let wide = Rect::new(area.x, area.y, area.w + 1, area.h);
             let ground = theme.overlay_ground();
             let mut canvas = canvas.clipped(area);
-            let wide = Rect::new(wide.x - area.x, 0, wide.w, wide.h);
+            let top = area.x..area.right();
+            let behind: Vec<_> =
+                top.clone().map(|x| canvas.cell(x, area.y).map(|cell| *cell)).collect();
             let pose = (Pose::REST, false);
-            return folder_art::blocks(&mut canvas, wide, self.known, inside, pose, ground);
+            folder_art::blocks(&mut canvas, wide, self.known, inside, pose, ground);
+            // beside its tab shows what lies behind it
+            for (x, behind) in top.zip(behind) {
+                let cell = canvas.cell(x, area.y).filter(|cell| cell.bg == ground);
+                if let (Some(cell), Some(behind)) = (cell, behind) {
+                    cell.bg = if behind.ch() == '▀' { behind.fg } else { behind.bg };
+                }
+            }
+            return;
         }
         let ground = theme.faint;
         canvas.fill_rect(area, ground);

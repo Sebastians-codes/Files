@@ -1,6 +1,8 @@
 use qxtui::core::DropEffect;
 use qxtui::terminal::{Key, MouseKind};
 
+use super::super::folder_art::Tones;
+use super::super::paint::target_colors;
 use super::super::tests::{at, carry, carrying, frames, key, mouse, two_halves, until};
 use super::*;
 
@@ -97,4 +99,37 @@ fn the_folder_a_drop_would_go_into_opens_and_closes_behind_the_pointer() {
     key(&mut ui, &mut app, Key::Escape);
     let closes = [(); 3].map(|()| step(&mut ui, &mut app));
     assert!(closes[2] == 0.0 && app.ajar.is_empty(), "{closes:?}");
+}
+
+#[test]
+fn the_place_a_drop_would_go_into_looks_the_same_in_the_list_and_the_sidebar() {
+    let (mut ui, mut app, _) = carrying("app-taken-target");
+    let colors = |ui: &Ui<Files>, (x, y): (i32, i32)| {
+        let cell = ui.screen().get(x, y).unwrap();
+        (cell.fg, cell.bg)
+    };
+    let row = at(&mut ui, &mut app, "box");
+    let trash = at(&mut ui, &mut app, "Trash");
+    let calm = colors(&ui, row);
+    carry(&mut ui, &mut app, "note", row, false);
+    assert_eq!(colors(&ui, row), target_colors(ui.theme()));
+    mouse(&mut ui, &mut app, MouseKind::Motion, trash, false);
+    assert_eq!(colors(&ui, row), calm);
+    assert_eq!(colors(&ui, trash), target_colors(ui.theme()));
+    key(&mut ui, &mut app, Key::Escape);
+}
+
+#[test]
+fn a_folder_that_is_taken_shows_as_one_in_cells_too() {
+    let (mut ui, mut app, _) = carrying("app-taken-folder");
+    let front = Tones::of(ui.theme(), 0.0).front;
+    let fronts = |ui: &Ui<Files>| {
+        let near = (10..FREE.1).flat_map(|y| (FREE.0..FREE.0 + 9).map(move |x| (x, y)));
+        near.filter_map(|(x, y)| ui.screen().get(x, y)).filter(|cell| cell.bg == front).count()
+    };
+    carry(&mut ui, &mut app, "box", FREE, false);
+    ui.clock_mut().advance(WAIT);
+    frames(&mut ui, &mut app);
+    assert!(fronts(&ui) >= 6, "{}", fronts(&ui));
+    key(&mut ui, &mut app, Key::Escape);
 }
