@@ -9,10 +9,13 @@ use std::process::Command;
 use std::sync::Arc;
 
 use qxtui::core::Cancel;
+use qxtui::terminal::pictures::Still;
 use qxtui::{Color, Point, Size};
 
+use super::cut;
 use super::header;
 use super::kind::Format;
+use super::thumbs::png;
 use super::tool::{self, Failed, Limits, MEDIA};
 
 pub(super) const UNREADABLE: &str = "ffmpeg finds nothing in it that it can show";
@@ -411,8 +414,30 @@ pub fn small(
     shot(None)
 }
 
-/// The PNG's middle filling `size`, four bytes a pixel.
+/// The longest side of a PNG unpacked here: that of the largest thumbnail there is. A file
+/// that only says it is huge gets no memory of this program's.
+const LONGEST: i32 = 1024;
+
+/// The thumbnail's middle filling `size`, four bytes a pixel.
 pub fn cover(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Failed> {
+    // starting a program takes many times as long as this
+    match unpacked(&png) {
+        Some((whole, rgba)) => Ok(cut::middle(&rgba, whole, size)),
+        None => cover_by_ffmpeg(png, size, cancel),
+    }
+}
+
+/// `None` for one that is damaged, interlaced or too large, as another program may have left
+/// in the cache.
+fn unpacked(png: &Arc<[u8]>) -> Option<(Size, Arc<[u8]>)> {
+    png::size(png).filter(|size| size.w.max(size.h) <= LONGEST)?;
+    match Still::png(Arc::clone(png)).decoded()? {
+        Still::Pixels { size, bytes, .. } => Some((size, bytes)),
+        Still::Png(_) => None,
+    }
+}
+
+fn cover_by_ffmpeg(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Failed> {
     let Size { w, h } = size;
     let filter =
         format!("scale={w}:{h}:force_original_aspect_ratio=increase,crop={w}:{h},format=rgba");
@@ -621,6 +646,81 @@ mod tests {
         let fit = fit(&look, Size::new(40, 40), Size::new(10, 20), None);
         assert_eq!(fit.cells, Size::new(40, 10));
         assert_eq!((fit.pixels, fit.image), (Size::new(400, 200), Size::new(400, 200)));
+    }
+
+    /// A PNG of ffmpeg's test picture, 200x120, made so and told so.
+    fn sample(filter: &str, kind: &str) -> Arc<[u8]> {
+        let arguments = |command: &mut Command| {
+            command.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=200x120,format=rgba"]);
+            command.args(["-vf", filter, "-frames:v", "1", "-pix_fmt", kind]);
+            command.args(["-f", "image2pipe", "-c:v", "png", "pipe:1"]);
+        };
+        tool::output("ffmpeg", arguments, Limits::default(), &Cancel::default()).unwrap().into()
+    }
+
+    #[test]
+    fn a_thumbnail_cut_here_looks_like_one_cut_by_ffmpeg() {
+        let rise = "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*X/W'";
+        let half = "geq=r='r(X,Y)':g='g(X,Y)':b='b(X,Y)':a='255*gt(X,W/2)',\
+                    split[a][b];[a]palettegen[p];[b][p]paletteuse";
+        std::thread::scope(|threads| {
+            for (filter, kind, wide, high) in [
+                ("null", "rgb24", 60, 60),
+                ("transpose", "rgb24", 90, 30),
+                ("null", "rgb24", 300, 280),
+                (rise, "rgba", 90, 30),
+                ("null", "gray", 60, 60),
+                (rise, "ya8", 60, 60),
+                ("null", "gray16be", 90, 30),
+                (rise, "rgba64be", 60, 60),
+                (half, "pal8", 60, 60),
+                ("null", "monob", 90, 30),
+            ] {
+                threads.spawn(move || {
+                    let (png, size) = (sample(filter, kind), Size::new(wide, high));
+                    let (whole, rgba) = unpacked(&png).expect(kind);
+                    let here = cut::middle(&rgba, whole, size);
+                    let there = cover_by_ffmpeg(png, size, &Cancel::default()).unwrap();
+                    assert_eq!(here.len(), there.len(), "{kind}");
+                    // as they show on black: the colour of what is clear is nobody's business
+                    let shown = |rgba: &[u8]| -> Vec<i32> {
+                        let seen =
+                            |p: &[u8; 4]| p.map(|part| i32::from(part) * i32::from(p[3]) / 255);
+                        rgba.as_chunks::<4>().0.iter().flat_map(seen).collect()
+                    };
+                    let (here, there) = (shown(&here), shown(&there));
+                    let off = here.iter().zip(&there).map(|(a, b)| (a - b).abs());
+                    let (all, most) = (off.clone().sum::<i32>(), off.max().unwrap());
+                    let mean = f64::from(all) / here.len() as f64;
+                    println!("{kind} {wide}x{high}: {mean:.2} in the mean, {most} at most");
+                    assert!(mean < 1.5, "{kind} {wide}x{high}: {mean:.2}, {most} at most");
+                });
+            }
+        });
+    }
+
+    #[test]
+    fn what_cannot_be_unpacked_here_is_left_to_ffmpeg() {
+        // 8x8 of one colour, its rows in the order for slow lines
+        let laced = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x08\0\0\0\x08\x08\x02\0\0\x01\x3c\x6a\x19\
+            \x4a\0\0\0\x2eIDAT\x08\xd7\x63\x38\x91\xc2\xce\x70\x22\x85\x9d\xf1\x44\x0a\x3b\x03\x03\x03\
+            \x94\x62\x62\x60\x60\x40\xf0\x20\x80\x89\x01\x09\xe0\x96\xc1\xcd\x41\xd1\x83\x53\x15\x65\
+            \x12\0\xc3\xe5\x08\x7b\xc1\xfb\x85\x01\0\0\0\0IEND\xaeB\x60\x82";
+        let (size, cancel) = (Size::new(6, 4), Cancel::default());
+        let laced: Arc<[u8]> = laced.as_slice().into();
+        assert!(unpacked(&laced).is_none());
+        let pixels = cover(laced, size, &cancel).unwrap();
+        assert!(pixels.chunks(4).all(|pixel| pixel == [200, 100, 7, 255]), "{pixels:?}");
+
+        let whole = sample("null", "rgb24");
+        let cut_off: Arc<[u8]> = whole[..whole.len() / 2].into();
+        assert!(unpacked(&whole).is_some() && unpacked(&cut_off).is_none());
+        let there = cover_by_ffmpeg(Arc::clone(&cut_off), size, &cancel);
+        assert_eq!(cover(cut_off, size, &cancel).ok(), there.ok());
+
+        let mut huge = whole.to_vec();
+        huge[16..24].copy_from_slice(&[0, 0, 0x20, 0, 0, 0, 0x20, 0]);
+        assert!(unpacked(&huge.into()).is_none());
     }
 
     #[test]

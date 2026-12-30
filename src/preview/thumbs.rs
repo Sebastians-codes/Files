@@ -2,7 +2,7 @@
 //! specification): what another one made is shown at once, and what is made here serves it.
 
 mod md5;
-mod png;
+pub(super) mod png;
 
 use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
