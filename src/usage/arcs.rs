@@ -53,6 +53,8 @@ impl Piece {
 
 /// The step no piece has: where the smaller ones lie together.
 pub const GATHERED: u32 = u32::MAX;
+/// The step of the list's "n more" row, which is no piece either.
+pub const MORE: u32 = u32::MAX - 1;
 
 /// A piece's stretch of its ring.
 #[derive(Clone, Debug, PartialEq)]

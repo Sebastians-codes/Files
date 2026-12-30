@@ -13,7 +13,7 @@ use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::text::syntax::TokenKind;
 use qxtui::{Color, Point, Rect, Size};
 
-use super::arcs::{Arc, GATHERED, Piece, lay, under};
+use super::arcs::{Arc, GATHERED, MORE, Piece, lay, under};
 use super::glide::{Change, GROW, LIGHT, Painter, Way};
 use super::middle::{self, around, fitted};
 use super::paint::{Dial, Slice};
@@ -59,7 +59,7 @@ pub struct UsageView {
     rings: Option<Rings>,
     /// A way through a folder that the next frame starts.
     wanted: Option<Way>,
-    /// The list's rows: pieces of the middle, and [`GATHERED`] for the row that holds the
+    /// The list's rows: pieces of the middle, and [`MORE`] for the row that holds the
     /// smallest until it is opened.
     rows: Vec<u32>,
     unfolded: bool,
@@ -167,7 +167,7 @@ impl UsageView {
         let fold = !self.unfolded && self.middle.below.iter().filter(|p| tiny(p)).count() > 1;
         self.rows = all.filter(|&n| !fold || !tiny(&self.middle.below[n as usize])).collect();
         if fold {
-            self.rows.push(GATHERED);
+            self.rows.push(MORE);
         }
         let mut largest: Vec<&Piece> =
             self.middle.below.iter().filter(|p| p.smaller == 0).collect();
@@ -224,13 +224,26 @@ impl UsageView {
                     if left > 0 {
                         keep_order(&mut middle, &self.middle);
                     }
+                    let more = self.chosen.as_deref() == Some(&[MORE]);
                     let chosen = self.chosen.as_ref().map(|path| {
+                        if more {
+                            return path.clone();
+                        }
                         let keys = &self.keys(path)[self.way.len()..];
                         let found = find(&middle, keys);
                         if found.is_empty() { vec![0] } else { found }
                     });
                     let pointed = self.pointed.take().map(|path| (self.keys(&path), path));
+                    // the list stays where it was scrolled to, but for a chosen row in view
+                    let rows = self.places.list.h.max(1) as usize;
+                    let seen = self.places.first..self.places.first + rows;
+                    let seen = self.row().is_some_and(|row| seen.contains(&row));
+                    let follow = self.follow || seen;
                     self.show(middle, chosen);
+                    self.follow = follow;
+                    if more && self.rows.last() != Some(&MORE) {
+                        self.chosen = self.rows.last().map(|&n| vec![n]);
+                    }
                     // what the pointer is on stays lit while it keeps its place
                     self.pointed =
                         pointed.filter(|(keys, path)| self.keys(path) == *keys).map(|p| p.1);
@@ -263,7 +276,7 @@ impl UsageView {
 
     /// Looks at the piece `path` leads to from the folder in the middle, if it has pieces.
     fn enter(&mut self, path: &[u32]) -> Option<UsageEvent> {
-        if path == [GATHERED] {
+        if path == [MORE] {
             self.unfold();
             return None;
         }
@@ -300,6 +313,11 @@ impl UsageView {
         let chosen = middle.below.iter().position(|p| p.key == from);
         self.start_over();
         self.show(middle, chosen.map(|n| vec![n as u32]));
+        // the one come from is not left folded away
+        if chosen.is_some_and(|n| !self.rows.contains(&(n as u32))) {
+            (self.unfolded, self.follow) = (true, true);
+            self.list_rows();
+        }
         let came = chosen.map(|n| [n as u32]);
         let taken =
             self.arcs.iter().find(|a| a.smaller == 0 && came.is_some_and(|c| a.path == c)).cloned();
@@ -468,7 +486,7 @@ impl UsageView {
             let name = format!("{} smaller", a.smaller);
             return Some(About { name, size: a.size, files: a.files, folders: 0, note: None });
         }
-        if lit == [GATHERED] {
+        if lit == [MORE] {
             let (count, size, files) = self.folded();
             let name = format!("{count} more");
             return Some(About { name, size, files, folders: 0, note: None });
@@ -981,7 +999,9 @@ impl<A: App> Widget<A> for UsageView {
                 }
             };
             canvas.text(list.x, y, "▌", on(hue, false));
-            canvas.text_fit(list.x + 2, y, name_wide, &name, on(text, here));
+            // the fold's row has no bar, so its words may have that room
+            let wide = name_wide + if piece(n).is_none() { bar_wide } else { 0 };
+            canvas.text_fit(list.x + 2, y, wide, &name, on(text, here));
             let mut x = list.x + 2 + name_wide + 1;
             if bar_wide > 0 && piece(n).is_some() {
                 canvas.text(x, y, &bar(size as f64 / largest, bar_wide - 1), on(hue, false));
@@ -1119,10 +1139,10 @@ impl<A: App> Widget<A> for UsageView {
                 let done = match pointed {
                     Some(path) if path.is_empty() => self.leave(),
                     // the smaller ones are listed in the folder they are in
-                    Some(mut path) if path.last() == Some(&GATHERED) => {
+                    Some(mut path) if matches!(path.last(), Some(&(GATHERED | MORE))) => {
                         path.pop();
                         match path.is_empty() {
-                            true if self.rows.last() == Some(&GATHERED) => self.unfold(),
+                            true if self.rows.last() == Some(&MORE) => self.unfold(),
                             true => {}
                             false => return self.clicked(cx, &path),
                         }
@@ -1275,12 +1295,54 @@ mod tests {
         let mut below = vec![Piece::file("big", 1_000_000)];
         below.extend((0..5).map(|n| Piece::file(format!("tiny-{n}"), 1)));
         let mut view = UsageView::of(Piece::folder("r", below));
-        assert_eq!(view.rows, [0, GATHERED]);
+        assert_eq!(view.rows, [0, MORE]);
         assert_eq!(view.folded(), (5, 5, 5));
-        assert_eq!(view.enter(&[GATHERED]), None);
+        assert_eq!(view.enter(&[MORE]), None);
         assert_eq!((view.rows.len(), view.row()), (6, Some(1)));
         let shares = [0.0, 0.0005, 0.001, 0.5].map(share_text);
         assert_eq!(shares, ["0.0 %", "<0.1 %", "0.1 %", "50.0 %"]);
+    }
+
+    /// Ten pieces with a row and `tiny` smaller ones behind the fold.
+    fn long(tiny: u32) -> UsageView {
+        UsageView::new(Box::new(move |_| {
+            let file = |key: u32, size| {
+                let piece = Piece::file(format!("f{key:03}"), size);
+                Piece { key: u64::from(key), ..piece }
+            };
+            let large = (0..10).map(|n| file(n, 100_000));
+            Some(Piece::folder("r", large.chain((10..10 + tiny).map(|n| file(n, 900))).collect()))
+        }))
+    }
+
+    #[test]
+    fn the_folds_row_tells_of_what_it_holds_and_not_of_the_rings_smaller_ones() {
+        let view = long(400);
+        let row = view.about(&[MORE]).unwrap();
+        assert_eq!((row.name.as_str(), row.files), ("400 more", 400));
+        let arc = view.about(&[GATHERED]).unwrap();
+        assert!(arc.name.ends_with("smaller"), "{}", arc.name);
+    }
+
+    #[test]
+    fn news_leaves_the_list_where_it_was_scrolled_to() {
+        let mut view = long(400);
+        view.places.list = Rect::new(0, 0, 40, 4);
+        (view.chosen, view.follow, view.places.first) = (Some(vec![0]), false, 5);
+        view.refresh(0);
+        assert_eq!((view.places.first, view.follow), (5, false));
+        // a chosen row in view is kept there
+        view.chosen = Some(vec![6]);
+        view.refresh(0);
+        assert!(view.follow);
+    }
+
+    #[test]
+    fn news_leaves_the_choice_on_the_folds_row() {
+        let mut view = long(400);
+        view.chosen = Some(vec![MORE]);
+        view.refresh(0);
+        assert_eq!((view.chosen.clone(), view.row()), (Some(vec![MORE]), Some(10)));
     }
 
     #[test]

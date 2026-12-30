@@ -52,15 +52,50 @@ struct Order {
     change: Change,
 }
 
+/// The video the rings are drawn into.
+trait Screen: Send + 'static {
+    /// Asks for another size, which may take a rest to be there.
+    fn resize(&mut self, size: Size);
+    /// The size a picture put now is shown at.
+    fn size(&self) -> Size;
+    fn wait(&mut self, limit: Duration) -> Wait;
+    fn put(&mut self, pixels: &[u8], stride: usize) -> bool;
+}
+
+impl Screen for Frames {
+    fn resize(&mut self, size: Size) {
+        Frames::resize(self, size);
+    }
+
+    fn size(&self) -> Size {
+        Frames::size(self)
+    }
+
+    fn wait(&mut self, limit: Duration) -> Wait {
+        Frames::wait(self, limit)
+    }
+
+    fn put(&mut self, pixels: &[u8], stride: usize) -> bool {
+        Frames::put(self, pixels, stride)
+    }
+}
+
+/// How long after a resize the video is looked at closely for its new size.
+const SETTLING: Duration = Duration::from_secs(1);
+
 /// The hand on the thread that paints. Dropped, the thread ends.
 pub(super) struct Painter(Sender<Order>);
 
 impl Painter {
     /// Puts the first picture into `frames` at once.
-    pub fn start(mut frames: Frames, slices: Vec<Slice>, dial: Dial) -> Self {
-        put(&mut frames, &paint(&slices, dial, Window::WHOLE), dial);
+    pub fn start(frames: Frames, slices: Vec<Slice>, dial: Dial) -> Self {
+        Self::on(frames, slices, dial)
+    }
+
+    fn on(mut frames: impl Screen, slices: Vec<Slice>, dial: Dial) -> Self {
+        let drawn = put(&mut frames, &paint(&slices, dial, Window::WHOLE), dial);
         let (send, orders) = mpsc::channel();
-        thread::spawn(move || run(frames, &orders, slices, dial));
+        thread::spawn(move || run(frames, &orders, slices, dial, drawn));
         Self(send)
     }
 
@@ -70,10 +105,11 @@ impl Painter {
     }
 }
 
-fn put(frames: &mut Frames, pixels: &[u8], dial: Dial) {
-    if dial.width > 0 && dial.height > 0 {
-        frames.put(pixels, dial.width as usize * 4);
-    }
+/// The size the picture is shown at, or None where it was not taken.
+fn put(frames: &mut impl Screen, pixels: &[u8], dial: Dial) -> Option<Size> {
+    let shown = frames.size();
+    let taken = dial.width > 0 && dial.height > 0 && frames.put(pixels, dial.width as usize * 4);
+    taken.then_some(shown)
 }
 
 /// What is on the way to the screen.
@@ -111,21 +147,38 @@ impl Motion {
     }
 }
 
-fn run(mut frames: Frames, orders: &Receiver<Order>, mut to: Vec<Slice>, mut dial: Dial) {
+fn run(
+    mut frames: impl Screen,
+    orders: &Receiver<Order>,
+    mut to: Vec<Slice>,
+    mut dial: Dial,
+    mut drawn: Option<Size>,
+) {
     let mut motion: Option<Motion> = None;
+    let mut resized: Option<Instant> = None;
     loop {
         let order = match &motion {
-            None => match orders.recv_timeout(Duration::from_millis(500)) {
-                Ok(order) => Some(order),
-                Err(RecvTimeoutError::Disconnected) => return,
-                // a terminal that lost the frame gets it again
-                Err(RecvTimeoutError::Timeout) => {
-                    if frames.wait(Duration::ZERO) == Wait::Over {
-                        return;
+            None => {
+                let settling = resized.is_some_and(|at| at.elapsed() < SETTLING);
+                let rest = Duration::from_millis(if settling { 20 } else { 500 });
+                match orders.recv_timeout(rest) {
+                    Ok(order) => Some(order),
+                    Err(RecvTimeoutError::Disconnected) => return,
+                    // a terminal that lost the frame gets it again
+                    Err(RecvTimeoutError::Timeout) => {
+                        match frames.wait(Duration::ZERO) {
+                            Wait::Over => return,
+                            // what was drawn went into a video of the old size, scaled
+                            Wait::Draw if drawn != Some(frames.size()) => {
+                                let pixels = paint(&to, dial, Window::WHOLE);
+                                drawn = put(&mut frames, &pixels, dial);
+                            }
+                            _ => {}
+                        }
+                        continue;
                     }
-                    continue;
                 }
-            },
+            }
             Some(_) => match orders.try_recv() {
                 Ok(order) => Some(order),
                 Err(TryRecvError::Empty) => None,
@@ -136,6 +189,7 @@ fn run(mut frames: Frames, orders: &Receiver<Order>, mut to: Vec<Slice>, mut dia
             if order.dial != dial {
                 dial = order.dial;
                 frames.resize(Size::new(dial.width, dial.height));
+                resized = Some(Instant::now());
                 to = order.slices;
                 motion = Some(Motion {
                     from: to.clone(),
@@ -175,7 +229,7 @@ fn run(mut frames: Frames, orders: &Receiver<Order>, mut to: Vec<Slice>, mut dia
             Wait::Hidden | Wait::Late => continue,
         }
         let time = m.time();
-        put(&mut frames, &m.pixels(&to, dial, time), dial);
+        drawn = put(&mut frames, &m.pixels(&to, dial, time), dial);
         if time >= 1.0 {
             motion = None;
         }
@@ -257,6 +311,50 @@ mod tests {
 
     fn slice(id: u64, from: f64, to: f64) -> Slice {
         Slice { id, ring: 0, from, to, colour: [200, 100, 0], push: [0.0; 2], raised: 0.0 }
+    }
+
+    /// A video that takes a new size only after a rest, and notes what it was put at.
+    struct Slow {
+        size: Size,
+        asked: Option<(Size, Instant)>,
+        /// The size shown at and the picture's own, in bytes a row, of each put.
+        puts: Sender<(Size, usize)>,
+    }
+
+    impl Screen for Slow {
+        fn resize(&mut self, size: Size) {
+            self.asked = Some((size, Instant::now()));
+        }
+
+        fn size(&self) -> Size {
+            self.size
+        }
+
+        fn wait(&mut self, limit: Duration) -> Wait {
+            thread::sleep(limit);
+            if let Some((size, at)) = self.asked
+                && at.elapsed() >= Duration::from_millis(100)
+            {
+                (self.size, self.asked) = (size, None);
+            }
+            Wait::Draw
+        }
+
+        fn put(&mut self, _pixels: &[u8], stride: usize) -> bool {
+            self.puts.send((self.size, stride)).is_ok()
+        }
+    }
+
+    #[test]
+    fn after_a_resize_the_rings_are_drawn_again_once_the_video_has_the_size() {
+        let (puts, taken) = mpsc::channel();
+        let (old, new) = (Dial::fit(200, 200), Dial::fit(300, 300));
+        let screen = Slow { size: Size::new(200, 200), asked: None, puts };
+        let painter = Painter::on(screen, Vec::new(), old);
+        painter.show(Vec::new(), new, Change::Over(LIGHT));
+        let sharp = (Size::new(300, 300), 300 * 4);
+        let wait = Duration::from_secs(5);
+        while taken.recv_timeout(wait).expect("a picture of the new size") != sharp {}
     }
 
     #[test]
