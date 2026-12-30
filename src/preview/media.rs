@@ -4,20 +4,16 @@
 //! that and nothing else: left to guess it would follow a playlist to other files.
 
 use std::ffi::OsString;
-use std::io::{self, Read};
 use std::path::Path;
-use std::process::{Child, ChildStdout, Command, Stdio};
-use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
-use std::time::{Duration, Instant};
+use std::process::Command;
 
 use qxtui::Size;
 use qxtui::core::Cancel;
-use qxtui::terminal::pictures::{Frames, Wait};
 
 use super::kind::Format;
 use super::tool::{self, Failed, Limits};
 
-const UNREADABLE: &str = "no picture in it that ffmpeg can read";
+pub(super) const UNREADABLE: &str = "no picture in it that ffmpeg can read";
 
 /// What ffmpeg calls the reader of a format.
 fn demuxer(format: Format) -> &'static str {
@@ -44,98 +40,6 @@ fn demuxer(format: Format) -> &'static str {
     }
 }
 
-/// One decoding, which can be ended and paused from the frame thread.
-#[derive(Default)]
-pub struct Run {
-    state: Mutex<State>,
-    changed: Condvar,
-}
-
-#[derive(Default)]
-struct State {
-    child: Option<Child>,
-    stopped: bool,
-    paused: bool,
-    /// Seconds into the video of the frame shown last.
-    at: f64,
-}
-
-impl Run {
-    pub fn new(paused: bool, at: f64) -> Arc<Self> {
-        let run = Self::default();
-        {
-            let mut state = run.state();
-            state.paused = paused;
-            state.at = at;
-        }
-        Arc::new(run)
-    }
-
-    fn state(&self) -> MutexGuard<'_, State> {
-        self.state.lock().unwrap_or_else(PoisonError::into_inner)
-    }
-
-    /// Ends the child at once, and whoever waits for this.
-    pub fn stop(&self) {
-        let mut state = self.state();
-        state.stopped = true;
-        end(state.child.take());
-        self.changed.notify_all();
-    }
-
-    /// Answers whether it is paused now.
-    pub fn toggle(&self) -> bool {
-        let mut state = self.state();
-        state.paused = !state.paused;
-        self.changed.notify_all();
-        state.paused
-    }
-
-    pub fn paused(&self) -> bool {
-        self.state().paused
-    }
-
-    pub fn at(&self) -> f64 {
-        self.state().at
-    }
-
-    /// Starts `command` as the child of this run and answers its output.
-    fn start(&self, command: &mut Command) -> Result<ChildStdout, Failed> {
-        let mut state = self.state();
-        if state.stopped {
-            return Err(Failed::Cancelled);
-        }
-        end(state.child.take());
-        let mut child = command
-            .stdin(Stdio::null())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null())
-            .spawn()
-            .map_err(|error| match error.kind() {
-                io::ErrorKind::NotFound => Failed::Missing("ffmpeg"),
-                _ => Failed::Because(format!("ffmpeg: {error}")),
-            })?;
-        let out = child.stdout.take().expect("asked for a pipe");
-        state.child = Some(child);
-        Ok(out)
-    }
-
-    /// Takes in the child that has said all it had to.
-    fn finish(&self) {
-        let child = self.state().child.take();
-        if let Some(mut child) = child {
-            _ = child.wait();
-        }
-    }
-}
-
-fn end(child: Option<Child>) {
-    if let Some(mut child) = child {
-        _ = child.kill();
-        _ = child.wait();
-    }
-}
-
 /// `file:` keeps a name from being read as an option or as another protocol.
 fn input(command: &mut Command, format: Format, path: &Path) {
     let mut url = OsString::from("file:");
@@ -154,6 +58,8 @@ pub struct Info {
     pub title: Option<String>,
     pub artist: Option<String>,
     pub album: Option<String>,
+    /// What there is to say of its sound, a name and a value each.
+    pub details: Vec<(&'static str, String)>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -172,10 +78,12 @@ fn ratio(text: &str, between: char) -> Option<f64> {
 }
 
 pub fn probe(path: &Path, format: Format, cancel: &Cancel) -> Result<Info, Failed> {
-    let entries = "stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate\
+    let entries = "stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,\
+                   codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample\
                    :stream_disposition=attached_pic:stream_side_data=rotation\
                    :frame_side_data=rotation\
-                   :format=duration:format_tags=title,artist,album";
+                   :stream_tags=title,artist,album,track,date,genre\
+                   :format=duration,bit_rate:format_tags=title,artist,album,track,date,genre";
     let arguments = |command: &mut Command| {
         // a photo's turn is on its frame, not on its stream
         command.args(["-v", "error", "-read_intervals", "%+#1"]);
@@ -190,6 +98,8 @@ pub fn probe(path: &Path, format: Format, cancel: &Cancel) -> Result<Info, Faile
 /// ffprobe writes a part per stream and one for the whole file, a `key=value` a line.
 fn read_probe(said: &str, format: Format) -> Info {
     let mut info = Info::default();
+    let (mut made, mut heard) = (Vec::new(), Vec::new());
+    let mut tags = Tags::default();
     for part in said.split("[/STREAM]") {
         let value = |key: &str| {
             let mut values = part.lines().filter_map(|l| l.strip_prefix(key)?.strip_prefix('='));
@@ -197,7 +107,13 @@ fn read_probe(said: &str, format: Format) -> Info {
         };
         let number = |key| value(key).and_then(|v| v.parse::<f64>().ok());
         match value("codec_type") {
-            Some("audio") => info.sound = true,
+            Some("audio") if info.sound => {}
+            Some("audio") => {
+                info.sound = true;
+                (made, heard) = sound(value);
+                // Ogg has them on the stream
+                tags.read(value);
+            }
             Some("video") => {
                 let cover = value("DISPOSITION:attached_pic") == Some("1");
                 let moves = info.picture.is_some_and(|picture| picture.rate.is_some());
@@ -218,14 +134,71 @@ fn read_probe(said: &str, format: Format) -> Info {
             }
             _ => {
                 info.length = number("duration").filter(|_| moving(format) || info.sound);
-                let tag = |key| value(key).map(str::to_owned);
-                info.title = tag("TAG:title").or_else(|| tag("TAG:TITLE"));
-                info.artist = tag("TAG:artist").or_else(|| tag("TAG:ARTIST"));
-                info.album = tag("TAG:album").or_else(|| tag("TAG:ALBUM"));
+                tags.read(value);
+                let rate = number("bit_rate").filter(|rate| *rate >= 1000.0);
+                made.extend(rate.map(|rate| format!("{:.0} kb/s", rate / 1000.0)));
             }
         }
     }
+    if info.sound {
+        let words = |words: Vec<String>| Some(words.join(" · ")).filter(|words| !words.is_empty());
+        let named = NAMES.iter().zip(&tags.0).map(|((name, _), value)| (*name, value.clone()));
+        let all = named.chain([("Format", words(made)), ("Sound", words(heard))]);
+        info.details = all.filter_map(|(name, value)| Some((name, value?))).collect();
+    }
+    let [title, artist, album, ..] = tags.0;
+    (info.title, info.artist, info.album) = (title, artist, album);
     info
+}
+
+/// The tags shown, by the names people and files have for them.
+const NAMES: [(&str, &str); 6] = [
+    ("Title", "title"),
+    ("Artist", "artist"),
+    ("Album", "album"),
+    ("Track", "track"),
+    ("Year", "date"),
+    ("Genre", "genre"),
+];
+
+#[derive(Default)]
+struct Tags([Option<String>; NAMES.len()]);
+
+impl Tags {
+    fn read<'a>(&mut self, value: impl Fn(&str) -> Option<&'a str>) {
+        for ((_, key), tag) in NAMES.iter().zip(&mut self.0) {
+            let read = value(&format!("TAG:{key}"));
+            let read = read.or_else(|| value(&format!("TAG:{}", key.to_uppercase())));
+            if let Some(read) = read {
+                // a name may hold anything, also what would move the cursor
+                *tag = Some(read.chars().filter(|c| !c.is_control()).collect());
+            }
+        }
+    }
+}
+
+/// How a stream of sound is written, and what it holds: how often and how finely it was
+/// measured, for how many ears.
+fn sound<'a>(value: impl Fn(&str) -> Option<&'a str>) -> (Vec<String>, Vec<String>) {
+    let codec = value("codec_name").map(|codec| match codec {
+        codec if codec.starts_with("pcm_") => "PCM".to_owned(),
+        "vorbis" => "Vorbis".to_owned(),
+        "opus" => "Opus".to_owned(),
+        codec => codec.to_uppercase(),
+    });
+    let rate = value("sample_rate").and_then(|rate| rate.parse::<f64>().ok());
+    let rate = rate.map(|rate| format!("{} kHz", (rate / 100.0).round() / 10.0));
+    let bits = value("bits_per_raw_sample").filter(|bits| *bits != "0");
+    let bits = bits.or_else(|| value("bits_per_sample").filter(|bits| *bits != "0"));
+    let bits = bits.map(|bits| format!("{bits} bit"));
+    let channels = value("channels").map(|channels| match channels {
+        "1" => "mono".to_owned(),
+        "2" => "stereo".to_owned(),
+        "6" => "5.1".to_owned(),
+        "8" => "7.1".to_owned(),
+        many => format!("{many} channels"),
+    });
+    (codec.into_iter().collect(), [rate, bits, channels].into_iter().flatten().collect())
 }
 
 fn moving(format: Format) -> bool {
@@ -242,6 +215,7 @@ pub struct Fit {
     pub image: Size,
 }
 
+/// Fits a picture into `room` cells, with at most as many pixels as `limit` where that is given.
 pub fn fit(look: &Look, room: Size, cell: Size, limit: Option<Size>) -> Fit {
     let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
     let (wide, high) = (f64::from(room.w * cell.w), f64::from(room.h * cell.h));
@@ -264,8 +238,15 @@ pub fn fit(look: &Look, room: Size, cell: Size, limit: Option<Size>) -> Fit {
     }
 }
 
-/// ffmpeg writing frames of `fit.pixels`, four bytes a pixel, the picture in their middle.
-fn decoder(format: Format, path: &Path, fit: Fit, from: f64, rate: Option<f64>) -> Command {
+/// ffmpeg writing frames of `fit.pixels`, four bytes a pixel, the picture in their middle: from
+/// `from` seconds on so many a second, or only one.
+pub(super) fn decoder(
+    format: Format,
+    path: &Path,
+    fit: Fit,
+    from: f64,
+    rate: Option<f64>,
+) -> Command {
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-v", "error"]);
     if from > 0.0 {
@@ -273,8 +254,12 @@ fn decoder(format: Format, path: &Path, fit: Fit, from: f64, rate: Option<f64>) 
         let from = (from - rate.map_or(0.0, |rate| 0.5 / rate)).max(0.0);
         command.args(["-ss", &format!("{from:.3}")]);
     }
+    if format == Format::Gif && rate.is_some() {
+        // as often as the file says, mostly for ever
+        command.args(["-ignore_loop", "0"]);
+    }
     input(&mut command, format, path);
-    let steady = rate.map_or_else(String::new, |rate| format!("fps={rate:.4},"));
+    let steady = rate.map_or_else(String::new, |rate| format!("fps={rate:.4}:start_time=0,"));
     let filter = format!(
         "{steady}scale={}:{},format=rgba,pad={}:{}:(ow-iw)/2:(oh-ih)/2:color=black@0",
         fit.image.w, fit.image.h, fit.pixels.w, fit.pixels.h
@@ -284,6 +269,21 @@ fn decoder(format: Format, path: &Path, fit: Fit, from: f64, rate: Option<f64>) 
         command.args(["-frames:v", "1"]);
     }
     command.args(["-f", "rawvideo", "-pix_fmt", "rgba", "pipe:1"]);
+    command
+}
+
+/// ffmpeg writing the sound from `from` seconds on: two channels of 16 bits, 48000 times a
+/// second.
+pub(super) fn hearer(format: Format, path: &Path, from: f64) -> Command {
+    let mut command = Command::new("ffmpeg");
+    command.args(["-nostdin", "-v", "error"]);
+    if from > 0.0 {
+        command.args(["-ss", &format!("{from:.3}")]);
+    }
+    input(&mut command, format, path);
+    // sound that begins after the picture has silence put before it
+    command.args(["-map", "0:a:0", "-vn", "-af", "aresample=async=1:first_pts=0"]);
+    command.args(["-f", "s16le", "-ac", "2", "-ar", "48000", "pipe:1"]);
     command
 }
 
@@ -322,97 +322,22 @@ pub fn small(
     shot(None)
 }
 
-fn bytes(size: Size) -> usize {
-    size.w as usize * size.h as usize * 4
-}
-
-pub fn still(run: &Run, format: Format, path: &Path, fit: Fit) -> Result<Vec<u8>, Failed> {
-    let mut out = run.start(&mut decoder(format, path, fit, 0.0, None))?;
-    let mut pixels = vec![0; bytes(fit.pixels)];
-    let read = out.read_exact(&mut pixels);
-    run.finish();
-    read.map_err(|_| Failed::Because(UNREADABLE.into()))?;
-    Ok(pixels)
-}
-
-/// Hands `frames` the video at its own pace until it ends or the run is stopped.
-pub fn play(
-    run: &Run,
-    format: Format,
+/// The picture's pixels for `fit`, of a video the frame at `at` seconds.
+pub fn still(
     path: &Path,
+    format: Format,
     fit: Fit,
-    rate: f64,
-    mut frames: Frames,
-) -> Result<(), Failed> {
-    let from = run.at();
-    let mut out = run.start(&mut decoder(format, path, fit, from, Some(rate)))?;
-    let step = Duration::from_secs_f64(1.0 / rate);
-    let stride = fit.pixels.w as usize * 4;
-    let mut next = vec![0; bytes(fit.pixels)];
-    let mut shown = next.clone();
-    let (mut count, mut unshown) = (0u32, false);
-    let mut due = Instant::now();
-    let mut put = due;
-    loop {
-        if out.read_exact(&mut next).is_err() {
-            break;
-        }
-        std::mem::swap(&mut next, &mut shown);
-        let mut state = run.state();
-        loop {
-            if state.stopped {
-                return Ok(());
-            }
-            let now = Instant::now();
-            if now >= due {
-                break;
-            }
-            state = run
-                .changed
-                .wait_timeout(state, due - now)
-                .unwrap_or_else(PoisonError::into_inner)
-                .0;
-        }
-        state.at = from + f64::from(count) / rate;
-        let paused = state.paused;
-        drop(state);
-        let now = Instant::now();
-        // a frame that is late is left out, but never all of them
-        unshown = true;
-        if paused || now < due + step * 2 || now - put > Duration::from_millis(100) {
-            unshown = !frames.put(&shown, stride);
-            put = now;
-        }
-        count += 1;
-        due += step;
-        if now > due + Duration::from_millis(500) {
-            due = now;
-        }
-        if run.paused() {
-            insist(run, &mut frames, &shown, stride, &mut unshown);
-            let mut state = run.state();
-            while state.paused && !state.stopped {
-                state = run.changed.wait(state).unwrap_or_else(PoisonError::into_inner);
-            }
-            due = Instant::now();
-        }
-    }
-    run.finish();
-    insist(run, &mut frames, &shown, stride, &mut unshown);
-    if count == 0 && from == 0.0 {
+    at: f64,
+    cancel: &Cancel,
+) -> Result<Vec<u8>, Failed> {
+    let bytes = fit.pixels.w as usize * fit.pixels.h as usize * 4;
+    let command = |command: &mut Command| *command = decoder(format, path, fit, at, None);
+    let mut pixels = tool::output("ffmpeg", command, Limits::default(), cancel)?;
+    if pixels.len() < bytes {
         return Err(Failed::Because(UNREADABLE.into()));
     }
-    Ok(())
-}
-
-/// The frame that stays on the screen has to get there.
-fn insist(run: &Run, frames: &mut Frames, pixels: &[u8], stride: usize, unshown: &mut bool) {
-    while *unshown && !run.state().stopped {
-        if frames.wait(Duration::from_millis(20)) == Wait::Over {
-            return;
-        }
-        *unshown = !frames.put(pixels, stride);
-    }
+    pixels.truncate(bytes);
+    Ok(pixels)
 }
 
 #[cfg(test)]
@@ -436,13 +361,18 @@ mod tests {
 
     #[test]
     fn a_cover_does_not_move_and_a_picture_has_no_length() {
-        let said = "[STREAM]\ncodec_type=audio\n[/STREAM]\n[STREAM]\ncodec_type=video\n\
-                    width=600\nheight=600\nsample_aspect_ratio=N/A\navg_frame_rate=0/0\n\
+        let said = "[STREAM]\ncodec_name=flac\ncodec_type=audio\nsample_rate=44100\n\
+                    channels=2\nbits_per_sample=0\nbits_per_raw_sample=24\n[/STREAM]\n\
+                    [STREAM]\ncodec_type=video\nTAG:title=The cover\nwidth=600\nheight=600\nsample_aspect_ratio=N/A\navg_frame_rate=0/0\n\
                     DISPOSITION:attached_pic=1\n[/STREAM]\n\
-                    [FORMAT]\nduration=200.1\nTAG:ARTIST=Her\n[/FORMAT]\n";
+                    [FORMAT]\nduration=200.1\nbit_rate=912345\nTAG:ARTIST=Her\n[/FORMAT]\n";
         let info = read_probe(said, Format::Flac);
         assert_eq!(info.picture, Some(Look { width: 600.0, height: 600.0, rate: None }));
         assert_eq!((info.length, info.artist.as_deref()), (Some(200.1), Some("Her")));
+        let made = ("Format", "FLAC · 912 kb/s".to_owned());
+        let heard = ("Sound", "44.1 kHz · 24 bit · stereo".to_owned());
+        let details = [("Artist", "Her".to_owned()), made, heard];
+        assert_eq!((info.title, &info.details[..]), (None, &details[..]));
 
         let said = "[STREAM]\ncodec_type=video\nwidth=40\nheight=30\navg_frame_rate=25/1\n\
                     [/STREAM]\n[FORMAT]\nduration=0.040000\n[/FORMAT]\n";

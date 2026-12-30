@@ -1,5 +1,7 @@
 //! Written text, laid out to be read: headings, lists, tables, code in its colours.
 
+use std::ops::Range;
+
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::{Theme, ThemeRole};
 use qxtui::render::{Style, TextStyle, width};
@@ -8,7 +10,10 @@ use qxtui::text::markdown::{self, Attr, Document, Layout, Piece};
 use qxtui::text::syntax::TokenKind;
 use qxtui::{Color, Point, Rect};
 
+use super::code::{find, marked};
+use super::find::MOST;
 use super::scroll::Rows;
+use super::text::Text;
 
 /// Longer lines are hard to read.
 const WIDEST: i32 = 92;
@@ -18,6 +23,22 @@ pub struct Prose {
     layout: Option<Layout>,
     rows: Rows,
     area: Rect,
+    /// What is looked for.
+    wanted: String,
+    /// Where it stands, in the text's order; a place that goes on in the next line is several.
+    places: Vec<Place>,
+    /// The place one is at, and how many there are.
+    at: usize,
+    count: usize,
+}
+
+/// A stretch of a line that belongs to a found place.
+#[derive(Clone, Debug, PartialEq, Eq)]
+struct Place {
+    line: usize,
+    bytes: Range<usize>,
+    /// Which of the found places it is of.
+    of: usize,
 }
 
 /// Reads a Markdown file's text, without the settings some have before it.
@@ -41,7 +62,56 @@ fn body(text: &str) -> &str {
 
 impl Prose {
     pub fn new(document: Document) -> Self {
-        Self { document, layout: None, rows: Rows::default(), area: Rect::default() }
+        Self {
+            document,
+            layout: None,
+            rows: Rows::default(),
+            area: Rect::default(),
+            wanted: String::new(),
+            places: Vec::new(),
+            at: 0,
+            count: 0,
+        }
+    }
+
+    /// Marks every place `words` stand at and goes to the first from here on; none for no
+    /// words.
+    pub fn find(&mut self, words: &str) {
+        words.clone_into(&mut self.wanted);
+        let from = self.places.iter().find(|place| place.of == self.at);
+        let from = from.map_or((self.rows.first() as usize, 0), |p| (p.line, p.bytes.start));
+        self.look();
+        let next = self.places.iter().find(|place| (place.line, place.bytes.start) >= from);
+        self.at = next.map_or(0, |place| place.of);
+        self.show_place();
+    }
+
+    /// Which found place one is at, counted from 1, and of how many.
+    pub fn found(&self) -> (usize, usize) {
+        (if self.count == 0 { 0 } else { self.at + 1 }, self.count)
+    }
+
+    /// Goes to the found place `by` further on, round the end.
+    pub fn next_found(&mut self, by: isize) {
+        if self.count > 0 {
+            self.at = (self.at as isize + by).rem_euclid(self.count as isize) as usize;
+            self.show_place();
+        }
+    }
+
+    fn show_place(&mut self) {
+        if let Some(place) = self.places.iter().find(|place| place.of == self.at) {
+            self.rows.reveal(place.line as i32);
+        }
+    }
+
+    /// Finds what is wanted in the lines as they are laid out now.
+    fn look(&mut self) {
+        (self.places, self.count) = match &self.layout {
+            Some(layout) if !self.wanted.is_empty() => places(layout, &self.wanted),
+            _ => (Vec::new(), 0),
+        };
+        self.at = self.at.min(self.count.saturating_sub(1));
     }
 
     pub fn rows(&self) -> &Rows {
@@ -60,20 +130,24 @@ impl Prose {
             self.rows.fit(area.h, total);
             self.rows.go((i64::from(total - area.h) * i64::from(share) / 100) as i32);
             self.layout = Some(layout);
+            self.look();
         }
         let Some(layout) = &self.layout else { return };
         self.rows.fit(area.h, layout.lines().len() as i32);
         canvas.scrolls(Rect { w: area.w - 1, ..area }, self.rows.first());
         let x = area.x + 1 + (area.w - 4 - columns).max(0) / 2;
         let ground = canvas.theme().named("markdown.codeBlock", ThemeRole::Field);
-        let shown = layout.lines().iter().skip(self.rows.first() as usize);
-        for (y, line) in (area.y..area.bottom()).zip(shown) {
+        let shown = layout.lines().iter().enumerate().skip(self.rows.first() as usize);
+        for (y, (number, line)) in (area.y..area.bottom()).zip(shown) {
             let mut bg = bg;
             if line.code_block && !ground.is_default() {
                 bg = ground;
                 canvas.fill_rect(Rect::new(x, y, columns, 1), bg);
             }
-            let mut at = x;
+            let first = self.places.partition_point(|place| place.line < number);
+            let places = &self.places[first..];
+            let places = &places[..places.partition_point(|place| place.line == number)];
+            let (mut at, mut byte) = (x, 0);
             for piece in &line.pieces {
                 let (fg, bold, extra) = look(piece, canvas.theme());
                 let style = TextStyle { fg, bg, bold };
@@ -85,7 +159,18 @@ impl Prose {
                 if let Some(url) = piece.url.as_deref().filter(|url| leads_out(url)) {
                     canvas.link(at, y, wide, url);
                 }
+                for place in places {
+                    let from = place.bytes.start.max(byte) - byte;
+                    let to = place.bytes.end.min(byte + piece.text.len()).saturating_sub(byte);
+                    if from < to {
+                        let x = at + width::of_text(&piece.text[..from]);
+                        let (style, line) = marked(canvas, style, place.of == self.at);
+                        let wide = canvas.text(x, y, &piece.text[from..to], style);
+                        canvas.style(x, y, wide, extra.with(line));
+                    }
+                }
                 at += wide;
+                byte += piece.text.len();
             }
         }
         self.rows.draw(canvas, area.right() - 1, area.y);
@@ -100,6 +185,39 @@ impl Prose {
         let bar = origin.x + self.area.right() - 1;
         self.rows.mouse(event, bar, origin.y + self.area.y, cell)
     }
+}
+
+/// Where `words` stand in the lines, and how many times. A sentence goes on from one line to the
+/// next, past the bars and bullets they begin with.
+fn places(layout: &Layout, words: &str) -> (Vec<Place>, usize) {
+    // the lines after one another, and where each of them begins in there and leaves off
+    let (mut all, mut lines) = (String::new(), Vec::with_capacity(layout.lines().len()));
+    for line in layout.lines() {
+        let skipped = line.pieces.first().filter(|piece| piece.attr.has(Attr::MUTED));
+        let skipped = skipped.map_or(0, |piece| piece.text.len());
+        let from = all.len();
+        all.extend(line.pieces.iter().skip(usize::from(skipped > 0)).map(|p| p.text.as_str()));
+        lines.push((from, skipped));
+        all.push(if line.code_block { '\0' } else { ' ' });
+    }
+    let found = find(&Text::new(all), words, MOST, || false);
+    let mut places = Vec::new();
+    for (of, found) in found.iter().enumerate() {
+        let mut line = lines.partition_point(|&(from, _)| from <= found.bytes.start) - 1;
+        while let Some(&(from, skipped)) = lines.get(line)
+            && from < found.bytes.end
+        {
+            // without the blank put between the lines
+            let end = lines.get(line + 1).map_or(found.bytes.end, |&(next, _)| next - 1);
+            let bytes = found.bytes.start.max(from)..found.bytes.end.min(end);
+            if !bytes.is_empty() {
+                let bytes = bytes.start - from + skipped..bytes.end - from + skipped;
+                places.push(Place { line, bytes, of });
+            }
+            line += 1;
+        }
+    }
+    (places, found.len())
 }
 
 /// Whether the terminal can open it: a link inside the text means nothing to it, and a file's
@@ -172,6 +290,27 @@ mod tests {
         assert_eq!(painted(&mut prose, 13, 5), [" Head", "", " one two", " three", ""]);
         let wide = painted(&mut prose, WIDEST + 4 + 20, 3);
         assert_eq!(wide[0], format!("{}Head", " ".repeat(11)));
+    }
+
+    #[test]
+    fn words_are_found_across_a_line_end_and_stay_found_when_the_room_changes() {
+        let text = "> one two three four\n\nTwo\n\n```\none\ntwo\n```";
+        let mut prose = Prose::new(read(text));
+        let lines = |prose: &Prose| prose.places.iter().map(|p| (p.line, p.of)).collect::<Vec<_>>();
+        painted(&mut prose, 15, 12);
+        prose.find("two three");
+        assert_eq!((prose.found(), lines(&prose)), ((1, 1), vec![(0, 0), (1, 0)]));
+        painted(&mut prose, 40, 12);
+        assert_eq!((prose.found(), lines(&prose)), ((1, 1), vec![(0, 0)]));
+        // small letters find large ones, and a line of code ends where it ends
+        prose.find("two");
+        assert_eq!(prose.found(), (1, 3));
+        prose.next_found(-1);
+        assert_eq!(prose.found(), (3, 3));
+        prose.find("one two");
+        assert_eq!(prose.found(), (1, 1));
+        prose.find("");
+        assert_eq!((prose.found(), prose.places.len()), ((0, 0), 0));
     }
 
     #[test]

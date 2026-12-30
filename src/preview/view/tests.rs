@@ -1,0 +1,362 @@
+use std::fs;
+use std::process::Command;
+use std::thread;
+use std::time::Instant;
+
+use qxtui::anim::Clock;
+use qxtui::core::{Id, Ui};
+
+use super::*;
+
+/// Takes the sound and lets nobody hear it.
+const DEAF: &[Player] = &[Player { program: "sh", arguments: &["-c", "exec cat > /dev/null"] }];
+
+#[derive(Default)]
+struct Shell {
+    said: Vec<PreviewEvent>,
+}
+
+impl App for Shell {
+    type Msg = PreviewEvent;
+
+    fn update(&mut self, _ui: &mut Ui<Self>, said: PreviewEvent) {
+        self.said.push(said);
+    }
+}
+
+struct Rig {
+    ui: Ui<Shell>,
+    shell: Shell,
+    preview: Id<Preview>,
+    folder: PathBuf,
+}
+
+impl Rig {
+    /// A preview whose jobs run when [`Rig::settle`] says, on a clock that [`Rig::pass`] moves.
+    fn new(name: &str) -> Self {
+        let mut rig = Self::live(name);
+        rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+        rig.ui.hold_jobs();
+        rig
+    }
+
+    /// One in real time.
+    fn live(name: &str) -> Self {
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders");
+        let folder = tests.join(name);
+        _ = fs::remove_dir_all(&folder);
+        fs::create_dir_all(&folder).unwrap();
+        let types: Types = Arc::new(|path| {
+            let end = path.extension().and_then(|end| end.to_str()).unwrap_or_default();
+            let types = [("md", "text/markdown"), ("png", "image/png"), ("wav", "audio/x-wav")];
+            let known = types.iter().find(|(known, _)| *known == end);
+            known.map_or("text/plain", |(_, mime)| mime).to_owned()
+        });
+        let mut ui = Ui::new(60, 14);
+        let mut widget = Preview::new(types, Thumbs::new(&folder.join("cache")));
+        widget.players = DEAF;
+        let preview = ui.root(widget);
+        ui.on(preview, Some);
+        ui.focus(preview);
+        let mut rig = Self { ui, shell: Shell::default(), preview, folder };
+        rig.frame();
+        rig
+    }
+
+    fn file(&self, name: &str, content: &str) -> PathBuf {
+        let path = self.folder.join(name);
+        fs::write(&path, content).unwrap();
+        path
+    }
+
+    fn ffmpeg(&self, name: &str, arguments: &[&str]) -> PathBuf {
+        let path = self.folder.join(name);
+        let mut command = Command::new("ffmpeg");
+        command.args(["-nostdin", "-v", "error", "-y", "-f", "lavfi", "-i"]).args(arguments);
+        assert!(command.arg(&path).status().unwrap().success());
+        path
+    }
+
+    fn with<T>(
+        &mut self,
+        call: impl FnOnce(&mut Preview, &mut Cx<'_, Shell, PreviewEvent>) -> T,
+    ) -> T {
+        self.ui.with(&mut self.shell, self.preview, call).unwrap()
+    }
+
+    fn show(&mut self, path: &Path) {
+        self.with(|preview, cx| preview.show(cx, path));
+    }
+
+    fn widget(&self) -> &Preview {
+        self.ui.get(self.preview).unwrap()
+    }
+
+    fn frame(&mut self) {
+        self.ui.frame(&mut self.shell, &mut Vec::new());
+    }
+
+    /// Runs the jobs, and those that they lead to.
+    fn settle(&mut self) {
+        for _ in 0..6 {
+            self.ui.run_held_jobs();
+            self.frame();
+        }
+    }
+
+    fn pass(&mut self, time: Duration) {
+        self.ui.clock_mut().advance(time);
+        self.frame();
+    }
+
+    fn press(&mut self, key: KeyEvent) -> bool {
+        let used = self.ui.send_key(&mut self.shell, self.preview, &key);
+        self.frame();
+        used
+    }
+
+    fn write(&mut self, words: &str) {
+        for ch in words.chars() {
+            self.press(KeyEvent::of_char(ch));
+        }
+    }
+
+    fn row(&self, y: i32) -> String {
+        self.ui.screen().row_text(y).trim().to_owned()
+    }
+
+    fn all(&self) -> String {
+        (0..self.ui.size().h).map(|y| self.row(y) + "\n").collect()
+    }
+
+    /// What was said of files on the screen.
+    fn shown(&self) -> Vec<&str> {
+        let facts = self.shell.said.iter().filter_map(|said| match said {
+            PreviewEvent::Shown(facts) => facts.path.file_name(),
+            _ => None,
+        });
+        facts.map(|name| name.to_str().unwrap()).collect()
+    }
+
+    fn wait_for(&mut self, what: &str, is_so: impl Fn(&Self) -> bool) {
+        let begun = Instant::now();
+        while !is_so(self) {
+            assert!(begun.elapsed() < Duration::from_secs(20), "{what}:\n{}", self.all());
+            thread::sleep(Duration::from_millis(5));
+            self.frame();
+        }
+    }
+
+    fn mouse(&mut self, kind: MouseKind, x: i32, y: i32) {
+        let (px, py) = (-1, -1);
+        let (shift, ctrl, alt) = (false, false, false);
+        let event = MouseEvent { x, y, button: 0, kind, px, py, shift, ctrl, alt };
+        self.ui.dispatch_mouse(&mut self.shell, &event);
+        self.frame();
+    }
+}
+
+#[test]
+fn of_files_walked_past_only_the_last_is_shown() {
+    let mut rig = Rig::new("view-walk");
+    let files = ["one", "two", "three"].map(|name| rig.file(name, &format!("this is {name}")));
+    rig.show(&files[0]);
+    rig.settle();
+    assert!(rig.row(0).starts_with("one") && rig.all().contains("this is one"));
+    rig.show(&files[1]);
+    rig.frame();
+    // the old one stays until the new one is there
+    assert!(rig.row(0).starts_with("one") && rig.all().contains("this is one"));
+    rig.show(&files[2]);
+    rig.settle();
+    assert!(rig.row(0).starts_with("three") && rig.all().contains("this is three"));
+    assert_eq!(rig.shown(), ["one", "three"]);
+    // its answer is on the way already
+    rig.show(&files[0]);
+    rig.ui.run_held_jobs();
+    rig.show(&files[1]);
+    rig.frame();
+    assert!(rig.row(0).starts_with("three"));
+    rig.settle();
+    assert_eq!(rig.shown(), ["one", "three", "two"]);
+}
+
+#[test]
+fn a_file_that_cannot_be_read_says_why_and_the_next_one_is_shown() {
+    let mut rig = Rig::new("view-missing");
+    let here = rig.file("here", "I am here");
+    rig.show(&rig.folder.join("gone"));
+    rig.settle();
+    assert!(rig.row(0).starts_with("gone"));
+    assert!(rig.all().contains("No such file"), "{}", rig.all());
+    rig.show(&here);
+    rig.settle();
+    assert!(rig.all().contains("I am here"));
+}
+
+#[test]
+fn what_is_next_is_there_at_once() {
+    let mut rig = Rig::new("view-ahead");
+    let files = ["one", "two", "three"].map(|name| rig.file(name, &format!("this is {name}")));
+    let gone = rig.folder.join("gone");
+    rig.show(&files[0]);
+    let next = [gone, files[1].clone(), files[2].clone()];
+    rig.with(|preview, cx| preview.ahead(cx, &next));
+    rig.settle();
+    // not while one may still be walking on
+    assert!(rig.widget().near.is_empty());
+    rig.pass(SETTLE);
+    assert_eq!(rig.widget().prepared, Some(next[0].clone()));
+    // given up for something to be done now, it is taken up again
+    rig.with(|preview, cx| preview.look(cx));
+    assert_eq!(rig.widget().prepared, None);
+    rig.settle();
+    assert_eq!(rig.widget().near.len(), 2);
+    rig.show(&files[2]);
+    rig.frame();
+    assert!(rig.all().contains("this is three"));
+    // and what was written since is seen
+    rig.file("two", "this is new");
+    rig.show(&files[1]);
+    rig.settle();
+    assert!(rig.all().contains("this is new"));
+}
+
+#[test]
+fn the_arrows_step_and_a_window_can_have_them_scroll() {
+    let mut rig = Rig::new("view-keys");
+    let lines: String = (1..=100).map(|line| format!("line {line}\n")).collect();
+    let long = rig.file("long", &lines);
+    rig.show(&long);
+    rig.settle();
+    rig.shell.said.clear();
+    for key in [Key::Down, Key::Up, Key::Space] {
+        assert!(rig.press(KeyEvent::of(key)));
+    }
+    let said = [PreviewEvent::Step(1), PreviewEvent::Step(-1), PreviewEvent::Close];
+    assert_eq!(rig.shell.said, said);
+    rig.ui.get_mut(rig.preview).unwrap().steps = false;
+    rig.shell.said.clear();
+    assert!(!rig.all().contains("line 14\n"));
+    for _ in 0..5 {
+        rig.press(KeyEvent::of(Key::Down));
+    }
+    rig.pass(Duration::from_secs(1));
+    assert!(rig.shell.said.is_empty() && !rig.all().contains(" line 1\n"), "{}", rig.all());
+}
+
+#[test]
+fn words_are_found_in_a_text_and_the_field_goes_with_the_file() {
+    let mut rig = Rig::new("view-find");
+    let code = rig.file("code", "a bee\na bean\na bed\nnothing\n");
+    let prose = rig.file("prose.md", "# A bee\n\nTo be or not to be.\n");
+    rig.show(&code);
+    rig.settle();
+    rig.write("/be");
+    assert!(rig.row(13).ends_with('…'), "{}", rig.row(13));
+    rig.settle();
+    assert_eq!(rig.row(13).split_once("  ").unwrap().1.trim(), "1 of 3");
+    rig.press(KeyEvent::of(Key::Enter));
+    assert!(rig.row(13).ends_with("2 of 3"));
+    // typing on stays where one is
+    rig.write("a");
+    rig.settle();
+    assert!(rig.row(13).starts_with("/ bea") && rig.row(13).ends_with("1 of 1"));
+    rig.write("x");
+    rig.settle();
+    assert!(rig.row(13).ends_with("not found"));
+    rig.press(KeyEvent::of(Key::Escape));
+    assert_eq!(rig.row(13), "");
+    assert!(!rig.shell.said.contains(&PreviewEvent::Close));
+
+    rig.write("/be");
+    rig.show(&prose);
+    rig.settle();
+    assert_eq!(rig.row(13), "");
+    rig.write("/be");
+    assert!(rig.row(13).ends_with("1 of 3"), "{}", rig.row(13));
+}
+
+#[test]
+fn a_picture_waits_until_nobody_walks_on() {
+    let mut rig = Rig::new("view-picture");
+    let [one, two] = ["one.png", "two.png"]
+        .map(|name| rig.ffmpeg(name, &["color=red:s=320x200", "-frames:v", "1"]));
+    let fit = |rig: &Rig| match &rig.widget().content {
+        Content::Media(stage) => stage.fit,
+        _ => None,
+    };
+    rig.show(&one);
+    rig.settle();
+    let first = fit(&rig).expect("decoded at once");
+    assert!(rig.row(0).ends_with("320 × 200"));
+    rig.show(&two);
+    rig.settle();
+    assert!(rig.row(0).starts_with("two.png") && fit(&rig).is_none());
+    rig.pass(SETTLE);
+    rig.settle();
+    assert!(fit(&rig) == Some(first));
+    // another room, another picture, once it has kept its size
+    rig.ui.resize(30, 14);
+    rig.frame();
+    rig.settle();
+    assert!(fit(&rig) == Some(first));
+    rig.pass(REFIT);
+    rig.settle();
+    assert!(fit(&rig).is_some_and(|fit| fit.cells.w < first.cells.w));
+}
+
+#[test]
+fn a_sound_is_steered_with_keys_and_pointer_and_ends_with_its_file() {
+    let mut rig = Rig::live("view-sound");
+    let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
+    let text = rig.file("text", "words");
+    let standing = |rig: &Rig| rig.widget().run().map(Run::standing);
+    let at = |rig: &Rig| standing(rig).map_or(0.0, |now| now.at);
+    rig.show(&sound);
+    rig.wait_for("it plays", |rig| at(rig) > 0.1);
+    assert!(rig.all().contains("48 kHz · 16 bit · stereo"), "{}", rig.all());
+    let bar = rig.row(13);
+    assert!(bar.starts_with("❚❚") && bar.contains("1:00") && bar.ends_with("♪ 100 %"), "{bar}");
+
+    rig.write("p");
+    assert!(standing(&rig).unwrap().paused && rig.row(13).starts_with('▶'));
+    assert!(rig.widget().clock.is_none());
+    rig.press(KeyEvent { shift: true, ..KeyEvent::of(Key::Right) });
+    assert!((5.0..6.0).contains(&at(&rig)), "{}", at(&rig));
+    rig.write("m");
+    assert!(rig.row(13).ends_with("♪  off"));
+    rig.write("-");
+    assert!(rig.row(13).ends_with("♪  95 %"));
+
+    // dragged along the line it goes on only once it is let go
+    rig.write("p");
+    let Content::Media(stage) = &rig.widget().content else { panic!("a sound") };
+    let line = stage.line;
+    rig.mouse(MouseKind::Press, line.x, 13);
+    assert!(at(&rig) < 2.0 && standing(&rig).unwrap().paused);
+    rig.mouse(MouseKind::Motion, line.x + line.w / 2, 13);
+    assert!((at(&rig) - 30.0).abs() < 2.0, "{}", at(&rig));
+    rig.mouse(MouseKind::Release, line.x + line.w / 2, 13);
+    assert!(!standing(&rig).unwrap().paused);
+
+    let Content::Media(stage) = &rig.widget().content else { panic!("a sound") };
+    let run = Arc::clone(&stage.run.as_ref().unwrap().1);
+    rig.show(&text);
+    rig.wait_for("the text", |rig| rig.all().contains("words"));
+    // its threads let go of it
+    rig.wait_for("the end", |_| Arc::strong_count(&run) == 1);
+    assert_eq!(rig.widget().volume(), (95, true));
+}
+
+#[test]
+fn what_does_not_begin_by_itself_begins_when_asked() {
+    let mut rig = Rig::live("view-asked");
+    let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
+    rig.ui.get_mut(rig.preview).unwrap().plays = false;
+    rig.show(&sound);
+    rig.wait_for("the bar", |rig| rig.row(13).contains("1:00"));
+    assert!(rig.widget().run().is_none() && rig.row(13).starts_with('▶'));
+    rig.press(KeyEvent::of(Key::Enter));
+    rig.wait_for("it plays", |rig| rig.widget().run().is_some_and(|run| run.standing().at > 0.1));
+}
