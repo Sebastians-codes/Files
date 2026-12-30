@@ -106,6 +106,11 @@ impl Kind {
         }
     }
 
+    /// Whether opening such a file shows it in the viewer.
+    pub fn has_view(self) -> bool {
+        matches!(self, Kind::Picture(_) | Kind::Video(_) | Kind::Sound(_))
+    }
+
     /// Whether it runs on by itself once shown.
     pub fn plays(self) -> bool {
         matches!(self, Kind::Video(_) | Kind::Sound(_))

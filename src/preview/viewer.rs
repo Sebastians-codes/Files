@@ -37,15 +37,20 @@ const PAST: f32 = 4.0;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum ViewerEvent {
-    /// This file is shown now.
-    Went(PathBuf),
-    /// The viewer is gone; the file it showed last, and how far that had played.
-    Closed(PathBuf, Option<f64>),
+    /// This one of its files is asked for now.
+    Went(usize),
+    /// The file on the screen can't be read.
+    Unreadable,
+    /// The viewer is gone: how far the file it showed last had played, and how loud, of 100, and
+    /// whether heard at all.
+    Closed { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
 }
 
 /// Opened with [`Ui::open`](qxtui::core::Ui::open). Escape, q, Space and a press beside it
 /// close it.
 pub struct Viewer {
+    /// Whether the files are shown small under the one on the screen.
+    pub has_strip: bool,
     paths: Vec<PathBuf>,
     at: usize,
     whole: bool,
@@ -81,6 +86,7 @@ impl Viewer {
         let mut strip = Strip::new(types, thumbs);
         strip.at = at as f32;
         Self {
+            has_strip: true,
             at,
             paths,
             whole: false,
@@ -93,6 +99,10 @@ impl Viewer {
             gliding: None,
             wheeled: None,
         }
+    }
+
+    pub fn paths(&self) -> &[PathBuf] {
+        &self.paths
     }
 
     pub fn path(&self) -> &Path {
@@ -113,7 +123,8 @@ impl Viewer {
             return Places { stage, content: stage, strip: Rect::default() };
         }
         let w = (stage.w - 2 * SIDE).max(0);
-        let has_strip = self.paths.len() > 1
+        let has_strip = self.has_strip
+            && self.paths.len() > 1
             && colors != Colors::None
             && stage.w >= LEAST.0
             && stage.h >= LEAST.1;
@@ -145,16 +156,16 @@ impl Viewer {
             cx.ui.cancel(gliding);
         }
         self.strip.point(None);
-        let to = to as f32;
+        let row = to as f32;
         if cx.ui.theme().shapes.glide > 0 {
-            let from = self.strip.at.clamp(to - PAST, to + PAST);
+            let from = self.strip.at.clamp(row - PAST, row + PAST);
             let glide =
                 Transition { duration: GLIDE, easing: Easing::OutCubic, ..Transition::default() };
-            self.gliding = Some(cx.ui.animate(GLIDING, from, to, glide));
+            self.gliding = Some(cx.ui.animate(GLIDING, from, row, glide));
         } else {
-            self.strip.go(to);
+            self.strip.go(row);
         }
-        cx.ui.emit(ViewerEvent::Went(self.path().to_owned()));
+        cx.ui.emit(ViewerEvent::Went(to));
         cx.ui.repaint();
     }
 
@@ -174,6 +185,16 @@ impl Viewer {
         if let Some(preview) = self.preview {
             let path = self.path().to_owned();
             cx.ui.with(cx.app, preview, |preview, cx| preview.show(cx, &path));
+        }
+    }
+
+    /// Reads the file on the screen anew, if it is this one.
+    pub fn look_again<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, path: &Path)
+    where
+        A::Msg: Send,
+    {
+        if let Some(preview) = self.preview.filter(|_| path == self.path()) {
+            cx.ui.with(cx.app, preview, |preview, cx| preview.look_again(cx));
         }
     }
 
@@ -287,17 +308,14 @@ where
         cx.ui.every(KEEPING, Duration::from_secs(1));
     }
 
-    fn detached(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
+    fn detached(&mut self, _cx: &mut Cx<'_, A, ViewerEvent>) {
         self.strip.stop();
-        let standing = self.preview.and_then(|id| cx.ui.get(id)?.standing());
-        let standing = standing.filter(|(path, _)| path == self.path());
-        let at = standing.map(|(_, at)| at);
-        cx.ui.emit(ViewerEvent::Closed(self.path().to_owned(), at));
     }
 
-    /// The window under it gets none of what is typed.
+    /// The window under it gets none of what is typed, but for the key that copies: it takes the
+    /// file shown.
     fn key(&mut self, _cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
-        !key.ctrl && !key.alt
+        !key.is_ctrl('c')
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, event: &MouseEvent) -> bool {
@@ -348,6 +366,10 @@ where
                 self.facts = facts.content.clone();
                 self.look_ahead(cx);
             }
+            PreviewEvent::Failed => {
+                self.facts.clear();
+                cx.ui.emit(ViewerEvent::Unreadable);
+            }
             PreviewEvent::Step(by) => self.step(cx, *by),
             PreviewEvent::Close => self.close(cx),
             PreviewEvent::Whole => {
@@ -358,6 +380,12 @@ where
                 }
             }
             PreviewEvent::Light(light) => self.light = *light,
+            // whoever closed the viewer, what it shows goes with it
+            PreviewEvent::Left { standing, volume } => {
+                let standing = standing.clone().filter(|(path, _)| path == self.path());
+                cx.ui.emit(ViewerEvent::Closed { standing, volume: *volume });
+                return true;
+            }
         }
         cx.ui.repaint();
         true

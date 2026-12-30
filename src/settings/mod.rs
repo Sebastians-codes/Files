@@ -99,6 +99,10 @@ choice!(Clicks {
     Two = "double" "Two clicks",
     One = "single" "One click",
 });
+choice!(OpenFiles {
+    Here = "viewer" "In the viewer",
+    Program = "program" "In their program",
+});
 choice!(Enter {
     Open = "open" "Open",
     Rename = "rename" "Rename",
@@ -185,6 +189,7 @@ pub struct Settings {
     /// The columns after the name, in order, each `name` or `name:width`.
     pub columns: String,
     pub clicks: Clicks,
+    pub files: OpenFiles,
     pub enter: Enter,
     pub space: Space,
     pub backspace: Backspace,
@@ -227,6 +232,7 @@ impl Default for Settings {
             dates: Dates::default(),
             columns: "size,modified,kind".to_owned(),
             clicks: Clicks::default(),
+            files: OpenFiles::default(),
             enter: Enter::default(),
             space: Space::default(),
             backspace: Backspace::default(),
@@ -366,6 +372,7 @@ pub const OPTIONS: &[Setting] = &[
         set: |s, word| put(&mut s.columns, Some(word.to_owned())),
     },
     setting!(choice "Behaviour", "open", "Open with", clicks: Clicks),
+    setting!(choice "Behaviour", "files", "Open files", files: OpenFiles),
     setting!(choice "Behaviour", "enter", "Enter", enter: Enter),
     setting!(choice "Behaviour", "space", "Space", space: Space),
     setting!(choice "Behaviour", "backspace", "Backspace", backspace: Backspace),

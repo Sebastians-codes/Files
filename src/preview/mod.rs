@@ -35,6 +35,7 @@ mod viewer;
 
 pub use alone::view;
 pub use kind::Kind;
+pub use load::kind_of;
 pub use thumbs::{Edge, Thumb, Thumbs};
 pub use tool::Failed;
 pub use view::{Facts, Preview, PreviewEvent, Types};

@@ -160,10 +160,6 @@ impl Loupe {
         state.want.zoom / state.room.scale * 100.0
     }
 
-    pub fn fits(&self) -> bool {
-        self.state().fits
-    }
-
     /// Where the picture is within its frame, as far as that shows it, in the screen's pixels.
     pub fn seen(&self) -> Area {
         let state = self.state();

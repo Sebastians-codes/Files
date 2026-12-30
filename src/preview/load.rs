@@ -55,6 +55,17 @@ pub enum Body {
     Nothing(&'static str),
 }
 
+/// What a file is, by its first bytes. None for what is no file, or can't be read.
+pub fn kind_of(path: &Path, types: &Types) -> Option<Kind> {
+    // a pipe would never end
+    if !fs::metadata(path).ok()?.is_file() {
+        return None;
+    }
+    let mut head = Vec::with_capacity(HEAD);
+    File::open(path).ok()?.take(HEAD as u64).read_to_end(&mut head).ok()?;
+    Some(Kind::of(&types(path), &head))
+}
+
 pub fn look(
     path: &Path,
     types: &Types,

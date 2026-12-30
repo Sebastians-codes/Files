@@ -7,6 +7,7 @@ use qxtui::anim::Clock;
 use qxtui::core::{Id, Ui};
 
 use super::*;
+use crate::preview::bar::Does;
 
 mod paper;
 
@@ -132,6 +133,20 @@ impl Rig {
 
     fn row(&self, y: i32) -> String {
         self.ui.screen().row_text(y).trim().to_owned()
+    }
+
+    /// The rows of the bar under what plays.
+    fn bar(&self) -> String {
+        let Content::Media(stage) = &self.widget().content else { return String::new() };
+        let bar = stage.placed().bar;
+        (bar.y..bar.bottom()).map(|y| self.row(y)).collect()
+    }
+
+    /// The cells of a piece of it.
+    fn cells(&self, does: Does) -> Rect {
+        let Content::Media(stage) = &self.widget().content else { panic!("a bar") };
+        let placed = stage.placed();
+        placed.plan.cells(does, placed.bar).unwrap()
     }
 
     /// A row without the bar beside it.
@@ -479,28 +494,28 @@ fn a_sound_is_steered_with_keys_and_pointer_and_ends_with_its_file() {
     rig.show(&sound);
     rig.wait_for("it plays", |rig| at(rig) > 0.1);
     assert!(rig.all().contains("48 kHz · 16 bit · stereo"), "{}", rig.all());
-    let bar = rig.row(13);
-    assert!(bar.starts_with("❚❚") && bar.contains("1:00") && bar.ends_with("♪ 100 %"), "{bar}");
+    let bar = rig.bar();
+    assert!(bar.contains("▐▐") && bar.contains("1:00"), "{bar}");
 
     rig.write("p");
-    assert!(standing(&rig).unwrap().paused && rig.row(13).starts_with('▶'));
+    assert!(standing(&rig).unwrap().paused && rig.bar().contains('▶'), "{}", rig.bar());
     assert!(rig.widget().clock.is_none());
     rig.press(KeyEvent { shift: true, ..KeyEvent::of(Key::Right) });
-    assert!((5.0..6.0).contains(&at(&rig)), "{}", at(&rig));
+    assert!((10.0..11.0).contains(&at(&rig)), "{}", at(&rig));
     rig.write("m");
-    assert!(rig.row(13).ends_with("♪  off"));
+    assert!(rig.bar().contains('×') && !rig.widget().volume().1, "{}", rig.bar());
     rig.write("-");
-    assert!(rig.row(13).ends_with("♪  95 %"));
+    assert_eq!(rig.widget().volume(), (95, true));
 
     // dragged along the line it goes on only once it is let go
     rig.write("p");
-    let Content::Media(stage) = &rig.widget().content else { panic!("a sound") };
-    let line = stage.line;
-    rig.mouse(MouseKind::Press, line.x, 13);
+    let line = rig.cells(Does::Line);
+    rig.mouse(MouseKind::Press, line.x, line.y);
     assert!(at(&rig) < 2.0 && standing(&rig).unwrap().paused);
-    rig.mouse(MouseKind::Motion, line.x + line.w / 2, 13);
-    assert!((at(&rig) - 30.0).abs() < 2.0, "{}", at(&rig));
-    rig.mouse(MouseKind::Release, line.x + line.w / 2, 13);
+    rig.mouse(MouseKind::Motion, line.x + line.w / 2, line.y);
+    // to the cell, of the few there are
+    assert!((at(&rig) - 30.0).abs() < 60.0 / f64::from(line.w), "{}", at(&rig));
+    rig.mouse(MouseKind::Release, line.x + line.w / 2, line.y);
     assert!(!standing(&rig).unwrap().paused);
 
     let Content::Media(stage) = &rig.widget().content else { panic!("a sound") };
@@ -518,8 +533,9 @@ fn what_does_not_begin_by_itself_begins_when_asked() {
     let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
     rig.ui.get_mut(rig.preview).unwrap().plays = false;
     rig.show(&sound);
-    rig.wait_for("the bar", |rig| rig.row(13).contains("1:00"));
-    assert!(rig.widget().run().is_none() && rig.row(13).starts_with('▶'));
+    rig.wait_for("the bar", |rig| rig.bar().contains("1:00"));
+    assert!(rig.widget().run().is_none_or(|run| run.standing().paused));
+    assert!(rig.bar().contains('▶'), "{}", rig.bar());
     rig.press(KeyEvent::of(Key::Enter));
     rig.wait_for("it plays", |rig| rig.widget().run().is_some_and(|run| run.standing().at > 0.1));
 }

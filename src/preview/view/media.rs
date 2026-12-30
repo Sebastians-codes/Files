@@ -181,6 +181,13 @@ impl Preview {
             facts.content = said(&info, self.viewer);
         }
         stage.info = Some(info);
+        if stage.is_song()
+            && let (Some(info), Some(path)) = (&mut stage.info, &self.path)
+        {
+            // a song nobody has named goes by its file
+            let name = || path.file_stem().map(|name| name.to_string_lossy().into_owned());
+            info.title = info.title.take().or_else(name);
+        }
         if let Some((fit, pixels)) = still {
             stage.made = Some(fit);
             if self.viewer && !stage.is_song() {
@@ -401,7 +408,10 @@ impl Preview {
         match note {
             Ok(Note::Seen) => self.drawn(),
             Ok(Note::Changed) => {}
-            Err(failed) => return self.set_content(cx, Content::Words(failed.to_string())),
+            Err(failed) => {
+                self.set_content(cx, Content::Words(failed.to_string()));
+                return cx.ui.emit(PreviewEvent::Failed);
+            }
         }
         self.keep_time(cx);
         self.wake(cx);
@@ -592,10 +602,7 @@ impl Preview {
     }
 
     pub(super) fn set_light<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, light: f32) {
-        let Content::Media(stage) = &mut self.content else {
-            // what is not a picture has nothing to hide for
-            return cx.ui.emit(PreviewEvent::Light(1.0));
-        };
+        let Content::Media(stage) = &mut self.content else { return };
         if stage.light != light {
             stage.light = light;
             cx.ui.emit(PreviewEvent::Light(light));

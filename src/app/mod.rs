@@ -41,7 +41,7 @@ use qxtui::widgets::{
 
 use crate::desktop::{self, drives, places::PlaceKind};
 use crate::ops;
-use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types};
+use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types, ViewerEvent};
 use crate::read::{Folder, Look, Shown, Sort, State, Within};
 use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
 use crate::usage::{UsageEvent, UsageView};
@@ -66,21 +66,13 @@ const LEAST_UNDER: (i32, i32) = (5, 6);
 /// The widgets that show or hide.
 #[derive(Clone, Copy)]
 struct Panes {
-    split: Id<Split>,
     folder: Id<Pane>,
     /// Where the folder's pane stands, and the disk use views in its place.
     holder: Id<Container>,
     /// Holds the folder and the preview beside or under it.
     content: Id<Split>,
-    /// The preview beside the folder, and the one that takes the whole window.
+    /// The preview beside the folder or under it.
     side: Id<Preview>,
-    big: Id<Preview>,
-}
-
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct Shows {
-    side: bool,
-    big: bool,
 }
 
 struct Tab {
@@ -172,6 +164,9 @@ pub enum Msg {
     /// A path typed, and what turned out to be there.
     Went(PathBuf, io::Result<(PathBuf, bool)>),
     Preview(PreviewEvent),
+    /// The viewer, on these files.
+    View(open::Way),
+    Viewed(ViewerEvent),
     /// The line between the folder and the preview was moved.
     PreviewSized,
     /// Searches by name below the open folder.
@@ -252,7 +247,8 @@ pub struct Files {
     /// Names starting with a dot are shown.
     hidden: bool,
     panes: Panes,
-    shows: Shows,
+    /// The preview shows.
+    side: bool,
     pictures: Pictures,
     peeks: Peeks,
     /// The user's folders that carry a sign, by where they are.
@@ -261,8 +257,11 @@ pub struct Files {
     /// Changes of permissions asked for while one was still being made, of whatever files.
     mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
-    /// The file each preview, beside and large, was last given, as it was then.
-    previewing: [Previewed; 2],
+    /// The file the preview or the viewer was last given, as it was then.
+    previewing: Previewed,
+    open: Option<open::Open>,
+    types: Types,
+    thumbs: Thumbs,
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
     counts: disk::Counts,
@@ -772,28 +771,13 @@ impl Files {
         ui.open(ContextMenu::new(items, at));
     }
 
-    fn set_shows(&mut self, ui: &mut Ui<Self>, shows: Shows) {
-        let was = std::mem::replace(&mut self.shows, shows);
-        let panes = self.panes;
-        ui.set_collapsed(panes.split, shows.big);
-        ui.set_collapsed(panes.big, !shows.big);
-        ui.set_collapsed(panes.side, !shows.side);
-        // what is put away, or lies under the large one, must not play or read on
-        let beside = |shows: Shows| shows.side && !shows.big;
-        for (pane, shown, before) in
-            [(panes.side, beside(shows), beside(was)), (panes.big, shows.big, was.big)]
-        {
-            if before && !shown {
-                ui.with(self, pane, |preview, cx| preview.clear(cx));
-            }
-        }
-        if shows.big {
-            ui.focus(panes.big);
-        } else if was.big {
-            match self.viewing {
-                Some(view) => ui.focus(view),
-                None => ui.focus(panes.folder),
-            }
+    fn set_side(&mut self, ui: &mut Ui<Self>, side: bool) {
+        let was = std::mem::replace(&mut self.side, side);
+        ui.set_collapsed(self.panes.side, !side);
+        // what is put away must not play or read on
+        if was && !side {
+            ui.with(self, self.panes.side, |preview, cx| preview.clear(cx));
+            self.previewing = None;
         }
     }
 
@@ -805,7 +789,7 @@ impl Files {
         let (now, other, least) =
             if below { (side.h, folder.h, LEAST_UNDER) } else { (side.w, folder.w, LEAST_BESIDE) };
         // put away, or folded for want of room
-        if !self.shows.side || self.shows.big || now <= 0 {
+        if !self.side || now <= 0 {
             return;
         }
         let most = (now + other - least.0).max(least.1);
@@ -830,25 +814,28 @@ impl Files {
     }
 
     fn toggle_side(&mut self, ui: &mut Ui<Self>) {
-        let side = !self.shows.side;
-        self.set_shows(ui, Shows { side, ..self.shows });
+        let side = !self.side;
+        self.set_side(ui, side);
         self.settings.preview = if side { self.beside } else { settings::Preview::Off };
         self.save();
     }
 
-    /// Has the previews that show follow the cursor.
+    /// Has the preview follow the cursor. While the viewer is open it is the other way round.
     fn follow(&mut self, ui: &mut Ui<Self>) {
-        let panes = self.panes;
-        let (pane, at) = match () {
-            () if self.shows.big => (panes.big, 1),
-            () if self.shows.side => (panes.side, 0),
-            () => return,
-        };
+        if !self.side && self.open.is_none() {
+            return;
+        }
         let now = self.here().map(|(path, _)| (path, self.stamp()));
-        let changed = matches!((&self.previewing[at], &now),
+        let changed = matches!((&self.previewing, &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
-        self.previewing[at] = now.clone();
-        ui.with(self, pane, |preview, cx| match now {
+        self.previewing = now.clone();
+        if self.open.is_some() {
+            if let Some((path, _)) = now.filter(|_| changed) {
+                self.view_again(ui, &path);
+            }
+            return;
+        }
+        ui.with(self, self.panes.side, |preview, cx| match now {
             Some((path, _)) if changed && preview.path() == Some(&path) => preview.look_again(cx),
             Some((path, _)) => preview.show(cx, &path),
             None => preview.clear(cx),
@@ -858,11 +845,16 @@ impl Files {
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
         match event {
             PreviewEvent::Step(by) => self.listing_mut().step(by as isize, false),
-            PreviewEvent::Close if self.shows.big => {
-                self.set_shows(ui, Shows { big: false, ..self.shows });
-            }
             PreviewEvent::Close => self.toggle_side(ui),
-            PreviewEvent::Shown(_) | PreviewEvent::Whole | PreviewEvent::Light(_) => {}
+            PreviewEvent::Whole => {
+                if let Some((path, _)) = self.here() {
+                    self.view_file(ui, path);
+                }
+            }
+            PreviewEvent::Shown(_)
+            | PreviewEvent::Failed
+            | PreviewEvent::Light(_)
+            | PreviewEvent::Left { .. } => {}
         }
     }
 
@@ -974,7 +966,6 @@ impl Files {
         }
         let page = 20;
         let grid = self.is_grid();
-        let shows = self.shows;
         if self.tab().usage.is_some() {
             return self.disk_key(ui, key);
         }
@@ -985,9 +976,9 @@ impl Files {
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
             self.listing_mut().mark();
         } else if key.key == Key::Space {
-            self.set_shows(ui, Shows { big: !shows.big, ..shows });
-        } else if shows.big && key.key == Key::Escape {
-            self.set_shows(ui, Shows { big: false, ..shows });
+            if let Some((path, _)) = self.here() {
+                self.view_file(ui, path);
+            }
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
             self.new_tab(ui, path);
@@ -1247,6 +1238,8 @@ impl App for Files {
                 self.start(ui, ops::Op::Trash(paths));
             }
             Msg::Preview(event) => self.previewed(ui, event),
+            Msg::View(way) => self.view(ui, way),
+            Msg::Viewed(event) => self.viewed(ui, event),
             Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Search => self.open_find(ui, Within::Names),
             Msg::Thumb(of, thumb) => {
@@ -1421,34 +1414,23 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let by_name = types_by_name(&env.desktop, &db);
     let types = types(&env.desktop, &db);
     let thumbs = Thumbs::new(&env.cache);
-    let preview = || {
-        let mut preview = Preview::new(Arc::clone(&types), thumbs.clone());
-        preview.detail = Some(detail);
-        preview
-    };
-    let (holder, side) = Split::panes(ui, content, Container::column(), preview());
+    let mut preview = Preview::new(Arc::clone(&types), thumbs.clone());
+    preview.detail = Some(detail);
+    let (holder, side) = Split::panes(ui, content, Container::column(), preview);
     let folder = ui.add(holder, Pane::default());
-    let big = ui.add(page, preview());
-    let panes = Panes { split, content, folder, holder, side, big };
-    for id in [folder.raw(), big.raw()] {
-        if let Some(style) = ui.style_mut(id) {
-            style.grow = 1.0;
-        }
+    let panes = Panes { content, folder, holder, side };
+    if let Some(style) = ui.style_mut(folder.raw()) {
+        style.grow = 1.0;
     }
     // the sidebar's split sizes it, whatever its two panes would like
     if let Some(style) = ui.style_mut(content) {
         style.basis = Some(0.0);
     }
     ui.on(content, |SplitEvent::Moved(_)| Some(Msg::PreviewSized));
-    for id in [side, big] {
-        ui.on(id, |event| Some(Msg::Preview(event)));
-    }
-    for id in [side.raw(), big.raw()] {
-        ui.set_collapsed(id, true);
-    }
-    let shows = Shows { side: said.preview != settings::Preview::Off, ..Shows::default() };
+    ui.on(side, |event| Some(Msg::Preview(event)));
+    let shows = said.preview != settings::Preview::Off;
     place_preview(ui, panes, &said, said.preview);
-    ui.set_collapsed(side, !shows.side);
+    ui.set_collapsed(side, !shows);
     let pictures = Pictures::default();
     let sender = ui.sender();
     pictures.start(&thumbs, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
@@ -1499,11 +1481,14 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         settings: said,
         width: std::cell::Cell::new(0),
         panes,
-        shows,
+        side: shows,
         pictures,
         peeks,
         known: HashMap::new(),
-        previewing: [None, None],
+        previewing: None,
+        open: None,
+        types,
+        thumbs,
         permissions: Default::default(),
         mode_changes: VecDeque::new(),
         renaming: None,
@@ -1653,7 +1638,7 @@ mod tests {
     use crate::settings::GridSize;
 
     /// The window on a home of the test's own, with no terminal.
-    fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
+    pub fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
         let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
         let _ = std::fs::remove_dir_all(&at);
         std::fs::create_dir_all(at.join("home/box")).unwrap();
@@ -1675,7 +1660,7 @@ mod tests {
     }
 
     /// Draws frames, which takes in the news, until `done` says so.
-    fn until(ui: &mut Ui<Files>, app: &mut Files, done: impl Fn(&Files) -> bool) {
+    pub fn until(ui: &mut Ui<Files>, app: &mut Files, done: impl Fn(&Files) -> bool) {
         let limit = Instant::now() + Duration::from_secs(5);
         loop {
             ui.frame(app, &mut Vec::new());
@@ -1687,7 +1672,7 @@ mod tests {
         }
     }
 
-    fn press(ui: &mut Ui<Files>, app: &mut Files, ch: char, ctrl: bool) {
+    pub fn press(ui: &mut Ui<Files>, app: &mut Files, ch: char, ctrl: bool) {
         let key = KeyEvent { ch, ctrl, ..KeyEvent::of(Key::Char) };
         ui.dispatch_key(app, &key);
     }
@@ -1697,7 +1682,7 @@ mod tests {
         ui.dispatch_key(app, &key);
     }
 
-    fn key(ui: &mut Ui<Files>, app: &mut Files, key: Key) {
+    pub fn key(ui: &mut Ui<Files>, app: &mut Files, key: Key) {
         ui.dispatch_key(app, &KeyEvent::of(key));
         ui.frame(app, &mut Vec::new());
     }
@@ -2056,12 +2041,16 @@ mod tests {
     fn large_and_back_gives_the_keyboard_to_the_folder() {
         let (mut ui, mut app, _) = window("app-focus");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
-        ui.frame(&mut app, &mut Vec::new());
-        for _ in 0..2 {
+        for leave in [Key::Space, Key::Escape] {
             key(&mut ui, &mut app, Key::Space);
-            assert!(app.shows.big);
-            key(&mut ui, &mut app, Key::Space);
-            assert!(!app.shows.big && !app.shows.side);
+            until(&mut ui, &mut app, |app| app.open.is_some());
+            press(&mut ui, &mut app, 'w', true);
+            assert_eq!(app.tabs.len(), 1, "the list has no keys while it is covered");
+            key(&mut ui, &mut app, leave);
+            until(&mut ui, &mut app, |app| app.open.is_none());
+            let row = app.listing().cursor;
+            key(&mut ui, &mut app, if row == 0 { Key::Down } else { Key::Up });
+            assert_ne!(app.listing().cursor, row);
         }
     }
 
@@ -2072,15 +2061,17 @@ mod tests {
         press(&mut ui, &mut app, 'j', false);
         press(&mut ui, &mut app, 'i', false);
         ui.frame(&mut app, &mut Vec::new());
-        assert!(app.shows.side);
+        assert!(app.side);
         let side = |ui: &mut Ui<Files>, app: &Files| {
             ui.get_mut(app.panes.side).and_then(|preview| preview.path().map(Path::to_owned))
         };
         let shown = side(&mut ui, &app);
         assert!(shown.is_some());
         key(&mut ui, &mut app, Key::Space);
+        until(&mut ui, &mut app, |app| app.open.is_some());
         assert_eq!(side(&mut ui, &app), None);
         key(&mut ui, &mut app, Key::Escape);
+        until(&mut ui, &mut app, |app| app.open.is_none());
         assert_eq!(side(&mut ui, &app), shown);
     }
 
@@ -2111,8 +2102,8 @@ mod tests {
             }
             let (word, next) = if side { ("old", "newer") } else { ("newer", "newest") };
             seen(&mut ui, &mut app, &format!("{word} 1."));
-            let pane = if side { app.panes.side } else { app.panes.big };
-            let at = ui.rect(pane);
+            // the viewer lies over all of the window, and its text around the middle
+            let at = if side { ui.rect(app.panes.side) } else { qxtui::Rect::new(0, 0, 100, 30) };
             let (x, y, px, py) = (at.x + at.w / 2, at.y + at.h / 2, -1, -1);
             let (kind, button) = (MouseKind::WheelDown, 0);
             let (shift, ctrl, alt) = (false, false, false);

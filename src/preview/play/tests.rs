@@ -210,7 +210,7 @@ const FIT: Fit = Fit {
     cells: Size { w: 4, h: 2 },
     pixels: Size { w: 32, h: 24 },
     image: Size { w: 32, h: 24 },
-    at: Point { x: 0, y: 0 },
+    at: qxtui::Point { x: 0, y: 0 },
 };
 
 /// Whether the frames on the screen are the clock's, but for a busy moment.

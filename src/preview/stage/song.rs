@@ -193,11 +193,15 @@ impl Stage {
             let found = info.details.iter().find(|(of, _)| *of == name);
             found.map(|(_, value)| value.as_str())
         };
-        line(places.artist, info.artist.as_deref().unwrap_or_default(), text);
         // of a date only the year belongs here
         let year = detail("Year").map(|year| year.split('-').next().unwrap_or(year));
         let from: Vec<&str> = info.album.as_deref().into_iter().chain(year).collect();
-        line(places.album, &from.join("  ·  "), dim);
+        if info.artist.is_none() && from.is_empty() && places.details.is_none() {
+            line(places.artist, detail("Sound").unwrap_or_default(), dim);
+        } else {
+            line(places.artist, info.artist.as_deref().unwrap_or_default(), text);
+            line(places.album, &from.join("  ·  "), dim);
+        }
         if let Some(rows) = places.details {
             let rest = [detail("Track"), detail("Genre"), detail("Format"), detail("Sound")];
             let names = ["Track", "", "", ""];

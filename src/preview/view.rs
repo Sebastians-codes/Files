@@ -77,12 +77,17 @@ pub enum PreviewEvent {
     Shown(Facts),
     /// An arrow key its content had no use for: show the file before (-1) or after (1).
     Step(i32),
+    /// The file asked for can't be read; what is wrong with it is on the screen.
+    Failed,
     /// Space, Escape or q.
     Close,
     /// The picture is to have all the room there is, or no longer.
     Whole,
     /// How much of what floats over the picture is to be seen, from 0 to 1.
     Light(f32),
+    /// It is gone: how far the file it showed had played, and how loud, of 100, and whether heard
+    /// at all.
+    Left { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
 }
 
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
@@ -884,6 +889,17 @@ where
         true
     }
 
+    fn hover_item(&self, cx: &View<'_, A>, x: i32, y: i32) -> Option<u64> {
+        let rect = cx.rect();
+        self.hint(Point::new(x - rect.x, y - rect.y)).map(|(does, _)| does as u64)
+    }
+
+    fn tooltip(&self, cx: &View<'_, A>, item: u64) -> Option<String> {
+        let (rect, at) = (cx.rect(), cx.pointer()?);
+        let (does, hint) = self.hint(Point::new(at.x - rect.x, at.y - rect.y))?;
+        (does as u64 == item).then(|| hint.to_owned())
+    }
+
     fn mouse(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, event: &MouseEvent) -> bool {
         if event.ctrl && matches!(event.kind, MouseKind::WheelUp | MouseKind::WheelDown) {
             // the terminal's, for its letters
@@ -1005,6 +1021,11 @@ where
         }
     }
 
+    fn detached(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        let (standing, volume) = (self.standing(), self.volume());
+        cx.ui.emit(PreviewEvent::Left { standing, volume });
+    }
+
     fn resized(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, _from: Rect, _to: Rect) {
         if let Some(timer) = self.refit.take() {
             cx.ui.cancel(timer);
@@ -1094,6 +1115,7 @@ where
         };
         if let Some(failed) = failed.filter(|failed| *failed != Failed::Cancelled) {
             self.set_content(cx, Content::Words(failed.to_string()));
+            cx.ui.emit(PreviewEvent::Failed);
         }
         if self.stale && !self.busy {
             self.look_again(cx);

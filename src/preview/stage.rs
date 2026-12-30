@@ -482,6 +482,11 @@ impl Stage {
         }
     }
 
+    #[cfg(test)]
+    pub fn placed(&self) -> &Placed {
+        &self.placed
+    }
+
     /// What of the bar is at a cell.
     pub fn at(&self, at: Point) -> Option<Does> {
         self.placed.plan.at(self.placed.bar, at.x, at.y).filter(|_| self.light > 0.0)

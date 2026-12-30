@@ -3,7 +3,7 @@ use super::*;
 const CELL: [f32; 2] = [1.0, 1.0];
 
 fn room(w: i32, h: i32) -> Room {
-    Room { size: Size::new(w, h), home: Size::new(w, h), grid: CELL, scale: 1.0 }
+    Room { size: Size::new(w, h), home: [w as f32 / 2.0, h as f32 / 2.0], grid: CELL, scale: 1.0 }
 }
 
 #[test]

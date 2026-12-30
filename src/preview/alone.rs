@@ -36,7 +36,7 @@ pub fn view(paths: Vec<PathBuf>, types: Types, thumbs: Thumbs) -> io::Result<()>
     ui.pictures_can();
     ui.root(Label::new(""));
     let viewer = ui.open(Viewer::new(Preview::new(types, thumbs), paths, 0));
-    ui.on(viewer, |event| matches!(event, ViewerEvent::Closed(..)).then_some(()));
+    ui.on(viewer, |event| matches!(event, ViewerEvent::Closed { .. }).then_some(()));
     ui.run(&mut Alone);
     Ok(())
 }
