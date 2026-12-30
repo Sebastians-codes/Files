@@ -18,7 +18,7 @@ use qxtui::{Point, Rect, Size};
 
 use super::code::{self, Code, Match};
 use super::find::{self, Find, Typed};
-use super::foot::Foot;
+use super::foot::{Foot, paint_mark};
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
 use super::media::{self, Fit, Info, Look};
@@ -317,7 +317,7 @@ impl Preview {
         let rect = cx.ui.rect();
         let sheet = self.paper_areas(Size::new(rect.w, rect.h), 0).content;
         let is_full = cx.ui.pictures_can().colors == Colors::Full;
-        let (zoom, whole) = (self.zoom, rect.w);
+        let (zoom, whole) = (self.next_zoom(), rect.w);
         self.prepared = Some(path.clone());
         self.preparing = cx.ui.spawn(move |cancel| {
             let near = load::look(&path, &types, &thumbs, cancel).ok().map(|looked| {
@@ -412,7 +412,7 @@ impl Preview {
     }
 
     fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
-        self.keep_zoom();
+        self.zoom = self.next_zoom();
         self.part += 1;
         let timers = [self.clock.take(), self.refit.take(), self.close_reading()];
         for timer in timers.into_iter().flatten() {
@@ -859,7 +859,13 @@ impl Preview {
         }
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
         let style = TextStyle { fg: canvas.color(ThemeRole::Text), bold: true, ..dim };
-        let x = 1 + canvas.text_fit(1, 0, (right - 1).max(0), &name, style) + 2;
+        let mut x = 1;
+        if let Some(facts) = self.facts.as_ref().filter(|_| right > 12) {
+            let is_code = matches!(&self.content, Content::Code(code) if code.is_code());
+            paint_mark(canvas, Point::new(x, 0), facts.kind.mark(is_code), dim);
+            x += 2;
+        }
+        x += canvas.text_fit(x, 0, (right - x).max(0), &name, style) + 2;
         // a song has all of it written beside its cover
         let is_song = matches!(&self.content, Content::Media(stage) if stage.is_song());
         let facts = self.facts.as_ref().filter(|_| !is_song);

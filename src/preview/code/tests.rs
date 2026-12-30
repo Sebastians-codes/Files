@@ -63,6 +63,22 @@ fn a_long_line_is_slid_or_wrapped() {
 }
 
 #[test]
+fn what_is_wrapped_stays_under_its_beginning() {
+    let mut code = plain("    let one = two;\n -x  says a word or two\nno  gap\nplain words here");
+    code.set_wrap(true);
+    let rows = shown(&mut code, 17, 9);
+    let wanted = ["     let one =", "     two;", "  -x  says a", "      word or", "      two"];
+    assert_eq!(rows[..5], wanted);
+    assert_eq!(rows[5..], [" no  gap", " plain words", " here", ""]);
+    // the pointer finds what it is on
+    code.select_word(Point::new(6, 1));
+    assert_eq!(code.selected_text().as_deref(), Some("two"));
+    // where little room would be left it isn't kept
+    assert_eq!((hang("        deep", 14), hang("        deep", 16)), (0, 8));
+    assert_eq!(hang("", 10), 0);
+}
+
+#[test]
 fn the_same_line_stays_when_the_width_changes() {
     let text: String = (0..50).map(|i| format!("{i} and some more words\n")).collect();
     let mut code = plain(&text);

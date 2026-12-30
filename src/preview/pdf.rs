@@ -163,32 +163,96 @@ fn pixels(ppm: &[u8], size: Size) -> Option<Vec<u8>> {
     Some(out)
 }
 
-/// Its text as lines that keep their places beside one another, and the line each page begins
-/// with: for a terminal that can't show the pages.
+/// Its text with each paragraph as one line, and the line each page begins with: for a terminal
+/// that can't show the pages.
 pub fn text(path: &Path, cancel: &Cancel) -> Result<(String, Vec<usize>), Failed> {
     let text = run("pdftotext", path, cancel, |c| _ = c.args(["-q", "-layout", "-cropbox"]))?;
     Ok(paged(&String::from_utf8_lossy(&text)))
 }
 
 fn paged(text: &str) -> (String, Vec<usize>) {
-    let (mut all, mut starts, mut lines) = (String::with_capacity(text.len()), Vec::new(), 0);
+    let (mut all, mut starts) = (Vec::new(), Vec::new());
     // each page ends with a form feed, also the last one
     let pages = text.strip_suffix('\u{c}').unwrap_or(text).split('\u{c}');
     for (number, page) in pages.enumerate() {
         if number > 0 {
-            all.push('\n');
-            lines += 1;
+            all.push(String::new());
         }
-        starts.push(lines);
-        all.push_str(&format!("── {} ──\n\n", number + 1));
-        lines += 2;
-        for line in page.trim_end().lines().skip_while(|line| line.trim().is_empty()) {
-            all.push_str(line);
-            all.push('\n');
-            lines += 1;
+        starts.push(all.len());
+        all.push(format!("── {} ──", number + 1));
+        flow(page, &mut all);
+    }
+    (all.join("\n"), starts)
+}
+
+/// Lines this much shorter than the widest of their page end where they do on purpose.
+const FULL: f32 = 0.86;
+/// How far in a paragraph may stand; one at the right edge has nothing of that at another width.
+const INDENT: usize = 12;
+
+/// Puts the lines of a page together to the paragraphs they were before it was printed. Tables
+/// and what else has gaps keep their lines.
+fn flow(page: &str, out: &mut Vec<String>) {
+    let columns = |line: &str| line.chars().count();
+    let is_table = |line: &str| line[under(line).0..].contains("   ");
+    let ends = page.lines().filter(|line| !is_table(line)).map(|line| columns(line.trim_end()));
+    let full = (ends.max().unwrap_or(0).max(50) as f32 * FULL) as usize;
+    for block in page.split("\n\n") {
+        let lines: Vec<&str> =
+            block.lines().map(str::trim_end).filter(|line| !line.is_empty()).collect();
+        let indent = |line: &str| line.len() - line.trim_start_matches(' ').len();
+        let Some(least) = lines.iter().map(|line| indent(line)).min() else { continue };
+        let off = least.saturating_sub(INDENT);
+        out.push(String::new());
+        let mut before: Option<&str> = None;
+        for line in lines {
+            let words = line.trim_start();
+            let goes_on = before.is_some_and(|before| {
+                let first = words.split(' ').next().map_or(0, columns);
+                let stands = indent(line);
+                let fits = stands == indent(before)
+                    || stands == under(before).1
+                    || (stands < indent(before) && indent(before) - stands <= 8);
+                let was_full = columns(before) + 1 + first > full;
+                was_full && fits && !is_table(before) && !is_table(line) && !is_item(words)
+            });
+            match out.last_mut().filter(|_| goes_on) {
+                Some(paragraph) => {
+                    let mut end = paragraph.chars().rev();
+                    let is_split = end.next() == Some('-')
+                        && end.next().is_some_and(char::is_alphabetic)
+                        && words.starts_with(char::is_lowercase);
+                    if is_split {
+                        paragraph.pop();
+                    } else {
+                        paragraph.push(' ');
+                    }
+                    paragraph.push_str(words);
+                }
+                None => out.push(line[off..].to_owned()),
+            }
+            before = Some(line);
         }
     }
-    (all, starts)
+}
+
+/// Where the second word of a line stands, which may be what the first is the label of: its byte
+/// and its column.
+fn under(line: &str) -> (usize, usize) {
+    let words = line.trim_start();
+    let label = words.split(' ').next().unwrap_or_default();
+    let rest = words[label.len()..].trim_start();
+    let at = line.len() - rest.len();
+    (at, line[..at].chars().count())
+}
+
+/// Whether it begins a list's next entry.
+fn is_item(words: &str) -> bool {
+    let label = words.split(' ').next().unwrap_or_default();
+    matches!(label, "•" | "-" | "–" | "*" | "◦" | "▪")
+        || label
+            .strip_suffix(['.', ')'])
+            .is_some_and(|number| !number.is_empty() && number.chars().all(|c| c.is_ascii_digit()))
 }
 
 // ---- words ---------------------------------------------------------------------------------
@@ -236,7 +300,7 @@ pub fn words(path: &Path, cancel: &Cancel) -> Result<Words, Failed> {
 }
 
 impl Words {
-    fn parse(xml: &str) -> Self {
+    pub(super) fn parse(xml: &str) -> Self {
         let mut all = Self::default();
         let from = xml.find("<doc>").unwrap_or(xml.len());
         for tag in xml[from..].split('<').skip(1) {
@@ -276,10 +340,6 @@ impl Words {
         if let Some(word) = self.words.last_mut() {
             word.end = end;
         }
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.words.is_empty()
     }
 
     /// Every place `what` stands at, as bytes of the text, at most `most`.
@@ -443,10 +503,48 @@ mod tests {
     fn text_says_where_its_pages_begin() {
         let (text, starts) = paged("\n\n  one\n  two\n\n\u{c}\u{c}three\n\u{c}");
         let lines: Vec<&str> = text.lines().collect();
-        let expected =
-            ["── 1 ──", "", "  one", "  two", "", "── 2 ──", "", "", "── 3 ──", "", "three"];
+        let expected = ["── 1 ──", "", "  one", "  two", "", "── 2 ──", "", "── 3 ──", "", "three"];
         assert_eq!(lines, expected);
-        assert_eq!(starts, [0, 5, 8]);
+        assert_eq!(starts, [0, 5, 7]);
+    }
+
+    #[test]
+    fn printed_lines_become_paragraphs_again() {
+        let page = "
+                                                                  A running head
+
+2. A heading
+   This first line of the paragraph goes to the right edge of it and
+so does the second line, which has a word that was split at its en-
+trance. The end.
+-v           A label with what it means beside it, long enough to be
+             broken once.
+ \u{2022} One entry that is just as wide as the paragraph above it was,
+ \u{2022} another.
+
+name        size      a table's lines are as wide as any of the text
+other       12        but they stay where they are, each one for its own
+short lines
+of a poem";
+        let mut lines = Vec::new();
+        flow(page, &mut lines);
+        let expected = [
+            "",
+            "            A running head",
+            "",
+            "2. A heading",
+            "   This first line of the paragraph goes to the right edge of it and so does the \
+             second line, which has a word that was split at its entrance. The end.",
+            "-v           A label with what it means beside it, long enough to be broken once.",
+            " \u{2022} One entry that is just as wide as the paragraph above it was,",
+            " \u{2022} another.",
+            "",
+            "name        size      a table's lines are as wide as any of the text",
+            "other       12        but they stay where they are, each one for its own",
+            "short lines",
+            "of a poem",
+        ];
+        assert_eq!(lines, expected);
     }
 
     fn sample() -> Words {
@@ -461,7 +559,7 @@ mod tests {
             .replace("</line></block>", &(word(0, 20, "page") + "</line></block>"));
         let two = lines(&[word(0, 0, "a &amp; b"), word(100, 0, "page")]);
         Words::parse(&format!(
-            "<doc><page w=\"1\">{one}</page><page>{two}</page><page></page></doc>"
+            "<doc><page w=\"1\">{one}</page><page w=\"1\">{two}</page><page w=\"1\"></page></doc>"
         ))
     }
 

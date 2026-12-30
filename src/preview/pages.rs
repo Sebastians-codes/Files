@@ -197,7 +197,7 @@ impl Pages {
 
     // ---- where everything is ---------------------------------------------------------------
 
-    /// Lays the pages out for `area`. What was in the middle stays there.
+    /// Lays the pages out for `area`. What is read stays where it is.
     pub fn fit(&mut self, area: Rect, cell: Size) {
         self.area = area;
         let fits = (room(area), cell);
@@ -211,17 +211,22 @@ impl Pages {
         let (room, cell) = self.fits;
         let middle = self.area.h / 2;
         let was = (!self.places.is_empty() && self.rows.first() > 0).then(|| {
-            let (page, place) = self.page_at(self.rows.first() + middle);
-            let share = f64::from(self.rows.first() + middle - place.top);
-            (page, share / f64::from(place.cells.h))
+            let (first, page) = (self.rows.first(), self.page());
+            // what is looked at from its upper edge still is, and so is a whole page
+            if self.zoom == Zoom::Whole || self.places[page].top == first {
+                return (page, None);
+            }
+            let (page, place) = self.page_at(first + middle);
+            let share = f64::from(first + middle - place.top) / f64::from(place.cells.h);
+            (page, Some(share))
         });
         self.places = lay_out(&self.paper.pages, self.zoom, room, cell);
         let last = self.places.last().expect("a paper has pages");
         self.rows.fit(room.h, last.top + last.cells.h);
         if let Some((page, share)) = was {
             let place = self.places[page];
-            let row = place.top + (share * f64::from(place.cells.h)).round() as i32;
-            self.rows.go(row - middle);
+            let into = |share: f64| (share * f64::from(place.cells.h)).round() as i32 - middle;
+            self.rows.go(place.top + share.map_or(0, into));
         }
         self.slide(0);
         self.failed.clear();
@@ -412,6 +417,18 @@ impl Pages {
             sheet.picture = add(Still::pixels(sheet.print.size, Format::Rgba, pixels));
             sheet.marks = marks;
         }
+    }
+
+    /// Whether there is a picture of this page, of whatever size.
+    #[cfg(test)]
+    pub fn has(&self, page: usize) -> bool {
+        self.sheets.contains_key(&page)
+    }
+
+    /// Whether there is one drawn for the size it is shown in.
+    #[cfg(test)]
+    pub fn is_sharp(&self, page: usize) -> bool {
+        self.sheets.get(&page).is_some_and(|sheet| sheet.print == self.places[page].print)
     }
 
     pub fn paint(&mut self, canvas: &mut Canvas<'_>, bg: Color) {
@@ -626,3 +643,6 @@ fn tint(pixels: &mut [u8], size: Size, spot: &Spot, scale: f32, tone: [u8; 3]) {
         }
     }
 }
+
+#[cfg(test)]
+mod tests;

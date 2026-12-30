@@ -90,6 +90,21 @@ impl Kind {
         )
     }
 
+    /// The character it is told apart by, whose sign is drawn where one can be. Text in a
+    /// language of its own `is_code`.
+    pub fn mark(self, is_code: bool) -> &'static str {
+        match self {
+            Kind::Picture(_) => "▨",
+            Kind::Video(_) => "▥",
+            Kind::Sound(_) => "♪",
+            Kind::Archive => "▦",
+            Kind::Pdf => "¶",
+            Kind::Text if is_code => "λ",
+            Kind::Text | Kind::Markdown | Kind::Html | Kind::Epub => "≡",
+            Kind::Empty | Kind::Font | Kind::Binary => "▯",
+        }
+    }
+
     /// Whether it runs on by itself once shown.
     pub fn plays(self) -> bool {
         matches!(self, Kind::Video(_) | Kind::Sound(_))

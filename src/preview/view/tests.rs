@@ -8,6 +8,8 @@ use qxtui::core::{Id, Ui};
 
 use super::*;
 
+mod paper;
+
 /// Takes the sound and lets nobody hear it.
 const DEAF: &[Player] = &[Player { program: "sh", arguments: &["-c", "exec cat > /dev/null"] }];
 
@@ -54,6 +56,7 @@ impl Rig {
                 ("jpg", "image/jpeg"),
                 ("svg", "image/svg+xml"),
                 ("wav", "audio/x-wav"),
+                ("pdf", "application/pdf"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -173,21 +176,21 @@ fn of_files_walked_past_only_the_last_is_shown() {
     let files = ["one", "two", "three"].map(|name| rig.file(name, &format!("this is {name}")));
     rig.show(&files[0]);
     rig.settle();
-    assert!(rig.row(0).starts_with("one") && rig.all().contains("this is one"));
+    assert!(rig.row(0).starts_with("≡ one") && rig.all().contains("this is one"));
     rig.show(&files[1]);
     rig.frame();
     // the old one stays until the new one is there
-    assert!(rig.row(0).starts_with("one") && rig.all().contains("this is one"));
+    assert!(rig.row(0).starts_with("≡ one") && rig.all().contains("this is one"));
     rig.show(&files[2]);
     rig.settle();
-    assert!(rig.row(0).starts_with("three") && rig.all().contains("this is three"));
+    assert!(rig.row(0).starts_with("≡ three") && rig.all().contains("this is three"));
     assert_eq!(rig.shown(), ["one", "three"]);
     // its answer is on the way already
     rig.show(&files[0]);
     rig.ui.run_held_jobs();
     rig.show(&files[1]);
     rig.frame();
-    assert!(rig.row(0).starts_with("three"));
+    assert!(rig.row(0).starts_with("≡ three"));
     rig.settle();
     assert_eq!(rig.shown(), ["one", "three", "two"]);
 }
@@ -221,7 +224,11 @@ fn a_broken_picture_says_so() {
         rig.show(&path);
         rig.pass(SETTLE);
         rig.settle();
-        assert!(rig.row(0).starts_with(name) && rig.all().contains("ffmpeg"), "{}", rig.all());
+        assert!(
+            rig.row(0).starts_with(&format!("▨ {name}")) && rig.all().contains("ffmpeg"),
+            "{}",
+            rig.all()
+        );
     }
 }
 
@@ -448,7 +455,7 @@ fn a_picture_waits_until_nobody_walks_on() {
     assert!(rig.row(0).ends_with("320 × 200"));
     rig.show(&two);
     rig.settle();
-    assert!(rig.row(0).starts_with("two.png") && fit(&rig).is_none());
+    assert!(rig.row(0).starts_with("▨ two.png") && fit(&rig).is_none());
     rig.pass(SETTLE);
     rig.settle();
     assert!(fit(&rig) == Some(first));

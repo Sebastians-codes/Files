@@ -1,0 +1,256 @@
+use std::fmt::Write;
+
+use qxtui::terminal::{HeadlessHandle, HeadlessTerminal};
+
+use super::*;
+
+/// A PDF of `pages`, each with its lines in a large type, and chapters with the pages they
+/// begin on.
+fn pdf(pages: &[&[&str]], chapters: &[(&str, usize)], extra: &str) -> String {
+    let (first, marks) = (4, 4 + 2 * pages.len());
+    let kids: String = (0..pages.len()).map(|at| format!("{} 0 R ", first + 2 * at)).collect();
+    let mut objects = vec![
+        format!("<</Type/Catalog/Pages 2 0 R/Outlines {marks} 0 R>>"),
+        format!("<</Type/Pages/Kids[{kids}]/Count {}>>", pages.len()),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_owned(),
+    ];
+    for (at, lines) in pages.iter().enumerate() {
+        let own = first + 2 * at + 1;
+        objects.push(format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents {own} 0 R\
+             /Resources<</Font<</F 3 0 R>>>>>>"
+        ));
+        let mut text = "BT /F 24 Tf 30 TL 30 340 Td".to_owned();
+        for line in *lines {
+            write!(text, " ({line}) Tj T*").unwrap();
+        }
+        text.push_str(" ET");
+        objects.push(format!("<</Length {}>>stream\n{text}\nendstream", text.len()));
+    }
+    let count = chapters.len();
+    objects.push(format!("<</First {} 0 R/Last {} 0 R/Count {count}>>", marks + 1, marks + count));
+    for (at, (title, page)) in chapters.iter().enumerate() {
+        let next = if at + 1 < count { format!("/Next {} 0 R", marks + at + 2) } else { "".into() };
+        let page = first + 2 * page;
+        objects.push(format!("<</Title({title})/Parent {marks} 0 R/Dest[{page} 0 R/Fit]{next}>>"));
+    }
+    let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
+    for (at, object) in objects.iter().enumerate() {
+        writeln!(places, "{:010} 00000 n ", out.len()).unwrap();
+        writeln!(out, "{} 0 obj\n{object}\nendobj", at + 1).unwrap();
+    }
+    let (from, size) = (out.len(), objects.len() + 1);
+    write!(out, "xref\n0 {size}\n0000000000 65535 f \n{places}").unwrap();
+    write!(out, "trailer<</Size {size}/Root 1 0 R{extra}>>\nstartxref\n{from}\n%%EOF\n").unwrap();
+    out
+}
+
+const BOOK: &[&[&str]] =
+    &[&["The first page"], &["Bees and", "beans here"], &["A bee"], &["Nothing"], &["The end"]];
+const CHAPTERS: &[(&str, usize)] = &[("Start", 0), ("On bees", 1), ("Last words", 4)];
+
+impl Rig {
+    fn book(&self, name: &str) -> PathBuf {
+        self.file(name, &pdf(BOOK, CHAPTERS, ""))
+    }
+
+    /// Stands in for a terminal that shows pictures in all their colours, in cells of 10 by 20
+    /// pixels.
+    fn with_pictures(name: &str) -> (Self, HeadlessHandle) {
+        let mut rig = Self::new(name);
+        let terminal = HeadlessTerminal::new(rig.ui.size()).unwrap();
+        let handle = terminal.handle();
+        handle.input(b"\x1bP>|kitty(0.40)\x1b\\\x1b[6;20;10t");
+        rig.ui.connect(terminal).unwrap();
+        for _ in 0..200 {
+            rig.ui.turn(&mut rig.shell);
+            rig.ui.drain();
+            if rig.ui.pictures_can().colors == Colors::Full && rig.ui.cell_pixels().w == 10 {
+                rig.frame();
+                return (rig, handle);
+            }
+            let said = String::from_utf8_lossy(&handle.take_output()).into_owned();
+            for ask in said.split("\x1b_G").skip(1).filter(|ask| ask.contains("a=q,t=d")) {
+                let number: String =
+                    ask.trim_start_matches("i=").chars().take_while(char::is_ascii_digit).collect();
+                handle.input(format!("\x1b_Gi={number};OK\x1b\\").as_bytes());
+            }
+            if said.contains("\x1b[c") {
+                handle.input(b"\x1b[?62c");
+            }
+            thread::sleep(Duration::from_millis(2));
+        }
+        panic!("it never said what it can");
+    }
+
+    fn pages(&self) -> &Pages {
+        match &self.widget().content {
+            Content::Pages(pages) => pages,
+            _ => panic!("no pages:\n{}", self.all()),
+        }
+    }
+
+    fn foot(&self) -> String {
+        self.row(self.ui.size().h - 1)
+    }
+}
+
+#[test]
+fn a_paper_shows_its_pages_and_goes_to_the_one_that_is_typed() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-pages");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    assert!(
+        rig.row(0).starts_with("¶ book.pdf") && rig.row(0).contains("5 pages"),
+        "{}",
+        rig.all()
+    );
+    let foot = rig.foot();
+    assert!(foot.contains("1 / 5") && foot.contains("page width"), "{foot}");
+    assert!(rig.pages().has(0) && rig.pages().has(1) && !rig.pages().has(3));
+
+    rig.write("4");
+    assert!(rig.foot().contains("4_ / 5"), "{}", rig.foot());
+    rig.settle();
+    assert!(rig.pages().page() == 3 && rig.pages().has(3) && !rig.pages().has(0));
+    assert!(rig.press(KeyEvent::of(Key::Enter)) && rig.foot().contains("4 / 5"));
+    // there is no page 42, so it is page 2
+    rig.write("42");
+    assert_eq!(rig.pages().page(), 1);
+    rig.press(KeyEvent::of(Key::Escape));
+    assert!(!rig.shell.said.contains(&PreviewEvent::Close));
+
+    rig.write("]");
+    assert_eq!(rig.pages().page(), 4);
+    rig.write("p");
+    assert_eq!(rig.pages().page(), 1);
+    rig.write("w");
+    assert!(rig.foot().contains("whole page"), "{}", rig.foot());
+    // the next one is shown the same way
+    let other = rig.book("other.pdf");
+    rig.show(&other);
+    rig.settle();
+    assert!(rig.foot().contains("1 / 5") && rig.foot().contains("whole page"), "{}", rig.all());
+}
+
+#[test]
+fn the_row_under_the_pages_and_the_chapters_beside_them_take_clicks() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-clicks");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    let y = rig.ui.size().h - 1;
+    let click = |rig: &mut Rig, sign: char| {
+        let row = rig.ui.screen().row_text(y);
+        let x = row.chars().position(|ch| ch == sign).expect("a sign") as i32;
+        rig.mouse(MouseKind::Press, x, y);
+        rig.mouse(MouseKind::Release, x, y);
+    };
+    click(&mut rig, '›');
+    assert_eq!(rig.pages().page(), 1);
+    click(&mut rig, '‹');
+    assert_eq!(rig.pages().page(), 0);
+    let before = rig.pages().zoom();
+    click(&mut rig, '+');
+    assert_ne!(rig.pages().zoom(), before);
+    click(&mut rig, '%');
+    assert_eq!(rig.pages().zoom(), Zoom::Whole);
+
+    assert!(!rig.all().contains("On bees"));
+    click(&mut rig, '◧');
+    assert!(rig.all().contains("On bees") && rig.all().contains("Last words"), "{}", rig.all());
+    let at = (0..y).find(|&y| rig.row(y).contains("Last words")).unwrap();
+    rig.mouse(MouseKind::Press, 4, at);
+    rig.mouse(MouseKind::Release, 4, at);
+    assert_eq!(rig.pages().page(), 4);
+    rig.write("t");
+    assert!(!rig.all().contains("On bees"));
+}
+
+#[test]
+fn words_are_found_in_a_paper_and_copied_from_it() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-find");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    // its words are not read yet
+    rig.write("/bee");
+    rig.settle();
+    assert!(rig.foot().ends_with("1 of 2"), "{}", rig.foot());
+    assert_eq!(rig.pages().page(), 1);
+    rig.press(KeyEvent::of(Key::Enter));
+    assert!(rig.foot().ends_with("2 of 2") && rig.pages().page() == 2);
+    rig.press(KeyEvent::of(Key::Escape));
+    assert!(rig.foot().contains("3 / 5"), "{}", rig.foot());
+    rig.write("2");
+    rig.with(Widget::<Shell>::select_all);
+    let copied = rig.with(|preview, _| match &preview.content {
+        Content::Pages(pages) => pages.selected_text(),
+        _ => None,
+    });
+    assert_eq!(copied.as_deref(), Some("Bees and\nbeans here"));
+}
+
+#[test]
+fn a_terminal_without_pictures_shows_the_words() {
+    let mut rig = Rig::new("paper-text");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    assert!(rig.all().contains("── 1 ──") && rig.all().contains("The first page"), "{}", rig.all());
+    assert!(rig.foot().contains("1 / 5"), "{}", rig.foot());
+    rig.write("5");
+    assert!(rig.all().contains("The end") && rig.foot().contains("5_ / 5"), "{}", rig.all());
+    rig.write("/bee");
+    rig.settle();
+    assert!(rig.foot().ends_with("of 2"), "{}", rig.foot());
+}
+
+#[test]
+fn a_paper_that_cannot_be_read_says_why() {
+    let mut rig = Rig::new("paper-broken");
+    let broken = rig.file("broken.pdf", "%PDF-1.4\nand nothing more\n");
+    rig.show(&broken);
+    rig.settle();
+    assert!(rig.all().contains("It is damaged, or no PDF"), "{}", rig.all());
+    let key = "0".repeat(64);
+    let lock = format!("/ID[<00><00>]/Encrypt<</Filter/Standard/V 1/R 2/P -4/O<{key}>/U<{key}>>>");
+    let locked = rig.file("locked.pdf", &pdf(BOOK, CHAPTERS, &lock));
+    rig.show(&locked);
+    rig.settle();
+    assert!(rig.all().contains("It is locked with a password"), "{}", rig.all());
+}
+
+#[test]
+fn the_first_page_of_the_next_paper_is_there_at_once() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-ahead");
+    let [one, two] = ["one.pdf", "two.pdf"].map(|name| rig.book(name));
+    rig.show(&one);
+    rig.with(|preview, cx| preview.ahead(cx, std::slice::from_ref(&two)));
+    rig.settle();
+    rig.pass(SETTLE);
+    rig.settle();
+    assert_eq!(rig.widget().near.len(), 1);
+    rig.show(&two);
+    assert!(rig.pages().has(0), "without a job being run");
+    rig.frame();
+    assert!(rig.row(0).starts_with("¶ two.pdf"));
+    rig.settle();
+    assert!(rig.pages().has(0) && rig.pages().has(1));
+}
+
+#[test]
+fn a_room_that_still_changes_is_not_drawn_for() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-room");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.ui.resize(40, 14);
+    rig.frame();
+    rig.settle();
+    assert!(!rig.pages().is_sharp(0) && rig.pages().has(0), "the old one stands in");
+    rig.pass(REFIT);
+    rig.settle();
+    assert!(rig.pages().is_sharp(0));
+}

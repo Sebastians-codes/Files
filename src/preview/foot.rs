@@ -20,7 +20,7 @@ pub struct Says<'a> {
     /// Whether the list of chapters shows, if there is one.
     pub contents: Option<bool>,
     /// Where one is, between the two signs that go on from there.
-    pub place: &'a str,
+    pub place: Option<&'a str>,
     /// How large it is shown, where that can be changed.
     pub zoom: Option<&'a str>,
 }
@@ -52,7 +52,7 @@ impl Foot {
             left = 5;
         }
         // the place stays in the middle of the row, whatever is beside it
-        let columns = width::of_text(says.place).max(7) + 6;
+        let columns = says.place.map_or(0, |place| width::of_text(place).max(7) + 6);
         let middle = (wide - columns) / 2;
         if let Some(zoom) = says.zoom {
             let words = width::of_text(zoom).max(10);
@@ -65,10 +65,10 @@ impl Foot {
                 right = from;
             }
         }
-        if left + columns <= right {
+        if let Some(place) = says.place.filter(|_| left + columns <= right) {
             let from = middle.clamp(left, right - columns);
             self.sign(canvas, Point::new(from + 1, y), "‹", dim, Button::Back);
-            canvas.text(from + (columns - width::of_text(says.place)) / 2, y, says.place, text);
+            canvas.text(from + (columns - width::of_text(place)) / 2, y, place, text);
             self.sign(canvas, Point::new(from + columns - 2, y), "›", dim, Button::Next);
         }
     }
@@ -81,12 +81,17 @@ impl Foot {
         style: TextStyle,
         button: Button,
     ) {
-        if let Some(sign) = Sign::of(mark) {
-            let part = Part::Mark { sign, ink: style.fg, ground: style.bg };
-            canvas.part(part, Rect::new(at.x, at.y, 1, 1), PartState::default());
-        }
-        canvas.text(at.x, at.y, mark, style);
+        paint_mark(canvas, at, mark, style);
         // one cell is hard to hit
         self.buttons.push((Rect::new(at.x - 1, at.y, 3, 1), button));
     }
+}
+
+/// Writes a character that stands for something, as a drawn sign where the terminal shows one.
+pub fn paint_mark(canvas: &mut Canvas<'_>, at: Point, mark: &str, style: TextStyle) {
+    if let Some(sign) = Sign::of(mark) {
+        let part = Part::Mark { sign, ink: style.fg, ground: style.bg };
+        canvas.part(part, Rect::new(at.x, at.y, 1, 1), PartState::default());
+    }
+    canvas.text(at.x, at.y, mark, style);
 }

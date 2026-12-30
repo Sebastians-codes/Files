@@ -37,6 +37,8 @@ pub struct Code {
     syntax: SyntaxLines,
     /// Whether the lines have their numbers beside them.
     pub numbers: bool,
+    /// Lines that only part what is above from what is below, in order.
+    pub partings: Vec<usize>,
     /// Whether the text is all there is; otherwise [`Code::grow`] is to come.
     pub whole: bool,
     wrap: bool,
@@ -61,6 +63,7 @@ impl Code {
             syntax: SyntaxLines::new(language, text.len()),
             text,
             numbers: true,
+            partings: Vec::new(),
             whole: true,
             wrap: false,
             rows: Rows::default(),
@@ -89,6 +92,11 @@ impl Code {
 
     pub fn text(&self) -> &Arc<Text> {
         &self.text
+    }
+
+    /// Whether it is in a language that is known.
+    pub fn is_code(&self) -> bool {
+        self.syntax.language().is_some()
     }
 
     pub fn rows(&self) -> &Rows {
@@ -193,6 +201,8 @@ impl Code {
                 canvas.text(words.x - 2 - number.len() as i32, y, &number, style);
             }
             let whole = text.line(line);
+            let parts = self.partings.binary_search(&line).is_ok();
+            let ink = theme.get(if parts { ThemeRole::Dim } else { ThemeRole::Text });
             let breaks = if self.starts.is_empty() { Vec::new() } else { breaks(whole, words.w) };
             let selected = self.selected_in(line);
             let from = self.matches.partition_point(|m| m.line < line);
@@ -206,8 +216,10 @@ impl Code {
             while part <= breaks.len() && y < area.bottom() {
                 let from = if part == 0 { 0 } else { breaks[part - 1] };
                 let to = breaks.get(part).copied().unwrap_or(whole.len());
-                let row = Row { line: whole, bytes: from..to, left: self.left, bg };
-                row.paint(&mut canvas.clipped(words), (words.x, y), words.w, tokens, &marks);
+                let row = Row { line: whole, bytes: from..to, left: self.left, ink, bg };
+                let hang = if part == 0 { 0 } else { hang(whole, words.w) };
+                let at = (words.x + hang, y);
+                row.paint(&mut canvas.clipped(words), at, words.w - hang, tokens, &marks);
                 (y, part) = (y + 1, part + 1);
             }
             (line, part) = (line + 1, 0);
@@ -292,7 +304,8 @@ impl Code {
         let breaks = if self.starts.is_empty() { Vec::new() } else { breaks(whole, self.area.w) };
         let from = if part == 0 { 0 } else { breaks[part - 1] };
         let to = breaks.get(part).copied().unwrap_or(whole.len());
-        let column = at.x + self.left;
+        let hang = if part == 0 { 0 } else { hang(whole, self.area.w) };
+        let column = at.x + self.left - hang;
         let under = Walk::new(whole, from)
             .take_while(|cluster| cluster.from < to)
             .find(|cluster| column < cluster.column + (cluster.width + 1) / 2);
@@ -480,6 +493,8 @@ struct Row<'a> {
     line: &'a str,
     bytes: Range<usize>,
     left: i32,
+    /// The colour of what the syntax gives none.
+    ink: Color,
     bg: Color,
 }
 
@@ -567,7 +582,7 @@ impl Row<'_> {
     fn style(&self, canvas: &Canvas<'_>, look: Look, tokens: &[Token]) -> (TextStyle, Style) {
         let theme = canvas.theme();
         let kind = look.token.map(|at| tokens[at].kind);
-        let fg = kind.map_or(theme.get(ThemeRole::Text), |kind| theme.syntax_color(kind));
+        let fg = kind.map_or(self.ink, |kind| theme.syntax_color(kind));
         let extra = kind.zip(theme.syntax.as_ref()).map_or(Style::NONE, |(k, s)| s.style(k));
         let plain = TextStyle { fg, bg: self.bg, bold: kind.is_some_and(|kind| kind.bold()) };
         let mixes = self.bg.is_rgb() && theme.accent.is_rgb();
@@ -643,6 +658,24 @@ impl Iterator for Walk<'_> {
     }
 }
 
+/// How far in the rows after the first stand when a line is wrapped to `columns`: under its
+/// first word, or under the second where a gap makes the first the label of what follows. Not at
+/// all where that would leave them little room.
+fn hang(line: &str, columns: i32) -> i32 {
+    let mut walk = Walk::new(line, 0).take_while(|cluster| cluster.column <= columns / 2);
+    let mut words = std::iter::from_fn(|| {
+        let is_blank = |cluster: &Cluster| matches!(&line[cluster.from..cluster.to], " " | "\t");
+        let first = walk.by_ref().find(|cluster| !is_blank(cluster))?;
+        let end = walk.by_ref().find(is_blank).map(|cluster| cluster.column);
+        Some((first.column, end))
+    });
+    match (words.next(), words.next()) {
+        (Some((_, Some(end))), Some((second, _))) if second > end + 1 => second,
+        (Some((first, _)), _) => first,
+        (None, _) => 0,
+    }
+}
+
 /// Where the rows after the first begin when a line is wrapped to `columns`: after a blank, or
 /// in the middle of a word that would leave much of the row empty.
 fn breaks(line: &str, columns: i32) -> Vec<usize> {
@@ -652,7 +685,8 @@ fn breaks(line: &str, columns: i32) -> Vec<usize> {
         return out;
     }
     let mut walk = Walk::new(line, 0);
-    let mut blank = None;
+    let (mut blank, mut columns) = (None, columns);
+    let rest = columns - hang(line, columns);
     while let Some(cluster) = walk.next() {
         if matches!(line.as_bytes()[cluster.from], b' ' | b'\t') {
             // blanks past the edge hang there: they begin no row
@@ -662,6 +696,7 @@ fn breaks(line: &str, columns: i32) -> Vec<usize> {
         } else if cluster.column > 0 && cluster.column + cluster.width > columns {
             let at = blank.take().unwrap_or(cluster.from);
             out.push(at);
+            columns = rest;
             walk = Walk::new(line, at);
         }
     }

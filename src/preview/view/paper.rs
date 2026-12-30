@@ -15,6 +15,8 @@ const READ: Duration = Duration::from_millis(500);
 pub(super) struct Reading {
     paper: Arc<Paper>,
     contents: Option<Contents>,
+    /// The size of the widget when it was painted last.
+    size: Option<Size>,
     /// The first line of each page, where the text is shown.
     lines: Vec<usize>,
     /// The number of a page as far as it was typed.
@@ -58,10 +60,12 @@ impl Preview {
     ) {
         let paper = Arc::new(paper);
         let small = small.map(|thumb| cx.ui.picture(thumb.still()));
-        self.set_content(cx, Content::Pages(Pages::new(Arc::clone(&paper), self.zoom, small)));
+        let pages = Pages::new(Arc::clone(&paper), self.next_zoom(), small);
+        self.set_content(cx, Content::Pages(pages));
         self.reading = Some(Reading {
             paper,
             contents,
+            size: None,
             lines: Vec::new(),
             typed: None,
             text: None,
@@ -96,19 +100,25 @@ impl Preview {
             let paper = Arc::clone(&reading.paper);
             self.turn_over(cx, Content::Pages(Pages::new(paper, self.zoom, None)));
         } else if !is_full && reading.text.is_none() {
+            self.turn_over(cx, Content::None);
             let text = self.read(cx, |path, cancel| {
                 let text = pdf::text(path, cancel);
                 Read::Text(text.map(|(text, lines)| (Text::new(text), lines)))
             });
-            self.turn_over(cx, Content::None);
             if let Some(reading) = &mut self.reading {
                 reading.text = Some(text);
             }
         }
         let rect = cx.ui.rect();
-        let area = self.areas(Size::new(rect.w, rect.h)).content;
+        let size = Size::new(rect.w, rect.h);
+        let area = self.areas(size).content;
         if area.w < 4 || area.h < 1 {
             return;
+        }
+        let was = self.reading.as_mut().and_then(|reading| reading.size.replace(size));
+        if self.refit.is_none() && was.is_some_and(|was| was != size) {
+            // it hears of its new size only after this frame
+            self.refit = Some(cx.ui.after(RESIZED, REFIT));
         }
         if let Content::Pages(pages) = &mut self.content {
             pages.fit(area, cx.ui.cell_pixels());
@@ -159,7 +169,11 @@ impl Preview {
                 }
             }
             (Read::Text(Ok((text, lines))), Content::None) => {
-                self.content = Content::Code(Code::new(Arc::new(text), None));
+                let mut code = Code::new(Arc::new(text), None);
+                code.numbers = false;
+                code.partings.clone_from(&lines);
+                code.set_wrap(true);
+                self.content = Content::Code(code);
                 if let Some(reading) = &mut self.reading {
                     reading.lines = lines;
                 }
@@ -247,9 +261,9 @@ impl Preview {
         true
     }
 
-    /// Where one is, as `3 / 12`.
+    /// Where one is, as `3 / 12`; nothing where there is one page.
     pub(super) fn place_in_paper(&self) -> Option<String> {
-        let reading = self.reading.as_ref()?;
+        let reading = self.reading.as_ref().filter(|reading| reading.paper.pages.len() > 1)?;
         let page = match reading.typed {
             Some(typed) => format!("{typed}_"),
             None => (self.page() + 1).to_string(),
@@ -272,13 +286,13 @@ impl Preview {
         if let (Some(contents), Some(list)) = (&mut reading.contents, list) {
             contents.paint(canvas, list, page);
         }
-        if let (Some(y), Some(place)) = (foot, place) {
+        if let Some(y) = foot {
             let zoom = match &self.content {
                 Content::Pages(pages) => Some(pages.zoom().to_string()),
                 _ => None,
             };
             let contents = reading.contents.is_some().then_some(list.is_some());
-            let says = Says { contents, place: &place, zoom: zoom.as_deref() };
+            let says = Says { contents, place: place.as_deref(), zoom: zoom.as_deref() };
             self.foot.paint(canvas, y, &says);
         }
     }
@@ -366,12 +380,11 @@ impl Preview {
         true
     }
 
-    /// The next paper is shown as large as this one was made.
-    pub(super) fn keep_zoom(&mut self) {
-        if let Content::Pages(pages) = &self.content
-            && !matches!(pages.zoom(), Zoom::By(_))
-        {
-            self.zoom = pages.zoom();
+    /// How large the next paper is shown: as this one was made, unless by a step of its own.
+    pub(super) fn next_zoom(&self) -> Zoom {
+        match &self.content {
+            Content::Pages(pages) if !matches!(pages.zoom(), Zoom::By(_)) => pages.zoom(),
+            _ => self.zoom,
         }
     }
 
