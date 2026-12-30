@@ -17,6 +17,7 @@ use super::entry::{Entries, Entry, Facts, Id, Kind};
 use super::group::{self, Days, Group};
 use super::key::Keys;
 use super::look::{Filter, Look, Order};
+use super::search::Hit;
 use super::stat::{Names, Round, Seen, lock, look_at, open_folder, read_names};
 use super::watch::{Change, Watch, watch};
 
@@ -43,9 +44,9 @@ pub enum State {
 /// The rows of a folder at one moment. Cheap to clone and to drop.
 #[derive(Clone)]
 pub struct Shown {
-    path: Arc<Path>,
-    entries: Entries,
-    rows: Arc<[u32]>,
+    pub(super) path: Arc<Path>,
+    pub(super) entries: Entries,
+    pub(super) rows: Arc<[u32]>,
     /// What the rows were made with.
     pub look: Look,
     pub state: State,
@@ -59,7 +60,9 @@ pub struct Shown {
     pub hidden: usize,
     pub filtered: usize,
     /// Where each section begins, as a row, and its number. None when not grouped.
-    sections: Arc<[(u32, u32)]>,
+    pub(super) sections: Arc<[(u32, u32)]>,
+    /// For what a search found, the hit in each slot; None for a folder's rows.
+    pub(super) found: Option<Arc<[Option<Arc<Hit>>]>>,
 }
 
 impl Shown {
@@ -106,7 +109,15 @@ impl Shown {
     }
 
     pub fn path_of(&self, entry: &Entry<'_>) -> PathBuf {
-        self.path.join(entry.name)
+        match self.hit(entry) {
+            Some(hit) => hit.path.to_path_buf(),
+            None => self.path.join(entry.name),
+        }
+    }
+
+    /// What the search says of an entry it found, whose folder is not this one's path.
+    pub fn hit(&self, entry: &Entry<'_>) -> Option<&Hit> {
+        self.found.as_ref()?.get(entry.id.slot as usize)?.as_deref()
     }
 }
 
@@ -817,25 +828,6 @@ impl Model {
             || (!self.hidden_list.is_empty() && self.hidden_list.contains(name))
     }
 
-    /// Where the sections of the rows begin.
-    fn sections(&self) -> Arc<[(u32, u32)]> {
-        if self.look.group == Group::None {
-            return Arc::default();
-        }
-        let mut sections: Vec<(u32, u32)> = Vec::new();
-        for (row, &slot) in self.rows.iter().enumerate() {
-            let entry = self.entries.get(slot);
-            let section = match self.look.folders_first && entry.is_folder() {
-                true => group::FOLDERS,
-                false => group::section(self.look.group, &entry, &self.days),
-            };
-            if sections.last().is_none_or(|&(_, last)| last != section) {
-                sections.push((row as u32, section));
-            }
-        }
-        sections.into()
-    }
-
     fn show(&mut self, shared: &Shared) {
         let began = Instant::now();
         self.settle();
@@ -853,9 +845,10 @@ impl Model {
             true => 0,
             false => self.sorted.iter().filter(|&&s| self.is_hidden(self.entries.name(s))).count(),
         };
-        let sections = self.sections();
+        let sections = sections(&self.look, &self.entries, &self.rows, &self.days);
         let shown = Shown {
             sections,
+            found: None,
             path: self.path.clone(),
             entries: self.entries.clone(),
             rows: self.rows.clone(),
@@ -875,6 +868,30 @@ impl Model {
         // a folder so big that this takes long gets its news less often
         self.next = Instant::now() + GAP.max(began.elapsed() * 8);
     }
+}
+
+/// Where the sections of the rows begin.
+pub(super) fn sections(
+    look: &Look,
+    entries: &Entries,
+    rows: &[u32],
+    days: &Days,
+) -> Arc<[(u32, u32)]> {
+    if look.group == Group::None {
+        return Arc::default();
+    }
+    let mut sections: Vec<(u32, u32)> = Vec::new();
+    for (row, &slot) in rows.iter().enumerate() {
+        let entry = entries.get(slot);
+        let section = match look.folders_first && entry.is_folder() {
+            true => group::FOLDERS,
+            false => group::section(look.group, &entry, days),
+        };
+        if sections.last().is_none_or(|&(_, last)| last != section) {
+            sections.push((row as u32, section));
+        }
+    }
+    sections.into()
 }
 
 #[cfg(test)]
