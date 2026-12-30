@@ -12,8 +12,12 @@
 //! folder.set_look(Look { filter: "zip".into(), ..Look::default() });
 //! ```
 //!
+//! [`Search`] finds files below a folder by name or content while somebody types, and [`Count`]
+//! says how much each folder below one holds.
+//!
 //! With QxTui, `send` is `let sender = ui.sender(); move |s| sender.post(Msg::Shown(pane, s))`.
 
+mod count;
 mod entry;
 mod folder;
 mod key;
@@ -24,6 +28,7 @@ mod stat;
 mod tree;
 mod watch;
 
+pub use count::{At, Count, Counted, CountedFile, CountedFolder, FolderState, Progress, Size};
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
 pub use lines::Line;
