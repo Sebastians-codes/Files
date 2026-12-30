@@ -4,11 +4,12 @@ use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{Cx, Flags, Styled, View, Widget};
+use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Styled, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
+use super::carry;
 use super::paint::ink;
 use crate::read::Within;
 use crate::settings::View as ViewKind;
@@ -218,6 +219,49 @@ impl Widget<Files> for PathBar {
             Act::Two => cx.app.toggle_two(&mut cx.ui),
         }
         cx.app.changed(&mut cx.ui);
+    }
+
+    fn drag_over(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &mut Drag,
+        at: qxtui::Point,
+    ) -> DropEffect {
+        let part = match self.spot(at.x) {
+            Some((_, _, Act::Go(path))) if !drag.offer().is_some_and(Offer::is_pasted) => {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        let effect = part.as_ref().map_or(DropEffect::None, |path| cx.app.drop_effect(drag, path));
+        let lit = (effect != DropEffect::None).then_some(at.x);
+        if let Some(into) = part.filter(|_| lit.is_some()) {
+            let spot = carry::Spot { into, opens: Some(self.side) };
+            *cx.app.spot.borrow_mut() = Some(spot);
+        }
+        if std::mem::replace(&mut self.hover, lit) != lit {
+            cx.ui.repaint();
+        }
+        effect
+    }
+
+    fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
+        self.hover = None;
+        cx.ui.repaint();
+    }
+
+    fn dropped(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &Drag,
+        at: qxtui::Point,
+        _effect: DropEffect,
+    ) {
+        self.hover = None;
+        if let Some((_, _, Act::Go(path))) = self.spot(at.x) {
+            let path = path.clone();
+            cx.app.take_drop(&mut cx.ui, drag, path);
+        }
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {

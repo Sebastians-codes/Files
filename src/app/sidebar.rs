@@ -10,6 +10,7 @@ use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
 
+use super::carry;
 use super::paint::{ink, row_colors};
 use super::places::Act;
 use super::{Files, Msg, format};
@@ -189,11 +190,22 @@ impl Widget<Files> for Sidebar {
     ) -> DropEffect {
         // where a pasted path was let go nobody says: it is taken, and no place is meant
         if drag.offer().is_some_and(Offer::is_pasted) {
-            return cx.app.drop_effect(drag);
+            let into = cx.app.tab().folder.path().to_owned();
+            return cx.app.drop_effect(drag, &into);
         }
         let over = item_at(&cx.app.places, at.y + self.top).filter(|&at| holds(&cx.app.places[at]));
-        let effect = over.map_or(DropEffect::None, |_| cx.app.drop_effect(drag));
+        let over = over.and_then(|at| match &cx.app.places[at] {
+            Item::Place { path, .. } => Some((at, path.clone())),
+            _ => None,
+        });
+        let effect =
+            over.as_ref().map_or(DropEffect::None, |(_, path)| cx.app.drop_effect(drag, path));
         let over = over.filter(|_| effect != DropEffect::None);
+        if let Some((_, into)) = &over {
+            let spot = carry::Spot { into: into.clone(), opens: None };
+            *cx.app.spot.borrow_mut() = Some(spot);
+        }
+        let over = over.map(|over| over.0);
         if std::mem::replace(&mut self.over, over) != over {
             cx.ui.repaint();
         }

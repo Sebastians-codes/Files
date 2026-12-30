@@ -24,6 +24,7 @@ use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
 pub use grid::{draw_folders, file_covers, fitting, folder_covers, has_pictures, resized, want};
 
+use super::carry;
 use super::model::Listing;
 use super::paint::ink;
 use super::peek::Wish;
@@ -168,6 +169,10 @@ pub struct Pane {
     /// The side of the window it is on.
     right: bool,
     hover: Option<usize>,
+    /// What is dragged would go into the folder shown.
+    whole: bool,
+    /// A press that may yet become a drag.
+    press: Option<carry::Press>,
     /// The folder that what is dragged over the window would go into.
     over: Option<usize>,
     /// The scrollbar's thumb is held.
@@ -177,7 +182,7 @@ pub struct Pane {
 
 impl Pane {
     pub fn on(right: bool) -> Pane {
-        Pane { right, hover: None, over: None, grab: None, width: 0 }
+        Pane { right, hover: None, over: None, whole: false, press: None, grab: None, width: 0 }
     }
 
     /// The entry at a place in the pane; `None` also while that shows a folder that was left.
@@ -235,6 +240,22 @@ impl Widget<Files> for Pane {
         taken
     }
 
+    fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
+        let Some(press) = self.press.take() else { return };
+        cx.app.look_at_side(self.right);
+        let at = Pane::index(cx.app, self.width, at.x, at.y);
+        cx.app.aside.set(false);
+        cx.app.clicked(&mut cx.ui, press, at);
+    }
+
+    fn drag_moved(&mut self, cx: &mut Cx<'_, Files, ()>, drag: &Drag) {
+        cx.app.carried_moved(&mut cx.ui, drag);
+    }
+
+    fn drag_ended(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag, _effect: DropEffect) {
+        cx.app.carried_ended(&mut cx.ui);
+    }
+
     fn double_click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
         let two = cx.app.settings.clicks == crate::settings::Clicks::Two;
         // the press before it took this side into use
@@ -276,19 +297,34 @@ impl Widget<Files> for Pane {
         if placed {
             cx.app.look_at_side(self.right);
         }
-        let effect = cx.app.drop_effect(drag);
-        let over = folder_under(cx.app, self.width, at)
-            .filter(|_| placed && effect != DropEffect::None)
-            .map(|(at, _)| at);
+        let under = folder_under(cx.app, self.width, at).filter(|_| placed);
+        let into = match &under {
+            Some((_, folder)) => folder.clone(),
+            None => cx.app.tab().folder.path().to_owned(),
+        };
+        // beside search results lies no folder of theirs
+        let beside_results = under.is_none() && cx.app.tab().find.is_some();
+        let effect = match beside_results && drag.offer().is_none() {
+            true => DropEffect::None,
+            false => cx.app.drop_effect(drag, &into),
+        };
+        let takes = effect != DropEffect::None;
+        let over = under.as_ref().filter(|_| takes).map(|under| under.0);
+        let whole = placed && takes && under.is_none();
+        if takes {
+            let opens = over.map(|_| Some(self.right));
+            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens });
+        }
         cx.app.aside.set(false);
-        if std::mem::replace(&mut self.over, over) != over {
+        if (self.over, self.whole) != (over, whole) {
+            (self.over, self.whole) = (over, whole);
             cx.ui.repaint();
         }
         effect
     }
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
-        self.over = None;
+        (self.over, self.whole) = (None, false);
         cx.ui.repaint();
     }
 
@@ -340,6 +376,12 @@ impl Pane {
             Mode::Grid(size) => grid::paint(cx, canvas, size, &flow, shown, hover),
         }
         headings(cx, canvas, &flow, view.offset);
+        // the folder shown is what a drop would go into: an edge in the accent says so
+        if self.whole {
+            for y in head..canvas.height() {
+                canvas.text(0, y, "▎", ink(theme.accent, theme.panel_bg));
+            }
+        }
         vscroll::draw(
             canvas,
             canvas.width() - 1,
@@ -372,6 +414,18 @@ impl Pane {
             MouseKind::WheelUp => scroll(cx.app, view.offset - wheel),
             MouseKind::WheelDown => scroll(cx.app, view.offset + wheel),
             MouseKind::Release => return self.grab.take().is_some(),
+            MouseKind::Motion if event.button == 0 && self.press.is_some() => {
+                let me = cx.ui.me();
+                if self
+                    .press
+                    .as_ref()
+                    .is_some_and(|press| cx.app.carry(&mut cx.ui, me, press, event))
+                {
+                    self.press = None;
+                    self.hover = None;
+                }
+                return true;
+            }
             MouseKind::Motion => match self.grab {
                 Some(grab) => {
                     let cell = cx.ui.cell_pixels().h;
@@ -397,7 +451,9 @@ impl Pane {
             }
             MouseKind::Press => {
                 let at = Pane::index(cx.app, rect.w, x, y);
-                if !rows::press(cx, event, at) {
+                self.press = cx.app.may_carry(event, at);
+                if self.press.as_ref().is_some_and(carry::Press::holds_back) {
+                } else if !rows::press(cx, event, at) {
                     return false;
                 }
             }
