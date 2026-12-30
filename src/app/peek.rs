@@ -448,7 +448,7 @@ fn far_kind(kind: &[u8]) -> bool {
 }
 
 /// A mount point as the table writes it, with a blank and its like as three octal digits.
-fn unescaped(field: &[u8]) -> Vec<u8> {
+pub(super) fn unescaped(field: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(field.len());
     let mut rest = field;
     while let Some((&first, after)) = rest.split_first() {

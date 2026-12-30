@@ -1,6 +1,7 @@
 //! The window.
 
 mod actions;
+mod carry;
 mod disk;
 mod drop;
 mod find;
@@ -151,6 +152,13 @@ pub enum Msg {
     ToOther(bool),
     /// The line between the two folders was moved.
     HalvesSized,
+    /// A drag rested on this folder, in the half of this side.
+    Rested(PathBuf, Option<bool>),
+    /// Files another program dropped on a tab, into its folder.
+    Dropped(Vec<PathBuf>, PathBuf, bool),
+    /// What was dragged inside the window and dropped on a tab: into this folder, moved
+    /// there or copied.
+    Put(Vec<PathBuf>, PathBuf, bool),
     /// A folder's news.
     Rows(Shown),
     Enter,
@@ -306,6 +314,12 @@ pub struct Files {
     written: (Settings, Folders),
     /// The folder's width as last drawn.
     width: std::cell::Cell<i32>,
+    /// Where the drag over the window would be let go.
+    spot: std::cell::RefCell<Option<carry::Spot>>,
+    /// What letting go would do, for the bottom line.
+    says: Option<String>,
+    /// The folder a drag rests on, and the wait before it opens.
+    rest: Option<((PathBuf, Option<bool>), qxtui::anim::AnimId)>,
 }
 
 impl Files {
@@ -1016,6 +1030,9 @@ impl Files {
         for job in &self.jobs {
             said += &format!("   {}", job.said());
         }
+        if let Some(says) = &self.says {
+            said = format!(" {says}");
+        }
         if let Some(label) = ui.get_mut(self.status) {
             label.set_text(&said);
         }
@@ -1200,6 +1217,11 @@ impl App for Files {
             Msg::Beside(path) => self.open_beside(ui, path),
             Msg::ToOther(moving) => self.send_across(ui, moving),
             Msg::HalvesSized => self.keep_halves_size(ui),
+            Msg::Rested(path, side) => self.rested(ui, path, side),
+            Msg::Dropped(sources, into, pasted) => self.take_files(ui, sources, into, pasted),
+            Msg::Put(sources, into, moving) => {
+                self.put(ui, sources, into, moving, self.settings.ask_trash);
+            }
             Msg::Rows(shown) => {
                 // two halves on one folder each have their own reading of it
                 let mut shown = Some(shown);
@@ -1504,6 +1526,12 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let page = ui.root(Container::column());
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
+    let posts = ui.sender();
+    let tabs = tabs.takes_on_tabs(Files::over_tab, move |app: &mut Files, drag, tab, effect| {
+        if let Some(msg) = app.tab_drop(drag, tab, effect) {
+            posts.post(msg);
+        }
+    });
     let strip = ui.add(page, tabs.height(1));
     // its second row keeps the folder's own head off the path
     let page_path = ui.add(page, PathBar::default().height(2));
@@ -1624,6 +1652,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         counts: disk::Counts::default(),
         cache,
         viewing: None,
+        spot: Default::default(),
+        says: None,
+        rest: None,
         #[cfg(test)]
         asked_to_quit: 0,
     };
@@ -3044,5 +3075,172 @@ mod tests {
         drop(app);
         let kept = Settings::load(&config).settings;
         assert!(kept.hidden && !kept.ask_trash);
+    }
+
+    fn mouse(ui: &mut Ui<Files>, app: &mut Files, kind: MouseKind, at: (i32, i32), ctrl: bool) {
+        let (px, py, button, shift, alt) = (-1, -1, 0, false, false);
+        let event = MouseEvent { x: at.0, y: at.1, button, kind, px, py, shift, ctrl, alt };
+        ui.dispatch_mouse(app, &event);
+        ui.turn(app);
+        frames(ui, app);
+    }
+
+    fn at(ui: &mut Ui<Files>, app: &mut Files, text: &str) -> (i32, i32) {
+        let (x, y) = cell_of(ui, app, text);
+        (x as i32, y as i32)
+    }
+
+    /// Presses on `from` and carries it to `to`, without letting go.
+    fn carry(ui: &mut Ui<Files>, app: &mut Files, from: &str, to: (i32, i32), ctrl: bool) {
+        let from = at(ui, app, from);
+        mouse(ui, app, MouseKind::Press, from, false);
+        mouse(ui, app, MouseKind::Motion, (from.0 + 1, from.1), ctrl);
+        mouse(ui, app, MouseKind::Motion, to, ctrl);
+    }
+
+    /// A window over `box`, `note` and `other`, in a list.
+    fn carrying(test: &str) -> (Ui<Files>, Files, PathBuf) {
+        let (mut ui, mut app, home) = window_with(test, "view = details\n");
+        std::fs::write(home.join("other"), "y").unwrap();
+        app.settings.ask_trash = false;
+        ui.set_clock(qxtui::anim::Clock::Virtual(Duration::ZERO));
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        (ui, app, home)
+    }
+
+    #[test]
+    fn a_file_dragged_onto_a_folder_is_moved_there_and_comes_back_with_u() {
+        let (mut ui, mut app, home) = carrying("app-carry");
+        let onto = at(&mut ui, &mut app, "box");
+        carry(&mut ui, &mut app, "note", onto, false);
+        assert!(ui.screen().row_text(29).contains("Move note to box"));
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+        assert!(!home.join("note").exists());
+        press(&mut ui, &mut app, 'u', false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("note").exists());
+    }
+
+    #[test]
+    fn all_marked_files_are_carried_and_ctrl_copies_them() {
+        let (mut ui, mut app, home) = carrying("app-carry-marked");
+        let (note, other) = (at(&mut ui, &mut app, "note"), at(&mut ui, &mut app, "other"));
+        for (at, ctrl) in [(note, false), (other, true)] {
+            mouse(&mut ui, &mut app, MouseKind::Press, at, ctrl);
+            mouse(&mut ui, &mut app, MouseKind::Release, at, ctrl);
+        }
+        assert_eq!(app.listing().targets().len(), 2);
+        let onto = at(&mut ui, &mut app, "box");
+        carry(&mut ui, &mut app, "note", onto, true);
+        assert!(ui.screen().row_text(29).contains("Copy 2 files to box"));
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, true);
+        let done = || home.join("box/note").exists() && home.join("box/other").exists();
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && done());
+        assert!(home.join("note").exists() && home.join("other").exists());
+    }
+
+    #[test]
+    fn a_drag_let_go_where_it_began_or_ended_with_escape_does_nothing() {
+        let (mut ui, mut app, home) = carrying("app-carry-not");
+        carry(&mut ui, &mut app, "note", (60, 20), false);
+        mouse(&mut ui, &mut app, MouseKind::Release, (60, 20), false);
+        assert!(app.jobs.is_empty() && home.join("note").exists());
+        let onto = at(&mut ui, &mut app, "box");
+        carry(&mut ui, &mut app, "note", onto, false);
+        key(&mut ui, &mut app, Key::Escape);
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        assert!(app.jobs.is_empty() && home.join("note").exists());
+        assert!(!ui.screen().row_text(29).contains("Move"));
+    }
+
+    #[test]
+    fn a_drag_dropped_on_the_trash_in_the_sidebar_trashes() {
+        let (mut ui, mut app, home) = carrying("app-carry-trash");
+        let onto = at(&mut ui, &mut app, "Trash");
+        carry(&mut ui, &mut app, "note", onto, false);
+        assert!(ui.screen().row_text(29).contains("Move note to the Trash"));
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && !home.join("note").exists());
+        assert!(home.parent().unwrap().join("data/Trash/files/note").exists());
+    }
+
+    #[test]
+    fn a_folder_rested_on_opens_and_takes_the_drop() {
+        let (mut ui, mut app, home) = carrying("app-carry-rest");
+        let onto = at(&mut ui, &mut app, "box");
+        carry(&mut ui, &mut app, "note", onto, false);
+        ui.clock_mut().advance(Duration::from_secs(1));
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box"));
+        mouse(&mut ui, &mut app, MouseKind::Motion, (60, 20), false);
+        mouse(&mut ui, &mut app, MouseKind::Release, (60, 20), false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+    }
+
+    #[test]
+    fn a_drag_goes_across_to_the_other_half_and_onto_a_part_of_the_path() {
+        let (mut ui, mut app, home) = two_halves("app-carry-across");
+        let halves = (at(&mut ui, &mut app, "inner"), at(&mut ui, &mut app, "note"));
+        // beside the names of the left half: its folder
+        let onto = (halves.1.0, 20);
+        carry(&mut ui, &mut app, "inner", onto, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+        assert!(!home.join("box/inner").exists());
+        press(&mut ui, &mut app, 'u', false);
+        until(&mut ui, &mut app, |app| {
+            app.jobs.is_empty() && app.listing().len() == 1 && home.join("box/inner").exists()
+        });
+        // the right half's path bar says home › box
+        frames(&mut ui, &mut app);
+        let row: Vec<String> = (0..30).map(|y| ui.screen().row_text(y)).collect();
+        let found = row
+            .iter()
+            .enumerate()
+            .skip(1)
+            .find(|(_, line)| line.contains("Home") && line.contains("box"));
+        let (y, line) = found.unwrap_or_else(|| panic!("no path in:\n{}", row.join("\n")));
+        let x = line.rfind("Home").map(|at| line[..at].chars().count()).unwrap();
+        let onto = (x as i32, y as i32);
+        carry(&mut ui, &mut app, "inner", onto, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+    }
+
+    #[test]
+    fn a_drag_dropped_on_a_tab_goes_into_its_folder_and_resting_shows_it() {
+        let (mut ui, mut app, home) = carrying("app-carry-tab");
+        press(&mut ui, &mut app, 't', true);
+        until(&mut ui, &mut app, |app| app.tabs.len() == 2 && app.listing().len() == 3);
+        app.open(&mut ui, home.join("box"));
+        until(&mut ui, &mut app, |app| app.listing().len() == 0);
+        press(&mut ui, &mut app, '1', true);
+        app.current = 0;
+        app.titles(&mut ui);
+        until(&mut ui, &mut app, |app| app.current == 0 && app.listing().len() == 3);
+        let onto = {
+            let row = ui.screen().row_text(0);
+            (row[..row.rfind("box").unwrap()].chars().count() as i32, 0)
+        };
+        carry(&mut ui, &mut app, "note", onto, false);
+        assert!(ui.screen().row_text(29).contains("Move note to box"));
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+        assert_eq!(app.current, 0);
+        carry(&mut ui, &mut app, "other", onto, false);
+        ui.clock_mut().advance(Duration::from_secs(1));
+        until(&mut ui, &mut app, |app| app.current == 1);
+        key(&mut ui, &mut app, Key::Escape);
+        assert!(home.join("other").exists());
+    }
+
+    #[test]
+    fn a_click_on_one_of_the_marked_still_leaves_only_that_one() {
+        let (mut ui, mut app, _) = carrying("app-carry-click");
+        app.listing_mut().pick_all();
+        let note = at(&mut ui, &mut app, "note");
+        mouse(&mut ui, &mut app, MouseKind::Press, note, false);
+        assert_eq!(app.listing().targets().len(), 3);
+        mouse(&mut ui, &mut app, MouseKind::Release, note, false);
+        assert_eq!(app.listing().targets().len(), 1);
     }
 }

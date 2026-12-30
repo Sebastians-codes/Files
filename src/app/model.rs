@@ -102,6 +102,15 @@ impl Listing {
         entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
     }
 
+    /// Whether there is a folder among [`Listing::targets`].
+    pub fn targets_hold_folder(&self) -> bool {
+        let Some(shown) = &self.shown else { return false };
+        if self.picked.is_empty() {
+            return self.lone_row().and_then(|at| shown.get(at)).is_some_and(|e| e.is_folder());
+        }
+        shown.iter().any(|e| self.picked.contains(&e.id) && e.is_folder())
+    }
+
     /// What an action takes: the rows shown as selected, in the order shown.
     pub fn targets(&self) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };
