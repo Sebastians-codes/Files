@@ -406,3 +406,21 @@ fn the_text_of_a_paper_written_anew_stays_where_it_was_read() {
     assert!(rig.words(2).contains("── 3 ──") && rig.foot().contains("3 / 6"), "{}", rig.all());
     assert!(rig.all().contains("beans here") && rig.all().contains("A wasp"), "{}", rig.all());
 }
+
+#[test]
+fn a_paper_of_pictures_only_says_so_where_there_are_none() {
+    let mut rig = Rig::new("paper-scan");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    assert!(rig.all().contains("The first page"), "{}", rig.all());
+    rig.file("book.pdf", &pdf(&[&[], &[]], &[], ""));
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.settle();
+    assert!(rig.all().contains("Its pages have no text"), "{}", rig.all());
+    // and shows its text again once it has some
+    rig.book("book.pdf");
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.settle();
+    assert!(rig.all().contains("The first page"), "{}", rig.all());
+}

@@ -244,6 +244,9 @@ impl Preview {
                     self.look_for(cx);
                 }
             }
+            (Read::Text(Err(Failed::Because(why))), Content::None | Content::Code(_)) => {
+                self.set_content(cx, Content::Words(why));
+            }
             (Read::Text(Err(failed)), Content::None) if failed != Failed::Cancelled => {
                 self.set_content(cx, Content::Words(failed.to_string()));
             }

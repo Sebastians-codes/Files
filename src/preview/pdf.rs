@@ -207,6 +207,9 @@ fn pixels(ppm: &[u8], size: Size) -> Option<Vec<u8>> {
 pub fn text(path: &Path, cancel: &Cancel) -> Result<(String, Vec<usize>), Failed> {
     let options = ["-q", "-layout", "-cropbox"];
     let text = run("pdftotext", path, TIME, cancel, |c| _ = c.args(options))?;
+    if text.trim_ascii().is_empty() {
+        return Err(Failed::Because("Its pages have no text, only pictures".to_owned()));
+    }
     Ok(paged(&String::from_utf8_lossy(&text)))
 }
 
