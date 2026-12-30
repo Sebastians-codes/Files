@@ -5,6 +5,7 @@ use std::thread;
 use std::time::Instant;
 
 use qxtui::core::Ui;
+use qxtui::geom::Size;
 use qxtui::terminal::Key;
 use qxtui::widgets::Label;
 
@@ -157,4 +158,51 @@ fn a_click_stops_a_video_and_two_give_it_the_window() {
     assert!(at(&rig) - before < 5.0, "{before} {}", at(&rig));
     rig.ui.dispatch_key(&mut Window, &escape);
     rig.wait_for("the end", |rig| rig.ui.get(rig.viewer).is_none());
+}
+
+/// The sizes a red picture has had on the screen, one after the other, since `does` was done and
+/// until nothing has changed for a while.
+fn sizes(rig: &mut Rig, does: impl FnOnce(&mut Rig)) -> Vec<(i32, i32)> {
+    let mut seen = vec![red(rig)];
+    does(rig);
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_millis(250) {
+        rig.ui.frame(&mut Window, &mut Vec::new());
+        let now = red(rig);
+        if seen.last() != Some(&now) {
+            seen.push(now);
+            since = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    seen
+}
+
+/// The columns and rows with red in them.
+fn red(rig: &Rig) -> (i32, i32) {
+    let screen = rig.ui.screen();
+    let is_red = |x, y| {
+        let cell = screen.get(x, y).unwrap();
+        [cell.fg, cell.bg].iter().any(|of| of.r() > 150 && of.g() < 60 && of.b() < 60)
+    };
+    let Size { w, h } = rig.ui.size();
+    let columns = (0..w).filter(|x| (0..h).any(|y| is_red(*x, y))).count();
+    let rows = (0..h).filter(|y| (0..w).any(|x| is_red(x, *y))).count();
+    (columns as i32, rows as i32)
+}
+
+#[test]
+fn a_picture_goes_from_one_size_to_the_next_in_one_frame() {
+    let mut rig = Rig::new("viewer-sizes", "a.png", "image/png", "color=red:s=2000x1200:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.fit.is_some()));
+    let press = |rig: &mut Rig| {
+        rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('f'));
+    };
+    let seen = sizes(&mut rig, press);
+    let [small, whole] = seen[..] else { panic!("into the whole window: {seen:?}") };
+    assert!(rig.viewer().whole && whole > small, "{seen:?}");
+    assert_eq!(sizes(&mut rig, press), [whole, small], "and back");
+    assert!(!rig.viewer().whole);
+    let seen = sizes(&mut rig, |rig| rig.ui.resize(80, 28));
+    assert!(seen.len() == 2 && seen[0] == small, "another window: {seen:?}");
 }
