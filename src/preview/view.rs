@@ -199,7 +199,7 @@ struct Near {
 
 /// What takes longest of it.
 enum Ready {
-    Media(Opened),
+    Media(Box<Opened>),
     /// The first page of a paper.
     Page(Print, Vec<u8>),
 }
@@ -315,8 +315,12 @@ impl Preview {
             let Near { mut looked, ready, .. } = self.near.swap_remove(at);
             // with the picture itself at hand the small one is only a change more
             match (&mut looked.body, &ready) {
-                (Body::Media { small, .. }, Some(Ready::Media(Opened { still: Some(_), .. })))
-                | (Body::Paper { small, .. }, Some(Ready::Page(..))) => *small = None,
+                (Body::Media { small, .. }, Some(Ready::Media(opened)))
+                    if opened.still.is_some() =>
+                {
+                    *small = None;
+                }
+                (Body::Paper { small, .. }, Some(Ready::Page(..))) => *small = None,
                 _ => {}
             }
             // what was probed already says how large the small one has to show
@@ -334,7 +338,7 @@ impl Preview {
             }
             self.wait(cx);
             match (ready, &mut self.content) {
-                (Some(Ready::Media(opened)), _) => self.open_up(cx, opened),
+                (Some(Ready::Media(opened)), _) => self.open_up(cx, *opened),
                 (Some(Ready::Page(print, pixels)), Content::Pages(pages)) => {
                     pages.begun(0, print, Cancel::default());
                     self.bring_page(cx, 0, print, pixels);
@@ -417,8 +421,10 @@ impl Preview {
         self.preparing = cx.ui.spawn(move |cancel| {
             let near = load::look(&path, &types, &thumbs, cancel).ok().map(|looked| {
                 let ready = match &looked.body {
-                    Body::Media { format, .. } if !room.is_empty() => {
-                        open(&path, *format, None, &room, cancel).ok().map(Ready::Media)
+                    Body::Media { format, small } if !room.is_empty() => {
+                        let small = small.as_ref();
+                        let opened = open(&path, *format, None, small, &room, cancel);
+                        opened.ok().map(|opened| Ready::Media(Box::new(opened)))
                     }
                     Body::Paper { paper, contents, .. } if is_full && sheet.h > 0 => {
                         let list = contents.as_ref().map_or(0, |list| list.columns(whole));
@@ -679,6 +685,9 @@ impl Preview {
 
     /// The small picture there was of a file before anything opened it.
     fn bring_small<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, thumb: Thumb) {
+        if let Content::Media(stage) = &mut self.content {
+            stage.thumb = Some(thumb.clone());
+        }
         let (width, height) = (thumb.size.w.into(), thumb.size.h.into());
         self.bring(cx, thumb.still(), Look { width, height, rate: None, tiles: None }, None);
     }

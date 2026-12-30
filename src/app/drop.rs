@@ -52,6 +52,10 @@ impl Files {
             ui.toast(if pasted { "Paste into a folder" } else { "Drop into a folder" });
             return;
         }
+        if super::inside::within(&into) {
+            ui.toast(super::inside::ONLY_LOOKED_INTO);
+            return;
+        }
         // dropped where it already is
         sources.retain(|source| source.parent() != Some(&into));
         let all = sources.len();

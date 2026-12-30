@@ -111,6 +111,9 @@ pub(super) fn note(tab: &Tab) -> Option<String> {
         };
         return Some(note.to_owned());
     }
+    if let Some(error) = tab.shelf.as_ref().and_then(|shelf| shelf.failed.as_ref()) {
+        return Some(format!("This archive cannot be read: {error}"));
+    }
     let shown = tab.listing.shown.as_ref()?;
     let note = match &shown.state {
         State::Failed(error) => return Some(format!("This folder cannot be read: {error}")),
@@ -119,7 +122,7 @@ pub(super) fn note(tab: &Tab) -> Option<String> {
         State::Ready if shown.is_empty() => match tab.shelf.as_ref().map(|shelf| shelf.kind) {
             Some(ShelfKind::Trash) => "The trash is empty",
             Some(ShelfKind::Recent) => "No recent files",
-            None => "Empty folder",
+            Some(ShelfKind::Archive) | None => "Empty folder",
         },
         _ => return None,
     };
@@ -171,11 +174,11 @@ pub struct Pane {
     /// The side of the window it is on.
     right: bool,
     hover: Option<usize>,
-    /// The folder that what is dragged over the window would go into.
     /// What is dragged would go into the folder shown.
     whole: bool,
     /// A press that may yet become a drag.
     press: Option<carry::Press>,
+    /// The folder that what is dragged over the window would go into.
     over: Option<usize>,
     /// The scrollbar's thumb is held.
     grab: Option<Grab>,

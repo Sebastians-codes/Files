@@ -11,6 +11,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 use super::Files;
 use super::carry;
 use super::paint::ink;
+use super::places::ShelfKind;
 use crate::read::Within;
 use crate::settings::View as ViewKind;
 
@@ -106,8 +107,8 @@ impl Widget<Files> for PathBar {
         let seen = cx.app.seen_at(self.side.unwrap_or(cx.app.sides().right));
         self.calm = seen.calm;
         // where a shelf's list is kept is nobody's business: it has its name and no way up
-        let shelf = seen.shelf.is_some();
-        let parts = match seen.shelf {
+        let shelf = seen.shelf.filter(|kind| *kind != ShelfKind::Archive);
+        let parts = match shelf {
             Some(kind) => vec![(kind.name().to_owned(), seen.path.to_owned())],
             None => parts(seen.path, cx.app.home()),
         };
@@ -142,7 +143,7 @@ impl Widget<Files> for PathBar {
             x = self.chip(canvas, x, "‹", Act::Back, seen.back);
             x = self.chip(canvas, x, "›", Act::Forward, seen.forward);
         }
-        x = self.chip(canvas, x, "↑", Act::Up, !shelf && seen.path.parent().is_some());
+        x = self.chip(canvas, x, "↑", Act::Up, shelf.is_none() && seen.path.parent().is_some());
         x += 2;
         // how the folder shows, at the right
         let mut right = canvas.width();

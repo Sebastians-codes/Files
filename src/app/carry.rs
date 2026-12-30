@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, Ui};
+use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, Offer, Ui};
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
@@ -25,6 +25,8 @@ pub struct Carried {
     /// The mount table as the drag began. The kernel answers it at once, where a question
     /// to a disk could hang.
     mounts: Vec<u8>,
+    /// Out of an archive: it and what it calls them. They are unpacked, whatever the drop says.
+    unpacked: Option<(PathBuf, Vec<PathBuf>)>,
 }
 
 impl Carried {
@@ -138,7 +140,12 @@ impl Files {
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
             many => format!("{} {}", many.len(), self.kind_of_targets()),
         };
+        let unpacked = self.members_of(&paths);
+        if self.in_archive() && unpacked.is_none() {
+            return false;
+        }
         let carried = Carried {
+            unpacked,
             folders: self.listing().targets_hold_folder(),
             mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
             paths,
@@ -183,6 +190,10 @@ impl Files {
         };
         Some(match () {
             () if sources.is_empty() || into == self.recent_file() => return None,
+            // taken, so that the drop can say why it does nothing
+            () if super::inside::within(into) => How::Copy,
+            () if carried.unpacked.is_some() && self.is_trash(into) => return None,
+            () if carried.unpacked.is_some() => How::Copy,
             () if self.is_trash(into) => How::Move,
             // a held key says it for this one drag
             () if drag.ctrl() => How::Copy,
@@ -212,6 +223,11 @@ impl Files {
         into: PathBuf,
     ) {
         if let Some(how) = self.how(carried, drag, &into) {
+            if let Some((archive, only)) = &carried.unpacked
+                && !super::inside::within(&into)
+            {
+                return self.unpack(ui, archive.clone(), only.clone(), into);
+            }
             self.drop_carried(ui, carried.sources(&into), into, how, drag.at());
         }
     }
@@ -245,6 +261,10 @@ impl Files {
         ask: bool,
     ) {
         if sources.is_empty() {
+            return;
+        }
+        if super::inside::within(&into) {
+            ui.toast(super::inside::ONLY_LOOKED_INTO);
             return;
         }
         // what is copied into the trash's folder could never be restored
@@ -283,7 +303,10 @@ impl Files {
                     Some(name) => name.to_string_lossy().into_owned(),
                     None => "/".to_owned(),
                 };
-                format!("{verb} {what} to {to}")
+                match super::inside::within(&spot.into) {
+                    true => super::inside::ONLY_LOOKED_INTO.to_owned(),
+                    false => format!("{verb} {what} to {to}"),
+                }
             });
         self.says = self.says.take().or_else(|| self.taken_said());
         let rests = spot.and_then(|spot| Some((spot.into, spot.opens?)));
@@ -309,6 +332,10 @@ impl Files {
     }
 
     pub fn over_tab(&self, drag: &Drag, tab: usize) -> DropEffect {
+        // where a pasted path was let go nobody says: no tab is meant
+        if drag.offer().is_some_and(Offer::is_pasted) {
+            return DropEffect::None;
+        }
         let Some(into) = self.tabs.get(tab).map(|tab| tab.folder.path().to_owned()) else {
             return DropEffect::None;
         };
@@ -324,6 +351,11 @@ impl Files {
         let into = self.tabs.get(tab)?.folder.path().to_owned();
         if let Some(carried) = drag.payload().downcast_ref::<Carried>() {
             let how = self.how(carried, drag, &into)?;
+            if let Some((archive, only)) = &carried.unpacked
+                && !super::inside::within(&into)
+            {
+                return Some(Msg::Unpack(archive.clone(), only.clone(), into));
+            }
             return Some(Msg::Put(carried.sources(&into), into, how, drag.at()));
         }
         let offer = drag.offer()?;
