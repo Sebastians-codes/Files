@@ -18,8 +18,8 @@ use qxtui::core::Cancel;
 use qxtui::terminal::pictures::Still;
 
 use super::kind::{Format, HEAD, Kind};
-use super::media;
 use super::tool::{self, Failed, LOOK, Limits};
+use super::{header, media};
 
 /// The sizes the cache has.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -81,10 +81,15 @@ impl Thumbs {
     /// `cache` is the folder for caches: `$XDG_CACHE_HOME`, or `~/.cache`.
     pub fn new(cache: &Path) -> Self {
         let cores = std::thread::available_parallelism().map_or(2, usize::from);
-        Self {
-            folder: cache.join("thumbnails").into(),
-            turns: Arc::new(Turns { free: Mutex::new((cores / 2).max(1)), left: Condvar::new() }),
-        }
+        // where 16 threads can run, 12 pictures at a time fill a view of new photos in a third
+        // of the time 4 take, and 16 are little faster
+        let turns = Turns::new((cores * 3 / 4).max(2));
+        Self { folder: cache.join("thumbnails").into(), turns: Arc::new(turns) }
+    }
+
+    /// How many pictures are made at a time at most, whoever asks.
+    pub fn at_once(&self) -> usize {
+        self.turns.all
     }
 
     /// The picture of `file` if there is one that is not older than it, of `edge` or larger.
@@ -121,7 +126,7 @@ impl Thumbs {
             return Err(Failed::Because("no picture for this kind of file".into()));
         }
         let made = {
-            let _turn = self.turns.take(cancel)?;
+            let _turn = self.turns.take(turns_for(file, kind), cancel)?;
             make(file, kind, edge, cancel)
         };
         self.take_in(file, &name, &about, edge, made)
@@ -238,22 +243,43 @@ fn uri(file: &Path) -> String {
 
 /// Lets so many make a picture at a time: a folder of a thousand asks for all at once.
 struct Turns {
+    all: usize,
     free: Mutex<usize>,
     left: Condvar,
 }
 
-struct Turn<'a>(&'a Turns);
+/// So many of the turns, given back when let go of.
+struct Turn<'a>(&'a Turns, usize);
+
+/// How many turns a picture takes: a large one, unpacked, fills the memory of several.
+fn turns_for(file: &Path, kind: Kind) -> usize {
+    const PIXELS: f64 = 32e6;
+    match kind {
+        Kind::Picture(Format::Svg) => 1,
+        Kind::Picture(format) | Kind::Video(format) => match header::look(file, format) {
+            Some(look) => 1 + (look.width * look.height / PIXELS) as usize,
+            // its size isn't known yet, and a video holds several frames
+            None => 2,
+        },
+        _ => 1,
+    }
+}
 
 impl Turns {
-    fn take(&self, cancel: &Cancel) -> Result<Turn<'_>, Failed> {
+    fn new(all: usize) -> Self {
+        Self { all, free: Mutex::new(all), left: Condvar::new() }
+    }
+
+    fn take(&self, count: usize, cancel: &Cancel) -> Result<Turn<'_>, Failed> {
+        let count = count.min(self.all);
         let mut free = self.free.lock().unwrap_or_else(PoisonError::into_inner);
         loop {
             if cancel.is_cancelled() {
                 return Err(Failed::Cancelled);
             }
-            if *free > 0 {
-                *free -= 1;
-                return Ok(Turn(self));
+            if *free >= count {
+                *free -= count;
+                return Ok(Turn(self, count));
             }
             free = self.left.wait_timeout(free, LOOK).unwrap_or_else(PoisonError::into_inner).0;
         }
@@ -262,8 +288,9 @@ impl Turns {
 
 impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += 1;
-        self.0.left.notify_one();
+        *self.0.free.lock().unwrap_or_else(PoisonError::into_inner) += self.1;
+        // one that waits for more than came back would keep it from the others
+        self.0.left.notify_all();
     }
 }
 

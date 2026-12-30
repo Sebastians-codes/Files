@@ -158,14 +158,43 @@ fn the_cache_makes_no_pictures_of_its_own_pictures() {
 
 #[test]
 fn only_so_many_at_a_time() {
-    let turns = Turns { free: Mutex::new(1), left: Condvar::new() };
-    let first = turns.take(&Cancel::default()).unwrap();
+    let turns = Turns::new(3);
+    let first = turns.take(1, &Cancel::default()).unwrap();
     let cancel = Cancel::default();
     std::thread::scope(|scope| {
-        let second = scope.spawn(|| turns.take(&cancel).is_ok());
+        let second = scope.spawn(|| turns.take(3, &cancel).is_ok());
         cancel.cancel();
         assert!(!second.join().unwrap());
     });
-    drop(first);
-    assert!(turns.take(&Cancel::default()).is_ok());
+    let given_up = Cancel::default();
+    given_up.cancel();
+    assert!(turns.take(1, &given_up).is_err(), "also where there is room");
+    let large = turns.take(2, &Cancel::default()).unwrap();
+    assert_eq!(*turns.free.lock().unwrap(), 0);
+    drop((first, large));
+    // more than there are is all of them, and all come back
+    for _ in 0..2 {
+        assert_eq!(turns.take(100, &Cancel::default()).unwrap().1, 3);
+    }
+}
+
+#[test]
+fn a_large_picture_takes_the_turns_of_several() {
+    let folder = Folder::new();
+    let header = |w: u32, h: u32| {
+        let mut png = b"\x89PNG\r\n\x1a\n\0\0\0\x0dIHDR".to_vec();
+        png.extend([w.to_be_bytes(), h.to_be_bytes()].concat());
+        png.extend([8, 2, 0, 0, 0, 0, 0, 0, 0]);
+        png.extend(b"\0\0\0\0IDAT");
+        png
+    };
+    let turns = |w, h| {
+        let file = folder.0.join("a.png");
+        std::fs::write(&file, header(w, h)).unwrap();
+        turns_for(&file, Kind::Picture(Format::Png))
+    };
+    assert_eq!((turns(6000, 4000), turns(12000, 9000), turns(u32::MAX, 1)), (1, 4, 135));
+    let film = folder.0.join("a.mp4");
+    std::fs::write(&film, b"").unwrap();
+    assert_eq!(turns_for(&film, Kind::Video(Format::Mp4)), 2);
 }
