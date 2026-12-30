@@ -28,13 +28,16 @@ const FIRST: Duration = Duration::from_millis(12);
 const GAP: Duration = Duration::from_millis(100);
 /// Changes seldom come alone: a rename is two of them, an editor's save is more.
 const MOMENT: Duration = Duration::from_millis(5);
+/// How often a folder that is not there is looked for.
+const PROBE: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug)]
 pub enum State {
     /// More is coming: names, or what the disk says of them.
     Reading,
     Ready,
-    /// It was moved, deleted or its drive taken away. The rows are the last ones seen.
+    /// It was moved, deleted or its drive taken away. The rows are the last ones seen; when a
+    /// folder is at its place again, its rows come by themselves.
     Gone,
     /// It can't be opened, for the reason given; when it can be again, the rows come by themselves
     /// as long as changes are heard of (`live`), else after a refresh.
@@ -154,6 +157,8 @@ enum Letter {
     /// With the number of the reading whose watch saw it.
     Change(u32, Change),
     Changed(Changed),
+    /// Whether a folder that was gone can be opened.
+    Probed(bool),
 }
 
 impl Folder {
@@ -412,7 +417,7 @@ struct Model {
     number: u32,
     /// The folder left its place since this reading began.
     left: bool,
-    again: Option<HashMap<Vec<u8>, (Kind, bool)>>,
+    again: Option<HashMap<Vec<u8>, (Kind, bool, u64)>>,
     read_again: bool,
     round: Option<Arc<Round>>,
     in_view: Range<usize>,
@@ -430,6 +435,9 @@ struct Model {
     news: bool,
     urgent: bool,
     next: Instant,
+    /// A thread is looking whether the folder is there again, and when the next may.
+    probing: bool,
+    probe_at: Instant,
 }
 
 impl Model {
@@ -464,6 +472,8 @@ impl Model {
             news: false,
             urgent: false,
             next: Instant::now() + FIRST,
+            probing: false,
+            probe_at: Instant::now(),
         }
     }
 
@@ -472,7 +482,18 @@ impl Model {
         if self.news && self.urgent {
             return Some(Instant::now());
         }
-        if self.news { Some(self.next) } else { self.next_look() }
+        let other = if self.news { Some(self.next) } else { self.next_look() };
+        [other, self.next_probe()].into_iter().flatten().min()
+    }
+
+    /// When the folder is looked for again, if it is not there.
+    fn next_probe(&self) -> Option<Instant> {
+        let away = match &self.state {
+            State::Gone => true,
+            State::Failed(error) => error.kind() == io::ErrorKind::NotFound,
+            State::Reading | State::Ready => false,
+        };
+        (away && !self.reading && !self.probing).then_some(self.probe_at)
     }
 
     /// When the changed names are looked at, if they can be.
@@ -493,7 +514,16 @@ impl Model {
                 shared.post(Letter::Changed(changed));
             });
         }
-        if self.news {
+        if self.next_probe().is_some_and(|at| at <= Instant::now()) {
+            (self.probing, self.probe_at) = (true, Instant::now() + PROBE);
+            let shared = shared.clone();
+            // a dead drive may never answer: then this thread waits, and nothing else does
+            thread::spawn(move || {
+                let there = open_folder(&shared.path).is_ok();
+                shared.post(Letter::Probed(there));
+            });
+        }
+        if self.news && (self.urgent || self.next <= Instant::now()) {
             self.show(shared);
         }
     }
@@ -539,6 +569,12 @@ impl Model {
                 }
             }
             Letter::Change(reading, change) => self.note(reading, change, shared),
+            Letter::Probed(there) => {
+                self.probing = false;
+                if there && !self.reading {
+                    self.start_again(shared);
+                }
+            }
             Letter::Changed(changed) => {
                 self.looking = false;
                 self.apply(changed, shared);
@@ -590,7 +626,8 @@ impl Model {
 
     fn add_names(&mut self, names: &Names) {
         if let Some(again) = &mut self.again {
-            again.extend(names.iter().map(|(name, kind, link)| (name.to_vec(), (kind, link))));
+            let all = names.iter().zip(names.inodes());
+            again.extend(all.map(|((name, kind, link), &ino)| (name.to_vec(), (kind, link, ino))));
             return;
         }
         for (name, kind, link) in names.iter() {
@@ -607,8 +644,8 @@ impl Model {
                 .live()
                 .filter(|&slot| again.remove(self.entries.name(slot)).is_none())
                 .collect();
-            left.into_iter().for_each(|slot| self.entries.remove(slot));
-            for (name, (kind, link)) in again {
+            self.renamed_unheard(&dir, left, &mut again);
+            for (name, (kind, link, _)) in again {
                 self.add(&name, kind, link);
             }
             self.unsorted = true;
@@ -628,6 +665,40 @@ impl Model {
         self.look_first();
         (self.news, self.urgent) = (true, true);
         shared.look_at_all(dir, round);
+    }
+
+    /// Of the entries whose names are no more, those that are under a new name stay what they
+    /// were, and the others go: a reading may come before the word of a rename.
+    fn renamed_unheard(
+        &mut self,
+        dir: &OwnedFd,
+        left: Vec<u32>,
+        new: &mut HashMap<Vec<u8>, (Kind, bool, u64)>,
+    ) {
+        let by_inode: HashMap<u64, Vec<u8>> = match left.is_empty() {
+            true => HashMap::new(),
+            false => new.iter().map(|(name, &(.., ino))| (ino, name.clone())).collect(),
+        };
+        for slot in left {
+            let was = self.entries.get(slot).facts.copied();
+            let name =
+                was.and_then(|was| by_inode.get(&was.inode).filter(|n| new.contains_key(*n)));
+            // a number is soon given to a new file: its size and time say it is the same one
+            let same = name.filter(|name| {
+                let now = look_at(dir.as_fd(), name).and_then(|seen| seen.facts);
+                now.zip(was)
+                    .is_some_and(|(now, was)| (now.size, now.modified) == (was.size, was.modified))
+            });
+            match same {
+                Some(name) => {
+                    new.remove(name);
+                    self.entries.rename(slot, name);
+                    self.keys.set(slot, name);
+                    self.misplaced.insert(slot);
+                }
+                None => self.entries.remove(slot),
+            }
+        }
     }
 
     fn learn(&mut self, seen: Vec<(Id, Option<Seen>)>) {
@@ -1142,6 +1213,53 @@ mod tests {
         model.take(Letter::NamesDone(open_folder(&place)), &shared);
         model.take(Letter::SeenAll, &shared);
         assert!(matches!(model.state, State::Ready));
+    }
+
+    #[test]
+    fn a_reading_before_the_word_of_a_rename_keeps_the_entry() {
+        let place = place("renamed-unheard");
+        fs::write(place.join("a"), "abc").unwrap();
+        let (shared, mut model) = unread(&place);
+        let read_again = |model: &mut Model| {
+            (model.again, model.reading) = (Some(HashMap::new()), true);
+            let dir = open_folder(&place).unwrap();
+            read_names(&dir, |names| {
+                model.add_names(&names);
+                true
+            })
+            .unwrap();
+            model.take(Letter::NamesDone(Ok(dir)), &shared);
+        };
+        let slot = model.add(b"a", Kind::File, false);
+        let dir = open_folder(&place).unwrap();
+        model.learn_now(slot, look_at(dir.as_fd(), b"a").unwrap());
+        let id = model.entries.get(slot).id;
+
+        fs::rename(place.join("a"), place.join("b")).unwrap();
+        read_again(&mut model);
+        assert_eq!((model.entries.slot(id), model.entries.name(slot)), (Some(slot), &b"b"[..]));
+
+        // another file, though it may well have been given the same number
+        fs::remove_file(place.join("b")).unwrap();
+        fs::write(place.join("c"), "longer").unwrap();
+        read_again(&mut model);
+        assert_eq!(model.entries.slot(id), None);
+    }
+
+    #[test]
+    fn a_folder_that_is_there_again_comes_back_by_itself() {
+        let place = place("comes-back");
+        let at = place.join("f");
+        fs::create_dir(&at).unwrap();
+        fs::write(at.join("a"), "").unwrap();
+        let (send, news) = channel();
+        let _folder = Folder::open(&at, Look::default(), move |shown| _ = send.send(shown));
+        until(&news, "a");
+        fs::rename(&at, place.join("away")).unwrap();
+        while !matches!(news.recv_timeout(Duration::from_secs(10)).unwrap().state, State::Gone) {}
+        fs::create_dir(&at).unwrap();
+        fs::write(at.join("b"), "").unwrap();
+        until(&news, "b");
     }
 
     #[test]

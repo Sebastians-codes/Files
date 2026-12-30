@@ -817,6 +817,10 @@ impl Files {
             if found.is_none() && matches!(shown.state, State::Reading) {
                 said += " · reading…";
             }
+            // the rows stay as they were last seen, so nothing else would tell
+            if found.is_none() && matches!(shown.state, State::Gone) {
+                said += " · this folder is gone, and comes back when it is there again";
+            }
             if shown.filtered > 0 {
                 said += &format!(" · “{}” leaves out {}", listing.look.filter, shown.filtered);
             }

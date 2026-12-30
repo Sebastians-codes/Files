@@ -148,6 +148,8 @@ struct State {
 
 struct Dir {
     name: Box<[u8]>,
+    /// Which folder of that name it is; another one in its place is read anew.
+    inode: u64,
     /// The folder it is in; the first is its own.
     up: u32,
     state: FolderState,
@@ -174,6 +176,7 @@ impl Dir {
     fn new(name: &[u8], up: u32) -> Self {
         Self {
             name: name.into(),
+            inode: 0,
             up,
             state: FolderState::Waiting,
             owed: false,
@@ -471,11 +474,16 @@ impl State {
             known.into_iter().map(|dir| (self.dirs[dir as usize].name.clone(), dir)).collect();
         let (mut below, mut missed) = (Vec::with_capacity(folders.len()), Vec::new());
         let first = self.dirs.len() as u32;
-        for name in folders {
-            let old = known.remove(&name);
+        for (name, inode) in folders {
+            // one that is not the folder it was stays among those to be let go
+            let old = match known.get(&name) {
+                Some(&old) if self.dirs[old as usize].inode == inode => known.remove(&name),
+                _ => None,
+            };
             missed.extend(old.filter(|&old| self.dirs[old as usize].missed));
             below.push(old.unwrap_or_else(|| {
-                self.dirs.push(Dir { owed: true, queued: true, left: 1, ..Dir::new(&name, dir) });
+                let new = Dir { owed: true, queued: true, left: 1, inode, ..Dir::new(&name, dir) };
+                self.dirs.push(new);
                 self.dirs.len() as u32 - 1
             }));
         }
@@ -655,7 +663,7 @@ struct Read {
     state: FolderState,
     /// Without the files that have several names.
     own: Size,
-    folders: Vec<Box<[u8]>>,
+    folders: Vec<(Box<[u8]>, u64)>,
     files: Files,
     linked: Vec<Name>,
 }
@@ -693,13 +701,15 @@ impl Read {
             return Self { state: FolderState::Unreadable, ..read };
         };
         let names = read_names(&dir, |names| {
-            for (name, kind, _) in names.iter() {
+            for ((name, kind, _), &inode) in names.iter().zip(names.inodes()) {
                 if kind == Kind::Folder {
-                    read.folders.push(name.into());
+                    read.folders.push((name.into(), inode));
                     continue;
                 }
                 match look(dir.as_fd(), OsStr::from_bytes(name), AtFlags::SYMLINK_NOFOLLOW) {
-                    Ok(stat) if is(&stat, FileType::Directory) => read.folders.push(name.into()),
+                    Ok(stat) if is(&stat, FileType::Directory) => {
+                        read.folders.push((name.into(), inode));
+                    }
                     Ok(stat) => read.add(name, &stat, keep_files),
                     Err(Errno::NOENT) => {}
                     Err(_) => {
@@ -760,12 +770,14 @@ fn disk(stat: &Statx) -> u64 {
 
 #[cfg(test)]
 mod tests {
+    use std::fs;
+
     use super::*;
 
     #[test]
     fn a_folder_that_went_and_came_back_is_read_again() {
         let folder = |names: &[&str]| Read {
-            folders: names.iter().map(|name| name.as_bytes().into()).collect(),
+            folders: names.iter().map(|name| (name.as_bytes().into(), 0)).collect(),
             ..Read::nothing(FolderState::Read)
         };
         let mut state = State::new();
@@ -794,6 +806,29 @@ mod tests {
             state.learn(dir, read);
         }
         assert_eq!((state.dirs[1].state, state.progress().size.folders), (FolderState::Gone, 1));
+    }
+
+    #[test]
+    fn another_folder_of_the_same_name_is_read_anew() {
+        let place = super::super::place("count-replaced");
+        let root = place.join("root");
+        fs::create_dir_all(root.join("d")).unwrap();
+        fs::write(root.join("d/a"), "1").unwrap();
+        let count = Count::folders(&root, |_| {});
+        let bytes = || {
+            let until = Instant::now() + Duration::from_secs(5);
+            while !count.look().progress().is_done() {
+                assert!(Instant::now() < until, "nobody reads it");
+                thread::sleep(Duration::from_millis(1));
+            }
+            count.look().folder(Counted::ROOT).size.bytes
+        };
+        assert_eq!(bytes(), 1);
+        fs::rename(root.join("d"), place.join("away")).unwrap();
+        fs::create_dir(root.join("d")).unwrap();
+        fs::write(root.join("d/b"), "12345").unwrap();
+        count.again(&root);
+        assert_eq!(bytes(), 5);
     }
 
     #[test]
