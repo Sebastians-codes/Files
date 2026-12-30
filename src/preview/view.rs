@@ -54,6 +54,7 @@ const READING: u32 = 3;
 const LEAVING: u32 = 4;
 const FADING: u32 = 5;
 const WHEELED: u32 = 6;
+const RESTED: u32 = 7;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -154,6 +155,8 @@ pub struct Preview {
     fading: Option<AnimId>,
     /// Runs since the wheel went on to another file.
     wheeled: Option<AnimId>,
+    /// Runs while the pointer has only just come to a sign of the bar.
+    rests: Option<AnimId>,
     /// Where in a file it begins to play.
     begins: Option<(PathBuf, f64)>,
 }
@@ -251,6 +254,7 @@ impl Preview {
             leaves: None,
             fading: None,
             wheeled: None,
+            rests: None,
             begins: None,
         }
     }
@@ -892,6 +896,10 @@ where
     }
 
     fn hover_item(&self, cx: &View<'_, A>, x: i32, y: i32) -> Option<u64> {
+        if self.viewer {
+            // the library's lies on the bar: what a sign is for stands over it instead
+            return None;
+        }
         let rect = cx.rect();
         self.hint(Point::new(x - rect.x, y - rect.y)).map(|(does, _)| does as u64)
     }
@@ -997,6 +1005,11 @@ where
             }
             LEAVING => self.leave(cx),
             WHEELED => self.wheeled = None,
+            RESTED => {
+                self.rests = None;
+                self.tell();
+                cx.ui.repaint();
+            }
             READING => {
                 self.waited();
                 self.need_words(cx);

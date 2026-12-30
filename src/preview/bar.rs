@@ -313,7 +313,10 @@ impl Brush<'_, '_> {
         let mask = signs::mask(sign, side.clamp(1, 256) as u16);
         let at = [(area.w * cell.w - side) / 2, (area.h * cell.h - side) / 2];
         let at = at.map(|pixels| pixels.max(0) as i16);
-        let mask = Shape::mask(area, Says::Written(0), mask, at, cell);
+        let mut mask = Shape::mask(area, Says::Written(0), mask, at, cell);
+        // what covers a part of the rows around the characters, as a tooltip does, cuts the sign
+        // and doesn't take it away
+        mask.mask.cells = Rect { y: area.y + area.h / 2, h: 1, ..area };
         self.canvas.shape(Shape { fill: ink, ..mask });
     }
 

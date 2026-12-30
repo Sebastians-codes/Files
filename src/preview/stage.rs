@@ -94,6 +94,8 @@ pub struct Stage {
     pub(super) placed: Placed,
     /// What of the bar is under the pointer, and where that is.
     over: Option<(Does, Point, i32)>,
+    /// What the sign is for that the pointer rests on.
+    pub tip: Option<(Does, &'static str)>,
     held: Option<Held>,
 }
 
@@ -150,6 +152,7 @@ impl Stage {
             light: 1.0,
             placed: Placed::default(),
             over: None,
+            tip: None,
             held: None,
         }
     }
@@ -284,7 +287,11 @@ impl Stage {
         let bar = if plan.is_empty() {
             Rect::default()
         } else {
-            let y = of.bottom() - plan.tall - 1;
+            let mut y = of.bottom() - plan.tall - 1;
+            // never half on the picture, half off it
+            if (y + 1..y + plan.tall + 1).contains(&picture.bottom()) {
+                y = picture.bottom() - plan.tall - 1;
+            }
             Rect::new(of.x + (of.w - plan.wide) / 2, y, plan.wide, plan.tall)
         };
         let frame = match () {
@@ -366,16 +373,25 @@ impl Stage {
         }
     }
 
-    /// The time at the pointer, and the cells it takes above the line.
+    /// The time at the pointer or what the sign there is for, and the cells that takes above
+    /// the bar.
     fn bubble(&self, placed: &Placed, set: &Setting) -> Option<(Rect, String)> {
-        let (Does::Line, at, px) = self.over? else { return None };
-        let line = placed.plan.cells(Does::Line, placed.bar)?;
-        let part = bar::along(line, at, px, set.cell);
-        let time = clock(self.length()? * part);
-        let wide = time.len() as i32 + 2;
-        let x = line.x + (part * f64::from(line.w)) as i32 - wide / 2;
-        let x = x.clamp(placed.bar.x + 1, (placed.bar.right() - 1 - wide).max(placed.bar.x + 1));
-        Some((Rect::new(x, placed.bar.y - 2, wide, 1), time))
+        let (does, at, px) = self.over?;
+        let cells = placed.plan.cells(does, placed.bar)?;
+        let (middle, says) = if does == Does::Line {
+            let part = bar::along(cells, at, px, set.cell);
+            (cells.x + (part * f64::from(cells.w)) as i32, clock(self.length()? * part))
+        } else {
+            let (_, says) = self.tip.filter(|(of, _)| *of == does)?;
+            (cells.x + cells.w / 2, says.to_owned())
+        };
+        let wide = qxtui::render::width::of_text(&says) + 2;
+        let last = placed.bar.right() - 1 - wide;
+        if last <= placed.bar.x {
+            return None;
+        }
+        let x = (middle - wide / 2).clamp(placed.bar.x + 1, last);
+        Some((Rect::new(x, placed.bar.y - 2, wide, 1), says))
     }
 
     // ---- painting --------------------------------------------------------------------------
@@ -445,8 +461,8 @@ impl Stage {
             _ => self.pointed(),
         };
         brush.bar(plan, *bar, &shows, Way { over, whole: set.whole });
-        if let Some((at, time)) = self.bubble(&self.placed, set) {
-            brush.write(at.x + 1, at.y, &time, tones.text);
+        if let Some((at, says)) = self.bubble(&self.placed, set) {
+            brush.write(at.x + 1, at.y, &says, tones.text);
         }
     }
 
@@ -533,7 +549,8 @@ impl Stage {
             Some(_) => return self.drag(at, px, set),
             None => {}
         }
-        let over = self.at(at).map(|does| (does, at, px));
+        // of a bar that has faded away too: the pointer brings it back
+        let over = self.placed.plan.at(self.placed.bar, at.x, at.y).map(|does| (does, at, px));
         if std::mem::replace(&mut self.over, over) == over {
             Pointed::Nothing
         } else {
@@ -543,7 +560,7 @@ impl Stage {
 
     /// The pointer went elsewhere.
     pub fn left(&mut self) {
-        self.over = None;
+        (self.over, self.tip) = (None, None);
     }
 
     /// The line or the volume follows the pointer.

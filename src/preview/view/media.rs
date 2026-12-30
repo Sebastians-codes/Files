@@ -17,6 +17,8 @@ use super::*;
 
 /// The bar goes this long after the last key or movement, and takes this long for it.
 const LEAVES: Duration = Duration::from_millis(2000);
+/// How long the pointer stands on a sign before it is told what that is for.
+const RESTS: Duration = Duration::from_millis(500);
 const FADE: Duration = Duration::from_millis(300);
 /// How far a key or a sign goes in something that plays, in seconds.
 const LEAP: f64 = 10.0;
@@ -555,6 +557,7 @@ impl Preview {
                 true
             }
         };
+        self.rest(cx);
         self.keep_time(cx);
         self.wake(cx);
         used || was < 1.0
@@ -680,29 +683,55 @@ impl Preview {
         }
     }
 
+    /// Once the pointer rests on a sign it is told what that is for; at once if it has just been
+    /// told of another.
+    fn rest<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if let Some(timer) = self.rests.take() {
+            cx.ui.cancel(timer);
+        }
+        let Content::Media(stage) = &mut self.content else { return };
+        if !self.viewer || stage.pointed().is_none() {
+            stage.tip = None;
+        } else if stage.tip.is_some() {
+            self.tell();
+        } else {
+            self.rests = Some(cx.ui.after(RESTED, RESTS));
+        }
+    }
+
+    pub(super) fn tell(&mut self) {
+        let Content::Media(stage) = &self.content else { return };
+        let tip = stage.pointed().and_then(|does| Some((does, self.says(does)?)));
+        if let Content::Media(stage) = &mut self.content {
+            stage.tip = tip;
+        }
+    }
+
     /// What the sign at a cell of the widget is for, and its key.
     pub(super) fn hint(&self, at: Point) -> Option<(Does, &'static str)> {
         let Content::Media(stage) = &self.content else { return None };
         let does = stage.at(at)?;
-        Some((
-            does,
-            match does {
-                Does::Previous => "The one before  ←",
-                Does::Next => "The next one  →",
-                Does::Back => "10 seconds back  Shift+←",
-                Does::On => "10 seconds on  Shift+→",
-                Does::Toggle if stage.goes() => "Pause  P",
-                Does::Toggle => "Play  P",
-                Does::Sound => "Sound on or off  M,  louder  +,  lower  -",
-                Does::Less => "Smaller  -",
-                Does::Percent => "Whole  0,  its own size  1",
-                Does::More => "Larger  +",
-                Does::Turn => "Turn it  R",
-                Does::Whole if !self.viewer => "Open it over the window  F",
-                Does::Whole if self.whole => "Back to the smaller view  F",
-                Does::Whole => "Fill the window  F",
-                Does::At | Does::Line | Does::Length | Does::Loudness => return None,
-            },
-        ))
+        Some((does, self.says(does)?))
+    }
+
+    fn says(&self, does: Does) -> Option<&'static str> {
+        let Content::Media(stage) = &self.content else { return None };
+        Some(match does {
+            Does::Previous => "The one before  ←",
+            Does::Next => "The next one  →",
+            Does::Back => "10 seconds back  Shift+←",
+            Does::On => "10 seconds on  Shift+→",
+            Does::Toggle if stage.goes() => "Pause  P",
+            Does::Toggle => "Play  P",
+            Does::Sound => "Sound  M   louder  +   lower  -",
+            Does::Less => "Smaller  -",
+            Does::Percent => "Whole  0,  its own size  1",
+            Does::More => "Larger  +",
+            Does::Turn => "Turn it  R",
+            Does::Whole if !self.viewer => "Open it over the window  F",
+            Does::Whole if self.whole => "Back to the smaller view  F",
+            Does::Whole => "Fill the window  F",
+            Does::At | Does::Line | Does::Length | Does::Loudness => return None,
+        })
     }
 }
