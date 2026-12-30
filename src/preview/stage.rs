@@ -1,22 +1,60 @@
-//! How a picture, a video or a sound is laid out, and the bar under what plays.
+//! How a picture, a video or a song is laid out, with the one bar that floats on all of them.
 
 use std::sync::Arc;
 
 use qxtui::core::Picture;
-use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
+use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::ThemeRole;
-use qxtui::render::bar::Bar;
-use qxtui::render::{TextStyle, width};
+use qxtui::render::{Kind as ShapeKind, Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
 use qxtui::terminal::{MouseEvent, MouseKind};
-use qxtui::{Point, Rect, Size};
+use qxtui::{Color, Point, Rect, Size};
 
+use super::bar::{self, Brush, Does, Plan, SMALL, Shows, TALL, Way};
+use super::blend::{Area, Laid};
 use super::kind::Format;
+use super::loupe::{self, Loupe};
 use super::media::{self, Fit, Info, Look};
-use super::play::{Run, Standing};
+use super::play::Run;
+use super::tones::Tones;
+
+mod song;
+
+pub use song::{SQUARE, drawn_cover, finish, pill};
 
 /// A wheel's step changes the volume by this much.
 pub const LOUDER: i32 = 5;
+
+/// What a stage is painted for.
+#[derive(Clone, Copy)]
+pub struct Setting {
+    pub colors: Colors,
+    /// A cell in pixels.
+    pub cell: Size,
+    /// A cell's size where signs can be drawn into the cells.
+    pub masks: Option<Size>,
+    pub tones: Tones,
+    /// What it stands on.
+    pub ground: Color,
+    /// Over the window, not beside a list.
+    pub viewer: bool,
+    /// Nothing but it is in the viewer.
+    pub whole: bool,
+    /// There are others to go to.
+    pub steps: bool,
+    pub volume: i32,
+    pub muted: bool,
+}
+
+/// Where everything is, in the widget's cells.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct Placed {
+    pub picture: Rect,
+    /// The cells its frames have: the picture's, and those of a bar that is wider.
+    pub frame: Rect,
+    pub bar: Rect,
+    pub plan: Plan,
+}
 
 pub struct Stage {
     pub format: Format,
@@ -26,37 +64,64 @@ pub struct Stage {
     pub look: Option<Look>,
     pub info: Option<Info>,
     pub picture: Option<Picture>,
-    /// What the picture was decoded for; `None` for the small one.
+    /// How the picture is placed among its pixels; `None` for the small one.
     pub fit: Option<Fit>,
+    /// What the file's picture was decoded for last.
+    pub made: Option<Fit>,
+    /// What was there before, and where: it stays until there is anything of this one.
+    pub before: Option<(Picture, Rect)>,
     /// The one that moves, until its first frame is there.
     pub coming: Option<(Picture, Fit)>,
     /// What plays, and its number.
     pub run: Option<(u64, Arc<Run>)>,
+    /// A picture in the viewer: what shows it.
+    pub loupe: Option<Arc<Loupe>>,
+    /// Its own size was asked for.
+    pub sharpens: bool,
+    /// Where the pointer went down on it.
+    pub pressed: Option<[f32; 2]>,
+    /// It stands at a frame from its middle, and begins at its beginning.
+    pub poster: bool,
+    /// A song's title in large letters, and the cells it takes.
+    pub lettering: Option<(Picture, Size)>,
+    /// The cells its letters were asked for.
+    pub lettered: Option<Size>,
+    /// The body of a bar that floats on no picture, and what it was made for.
+    pub pill: Option<(Picture, (Size, Color))>,
+    /// How much of the bar is there: it fades away while nobody needs it.
+    pub light: f32,
     /// What was painted last, for the pointer.
-    pub(super) line: Rect,
-    button: Rect,
-    volume: Rect,
-    image: Rect,
-    /// The line is held; whether it goes on playing once it is let go.
-    held: Option<bool>,
+    pub(super) placed: Placed,
+    /// What of the bar is under the pointer, and where that is.
+    over: Option<(Does, Point, i32)>,
+    held: Option<Held>,
+}
+
+/// What the pointer holds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Held {
+    /// The line; whether it goes on playing once that is let go.
+    Line(bool),
+    Loudness,
+    /// The picture, last at this place in pixels.
+    Picture([f32; 2]),
 }
 
 impl Drop for Stage {
     fn drop(&mut self) {
-        if let Some((_, run)) = &self.run {
-            run.stop();
-        }
+        self.end();
     }
 }
 
 /// What the pointer asks for.
-#[derive(Debug, PartialEq, Eq)]
+#[derive(Debug, PartialEq)]
 pub enum Pointed {
     /// Nothing more than was done already.
     Done,
-    Toggle,
-    Mute,
-    /// By so much of 100.
+    Does(Does),
+    /// So loud, of 100.
+    Volume(i32),
+    /// Louder by so much of 100.
     Louder(i32),
     /// Nothing of its own was hit.
     Nothing,
@@ -64,7 +129,6 @@ pub enum Pointed {
 
 impl Stage {
     pub fn new(format: Format, look: Option<Look>, picture: Option<Picture>) -> Self {
-        let nowhere = Rect::default();
         Self {
             format,
             top: false,
@@ -72,13 +136,31 @@ impl Stage {
             info: None,
             picture,
             fit: None,
+            made: None,
+            before: None,
             coming: None,
             run: None,
-            line: nowhere,
-            button: nowhere,
-            volume: nowhere,
-            image: nowhere,
+            loupe: None,
+            sharpens: false,
+            pressed: None,
+            poster: false,
+            lettering: None,
+            lettered: None,
+            pill: None,
+            light: 1.0,
+            placed: Placed::default(),
+            over: None,
             held: None,
+        }
+    }
+
+    /// Stops what plays and what draws.
+    pub fn end(&mut self) {
+        if let Some((_, run)) = self.run.take() {
+            run.stop();
+        }
+        if let Some(loupe) = self.loupe.take() {
+            loupe.stop();
         }
     }
 
@@ -97,12 +179,23 @@ impl Stage {
         self.moving().is_some() || self.info.as_ref().is_some_and(|info| info.sound)
     }
 
-    /// Whether it has the bar: a GIF goes round by itself, and a line for that is only unrest.
-    pub fn has_bar(&self) -> bool {
-        self.format != Format::Gif && self.plays()
+    /// Whether it is one with a line: a GIF goes round by itself, and that would only be unrest.
+    pub fn has_line(&self) -> bool {
+        self.format != Format::Gif && (self.plays() || self.is_heard())
     }
 
-    fn length(&self) -> Option<f64> {
+    /// Whether its kind alone says that it is a song.
+    fn is_heard(&self) -> bool {
+        matches!(self.format, Format::Mp3 | Format::Flac | Format::Wav | Format::Aac)
+    }
+
+    /// Whether it is there to be heard, with a cover at most to look at.
+    pub fn is_song(&self) -> bool {
+        let sounds = self.info.as_ref().map_or(self.is_heard(), |info| info.sound);
+        self.moving().is_none() && sounds
+    }
+
+    pub fn length(&self) -> Option<f64> {
         self.info.as_ref()?.length
     }
 
@@ -114,213 +207,419 @@ impl Stage {
         }
     }
 
+    /// Whether it plays now, also while its line is held for a moment.
+    pub fn goes(&self) -> bool {
+        match self.held {
+            Some(Held::Line(goes)) => goes,
+            _ => self.run().map(Run::standing).is_some_and(|now| !now.paused && !now.over),
+        }
+    }
+
+    pub fn is_held(&self) -> bool {
+        self.held.is_some()
+    }
+
+    /// What of its bar is under the pointer.
+    pub fn pointed(&self) -> Option<Does> {
+        self.over.map(|(does, ..)| does)
+    }
+
+    // ---- where things are ------------------------------------------------------------------
+
+    /// What its bar says, if it has one.
+    fn shows(&self, set: &Setting) -> Option<Shows> {
+        if self.has_line() {
+            let standing = self.run().map(Run::standing);
+            let silent = standing.as_ref().is_some_and(|now| now.silent.is_some());
+            return Some(Shows::Plays {
+                at: standing.filter(|_| !self.poster).map_or(0.0, |now| now.at),
+                whole: self.length().unwrap_or(0.0),
+                paused: !self.goes(),
+                volume: set.volume,
+                muted: set.muted || silent,
+                sound: self.info.as_ref().is_none_or(|info| info.sound),
+            });
+        }
+        if !set.viewer {
+            return None;
+        }
+        if self.moving().is_some() {
+            return Some(Shows::Round { paused: !self.goes() });
+        }
+        Some(Shows::Still { percent: self.loupe.as_ref()?.percent() })
+    }
+
+    /// The bar for something of `room` cells.
+    fn planned(&self, room: Size, set: &Setting) -> Plan {
+        let Some(shows) = self.shows(set) else { return Plan::default() };
+        let tall = if room.w >= 48 && room.h >= 12 { TALL } else { SMALL };
+        if room.h < tall + 4 {
+            return Plan::default();
+        }
+        let louder = matches!(self.pointed(), Some(Does::Sound | Does::Loudness))
+            || self.held == Some(Held::Loudness);
+        Plan::new(&shows, room.w - 2, tall, set.cell, set.steps, louder)
+    }
+
+    /// Where a picture and its bar go in `area`.
+    pub fn place(&self, area: Rect, set: &Setting) -> Placed {
+        let Some(look) = self.look else { return Placed::default() };
+        let fit = media::fit(&look, self.asked(&look, area, set), set.cell, None);
+        let room = if set.viewer { area } else { inner(area) };
+        let x = room.x + (room.w - fit.cells.w) / 2;
+        let y = if self.top { room.y } else { room.y + (room.h - fit.cells.h) / 2 };
+        let picture = Rect::new(x, y, fit.cells.w, fit.cells.h);
+        // over the window it keeps its place whatever is looked at, else it is the picture's
+        let of = if set.viewer { area } else { picture };
+        let plan = self.planned(Size::new(of.w, of.h), set);
+        let bar = if plan.is_empty() {
+            Rect::default()
+        } else {
+            let y = of.bottom() - plan.tall - 1;
+            Rect::new(of.x + (of.w - plan.wide) / 2, y, plan.wide, plan.tall)
+        };
+        let frame = match () {
+            () if self.loupe.is_some() => area,
+            () if bar.is_empty() || self.moving().is_none() => picture,
+            // with the row the time at the pointer is in
+            () => around(picture, Rect { y: bar.y - 2, h: bar.h + 2, ..bar }),
+        };
+        Placed { picture, frame, bar, plan }
+    }
+
+    /// The cells a picture may take of `area`: a small one keeps its size, and the thumbnail
+    /// stands for one that fills it until that is known.
+    fn asked(&self, look: &Look, area: Rect, set: &Setting) -> Size {
+        let room = if set.viewer { Size::new(area.w, area.h) } else { margins(area) };
+        if self.info.is_some() { natural(look, room, set.cell) } else { room }
+    }
+
+    /// How the picture of what stands still is decoded for `area`; the loupe shows it in frames
+    /// of `most` pixels.
+    pub fn still(&self, area: Rect, set: &Setting, most: Size) -> Option<Fit> {
+        if self.is_song() {
+            let look = self.info.as_ref().and_then(|info| info.picture);
+            return self.cover_fit(&look.unwrap_or(SQUARE), area, set);
+        }
+        let look = self.info.as_ref()?.picture.filter(|look| look.rate.is_none())?;
+        if !set.viewer {
+            return Some(media::fit(&look, self.asked(&look, area, set), set.cell, None));
+        }
+        let (room, fit) = closer(area, set, most);
+        let size = loupe::fitted([look.width as f32, look.height as f32], room);
+        Some(Fit { pixels: size, image: size, ..fit })
+    }
+
+    /// How the frames of what moves are made for `area`: at most `most` pixels.
+    pub fn framed(&self, area: Rect, set: &Setting, most: Option<Size>) -> Option<Fit> {
+        let look = self.look?;
+        let fit = media::fit(&look, self.asked(&look, area, set), set.cell, most);
+        let Placed { picture, frame, .. } = self.place(area, set);
+        if frame == picture || frame.is_empty() {
+            return Some(fit);
+        }
+        let along = |cells: i32, pixels: i32, of: i32| {
+            (f64::from(cells) * f64::from(pixels) / f64::from(of.max(1))).round() as i32
+        };
+        let wide = |cells: i32| along(cells, fit.pixels.w, fit.cells.w);
+        let high = |cells: i32| along(cells, fit.pixels.h, fit.cells.h);
+        Some(Fit {
+            cells: Size::new(frame.w, frame.h),
+            pixels: Size::new(wide(frame.w), high(frame.h)),
+            image: fit.image,
+            at: Point::new(
+                fit.at.x + wide(picture.x - frame.x),
+                fit.at.y + high(picture.y - frame.y),
+            ),
+        })
+    }
+
+    /// What is painted into its frames, which are made as `fit` says.
+    pub fn laid(&self, placed: &Placed, fit: &Fit, set: &Setting) -> Laid {
+        let (frame, of) = (placed.frame, fit.pixels);
+        if frame.is_empty() {
+            return Laid::default();
+        }
+        let at = [fit.at.x as f32, fit.at.y as f32];
+        let picture =
+            [at[0], at[1], at[0] + fit.image.w as f32, at[1] + fit.image.h as f32];
+        let scale = of.w as f32 / (frame.w * set.cell.w.max(1)) as f32;
+        let round = if set.viewer { 14.0 } else { 8.0 };
+        let alpha = (self.light * 2.0).min(1.0);
+        let bubble = self.bubble(placed, set).filter(|_| self.light > 0.5);
+        Laid {
+            of,
+            picture,
+            radius: round * scale,
+            bar: (!placed.bar.is_empty() && alpha > 0.0)
+                .then(|| (within(placed.bar, frame, of), alpha)),
+            bubble: bubble.map(|(at, _)| within(at, frame, of)),
+            body: set.tones.body,
+        }
+    }
+
+    /// The time at the pointer, and the cells it takes above the line.
+    fn bubble(&self, placed: &Placed, set: &Setting) -> Option<(Rect, String)> {
+        let (Does::Line, at, px) = self.over? else { return None };
+        let line = placed.plan.cells(Does::Line, placed.bar)?;
+        let part = bar::along(line, at, px, set.cell);
+        let time = clock(self.length()? * part);
+        let wide = time.len() as i32 + 2;
+        let x = line.x + (part * f64::from(line.w)) as i32 - wide / 2;
+        let x = x.clamp(placed.bar.x + 1, (placed.bar.right() - 1 - wide).max(placed.bar.x + 1));
+        Some((Rect::new(x, placed.bar.y - 2, wide, 1), time))
+    }
+
     // ---- painting --------------------------------------------------------------------------
 
-    /// Paints it into `area`. `cell` is a cell's size in pixels.
-    pub fn paint(&mut self, canvas: &mut Canvas<'_>, area: Rect, colors: Colors, cell: Size) {
-        self.image = Rect::default();
-        let bg = canvas.color(ThemeRole::PanelBg);
+    /// Paints it into `area`.
+    pub fn paint(&mut self, canvas: &mut Canvas<'_>, area: Rect, set: &Setting) {
+        self.placed = Placed::default();
         if self.is_song() {
-            let details = self.info.as_ref().map(|info| info.details.clone());
-            return self.paint_song(canvas, area, &details.unwrap_or_default(), colors, cell);
+            return self.paint_song(canvas, area, set);
         }
-        if colors == Colors::None {
-            let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
+        let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg: set.ground, bold: false };
+        if set.colors == Colors::None {
             canvas.text_centered(area.y + area.h / 2, "This terminal can't show pictures", dim);
             return;
         }
-        // right under the name and details, whatever room is left below
-        let room = margins(area);
-        let high = self.look.map_or(area.h, |look| self.takes(&look, room, cell).h.min(area.h));
-        self.paint_picture(canvas, Rect { h: high, ..area }, room, cell);
-    }
-
-    /// The cells the picture takes in `room`.
-    fn takes(&self, look: &Look, room: Size, cell: Size) -> Size {
-        // the small one stands for one that fills the room, until its size is known
-        let room = if self.fit.is_some() { natural(look, room, cell) } else { room };
-        media::fit(look, room, cell, None).cells
-    }
-
-    fn paint_picture(&mut self, canvas: &mut Canvas<'_>, area: Rect, room: Size, cell: Size) {
-        let Some((look, picture)) = self.look.zip(self.picture.as_ref()) else { return };
-        let cells = self.takes(&look, room, cell);
-        let x = area.x + (area.w - cells.w) / 2;
-        let y = if self.top { area.y } else { area.y + (area.h - cells.h) / 2 };
-        self.image = Rect::new(x, y, cells.w, cells.h);
-        let bg = canvas.color(ThemeRole::PanelBg);
-        canvas.picture(self.image, picture.id(), area, bg);
-    }
-
-    /// Whether it is there to be heard, with a cover at most to look at.
-    pub fn is_song(&self) -> bool {
-        self.moving().is_none() && self.info.as_ref().is_some_and(|info| info.sound)
-    }
-
-    /// A song: its cover, and beside or under it what is known of it.
-    fn paint_song(
-        &mut self,
-        canvas: &mut Canvas<'_>,
-        area: Rect,
-        details: &[(&'static str, String)],
-        colors: Colors,
-        cell: Size,
-    ) {
-        let bg = canvas.color(ThemeRole::PanelBg);
-        let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
-        let text = TextStyle { fg: canvas.color(ThemeRole::Text), ..dim };
-        let names = details.iter().map(|(name, _)| width::of_text(name)).max().unwrap_or(0) + 2;
-        let values = details.iter().map(|(_, value)| width::of_text(value)).max().unwrap_or(0);
-        let rows = details.len() as i32;
-        let wide = (names + values).min(area.w - 2);
-        let has_cover = colors != Colors::None && self.picture.is_some();
-        // beside the words or above them, wherever it gets larger
-        let room = Size::new(area.w - wide - 6, margins(area).h);
-        let above = area.h - rows - 1;
-        let side = |w: i32, h: i32| (w * cell.w.max(1)).min(h * cell.h.max(1));
-        let beside = room.w >= 16 && side(room.w, room.h) >= side(area.w, above);
-        let table = if has_cover && beside {
-            // both together in the middle
-            let cover = self.look.map_or(0, |look| self.takes(&look, room, cell).w);
-            let left = area.x + (area.w - cover - 4 - wide) / 2;
-            self.paint_picture(canvas, Rect { x: left, w: cover, ..area }, room, cell);
-            Rect::new(left + cover + 4, area.y + ((area.h - rows) / 2).max(0), wide, rows)
-        } else {
-            let mut y = area.y + ((area.h - rows) / 2).max(0);
-            if has_cover && above >= 6 {
-                let cover = Rect { h: above, ..area };
-                self.paint_picture(canvas, cover, margins(cover), cell);
-                y = if self.image.is_empty() { cover.bottom() } else { self.image.bottom() } + 1;
-            }
-            // without a cover, a note stands for it where there is a row to spare
-            if !has_cover && y >= area.y + 2 {
-                let accent = canvas.color(ThemeRole::Accent);
-                let at = Rect::new(area.x + area.w / 2 - 1, y - 2, 2, 1);
-                let mark = Part::Mark { sign: Sign::Music, ink: accent, ground: bg };
-                canvas.part(mark, at, PartState::default());
-                canvas.text(at.x, at.y, "♪", TextStyle { fg: accent, ..dim });
-            }
-            Rect::new(area.x + (area.w - wide) / 2, y, wide, rows)
+        let placed = self.place(area, set);
+        if self.picture.is_none()
+            && let Some((picture, at)) = &self.before
+        {
+            return canvas.picture(*at, picture.id(), area, set.ground);
+        }
+        let seen = match &self.loupe {
+            Some(loupe) => outward(loupe.seen(), placed.frame, set.cell),
+            None => placed.picture,
         };
-        for (y, (name, value)) in (table.y..area.bottom()).zip(details) {
-            canvas.text_fit(table.x, y, table.w, name, dim);
-            let bold = *name == "Title";
-            let style = TextStyle { bold, ..text };
-            canvas.text_fit(table.x + names, y, table.w - names, value, style);
+        if set.viewer {
+            shadow(canvas, seen, set);
         }
+        if let Some(picture) = &self.picture {
+            let at = if self.fit.is_some() { placed.frame } else { placed.picture };
+            canvas.picture(at, picture.id(), area, set.ground);
+        }
+        self.placed = placed;
+        // its body is in the frames: until there are any it is a picture of its own
+        if self.fit.is_none()
+            && let (Some((picture, _)), false) = (&self.pill, self.placed.bar.is_empty())
+        {
+            canvas.picture(self.placed.bar, picture.id(), area, set.ground);
+        }
+        self.paint_bar(canvas, set);
     }
 
-    /// The bar in row `y`: a sign to stop and go, the time, a line to go along, how loud it is.
-    pub fn paint_bar(&mut self, canvas: &mut Canvas<'_>, y: i32, volume: i32, muted: bool) {
-        let bg = canvas.color(ThemeRole::PanelBg);
-        let text = TextStyle { fg: canvas.color(ThemeRole::Text), bg, bold: false };
-        let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), ..text };
-        let accent = canvas.color(ThemeRole::Accent);
-        let wide = canvas.width();
-        let standing = self.run().map(Run::standing);
-        let goes = standing.as_ref().is_some_and(|now| !now.paused && !now.over);
-        // while the line is dragged it only stands still for a moment
-        let goes = self.held.unwrap_or(goes);
-
-        self.button = Rect::new(1, y, 3, 1);
-        if goes {
-            canvas.text(2, y, "❚❚", text);
-        } else {
-            let mark = Part::Mark { sign: Sign::Play, ink: accent, ground: bg };
-            canvas.part(mark, Rect::new(2, y, 1, 1), PartState::default());
-            canvas.text(2, y, "▶", TextStyle { fg: accent, ..text });
+    /// What is written on the bar. The cells go when they have become as the bar's body, which
+    /// the picture under them has too: from there on that fades.
+    fn paint_bar(&self, canvas: &mut Canvas<'_>, set: &Setting) {
+        let Some(shows) = self.shows(set).filter(|_| self.light > 0.5) else { return };
+        let Placed { bar, plan, .. } = &self.placed;
+        if bar.is_empty() {
+            return;
         }
-
-        let length = self.length();
-        let at = standing.as_ref().map_or(0.0, |now| now.at);
-        let at = length.map_or(at, |length| at.min(length));
-        let whole = length.map(clock).unwrap_or_default();
-        let at_words = format!("{:>1$}", clock(at), whole.len());
-        let mut left = 5 + canvas.text(5, y, &at_words, text) + 2;
-        let mut right = wide - 1;
-
-        self.volume = Rect::default();
-        let has_sound = self.info.as_ref().is_some_and(|info| info.sound);
-        if has_sound && wide >= 44 {
-            let silent = matches!(&standing, Some(Standing { silent: Some(_), .. }));
-            let words = match (silent, muted) {
-                (true, _) => "no sound".to_owned(),
-                (_, true) => "♪  off".to_owned(),
-                _ => format!("♪ {volume:>3} %"),
-            };
-            right -= canvas.text_right(y, &words, dim, 1);
-            self.volume = Rect::new(right, y, wide - 1 - right, 1);
-            right -= 3;
-        }
-        if length.is_some() && right - left > whole.len() as i32 + 8 {
-            right -= whole.len() as i32;
-            canvas.text(right, y, &whole, dim);
-            right -= 2;
-        }
-        self.line = Rect::default();
-        if let Some(length) = length.filter(|length| *length > 0.0 && right - left >= 6) {
-            left = left.min(right);
-            self.line = Rect::new(left, y, right - left, 1);
-            let empty_fg = canvas.color(ThemeRole::Border);
-            let bar = Bar { fg: accent, empty_fg, fill: '━', empty: '─' };
-            canvas.bar(&bar, left, y, right - left, at / length);
+        let ends = Plan::ends(plan.tall, set.cell);
+        let tones = set.tones.at((self.light - 0.5) * 2.0);
+        let body = tones.body;
+        canvas.fill_rect(Rect { x: bar.x + ends, w: bar.w - 2 * ends, ..*bar }, body);
+        let mut brush = Brush { canvas, masks: set.masks, tones, bg: body };
+        let over = match self.held {
+            Some(Held::Line(_)) => Some(Does::Line),
+            Some(Held::Loudness) => Some(Does::Loudness),
+            _ => self.pointed(),
+        };
+        brush.bar(plan, *bar, &shows, Way { over, whole: set.whole });
+        if let Some((at, time)) = self.bubble(&self.placed, set) {
+            brush.write(at.x + 1, at.y, &time, tones.text);
         }
     }
 
     // ---- the pointer -----------------------------------------------------------------------
 
-    /// A mouse event of the screen; `origin` is the widget's place there and `cell` a cell's
-    /// size in pixels.
-    pub fn mouse(&mut self, event: &MouseEvent, origin: Point, cell: Size) -> Pointed {
+    /// A mouse event of the screen; `origin` is the widget's place there.
+    pub fn mouse(&mut self, event: &MouseEvent, origin: Point, set: &Setting) -> Pointed {
         let at = Point::new(event.x - origin.x, event.y - origin.y);
-        let left = event.button == 0;
+        let px = if event.px >= 0 { event.px - origin.x * set.cell.w } else { -1 };
         match event.kind {
-            MouseKind::Press if left && self.line.contains(at.x, at.y) && self.run().is_some() => {
-                let run = self.run().expect("there is one");
-                let now = run.standing();
-                let goes = !now.paused && !now.over;
-                run.pause(true);
-                self.held = Some(goes);
-                self.drag(event, origin, cell);
-                Pointed::Done
-            }
-            MouseKind::Motion if self.held.is_some() => {
-                self.drag(event, origin, cell);
-                Pointed::Done
-            }
-            MouseKind::Release => {
-                let Some(goes) = self.held.take() else { return Pointed::Nothing };
-                if let Some(run) = self.run() {
-                    run.pause(!goes);
+            MouseKind::Press if event.button == 0 => self.press(event, at, px, set),
+            MouseKind::Motion => self.motion(event, at, px, set),
+            MouseKind::Release => match self.held.take() {
+                Some(Held::Line(goes)) => {
+                    if let Some(run) = self.run() {
+                        run.pause(!goes);
+                    }
+                    Pointed::Done
                 }
-                Pointed::Done
+                Some(_) => Pointed::Done,
+                None => Pointed::Nothing,
+            },
+            MouseKind::WheelUp | MouseKind::WheelDown => {
+                let on_sound = matches!(self.at(at), Some(Does::Sound | Does::Loudness));
+                let up = event.kind == MouseKind::WheelUp;
+                if self.has_line() && (on_sound || !set.viewer) {
+                    Pointed::Louder(if up { LOUDER } else { -LOUDER })
+                } else {
+                    Pointed::Nothing
+                }
             }
-            MouseKind::Press if left && self.volume.contains(at.x, at.y) => Pointed::Mute,
-            MouseKind::Press if left && self.plays() => {
-                let hit = self.button.contains(at.x, at.y) || self.image.contains(at.x, at.y);
-                if hit { Pointed::Toggle } else { Pointed::Nothing }
-            }
-            MouseKind::WheelUp if self.has_bar() => Pointed::Louder(LOUDER),
-            MouseKind::WheelDown if self.has_bar() => Pointed::Louder(-LOUDER),
             _ => Pointed::Nothing,
         }
     }
 
-    fn drag(&self, event: &MouseEvent, origin: Point, cell: Size) {
-        let Some(length) = self.length() else { return };
-        let left = origin.x + self.line.x;
-        let columns = if event.px >= 0 && cell.w > 0 {
-            f64::from(event.px) / f64::from(cell.w) - f64::from(left)
-        } else {
-            f64::from(event.x - left) + 0.5
-        };
-        self.seek(length * (columns / f64::from(self.line.w.max(1))).clamp(0.0, 1.0));
+    /// What of the bar is at a cell.
+    pub fn at(&self, at: Point) -> Option<Does> {
+        self.placed.plan.at(self.placed.bar, at.x, at.y).filter(|_| self.light > 0.0)
     }
+
+    fn press(&mut self, event: &MouseEvent, at: Point, px: i32, set: &Setting) -> Pointed {
+        match self.at(at) {
+            Some(Does::Line) if self.run().is_some() => {
+                let goes = self.goes();
+                self.held = Some(Held::Line(goes));
+                if let Some(run) = self.run() {
+                    run.pause(true);
+                }
+                return self.drag(at, px, set);
+            }
+            Some(Does::Loudness) => {
+                self.held = Some(Held::Loudness);
+                return self.drag(at, px, set);
+            }
+            Some(does) => return Pointed::Does(does),
+            None if self.placed.bar.contains(at.x, at.y) => return Pointed::Done,
+            None => {}
+        }
+        if self.loupe.as_ref().is_some_and(|loupe| loupe.is_cut()) {
+            self.held = Some(Held::Picture(pixel(event, set.cell)));
+            return Pointed::Done;
+        }
+        if self.plays() && self.placed.picture.contains(at.x, at.y) {
+            return Pointed::Does(Does::Toggle);
+        }
+        Pointed::Nothing
+    }
+
+    fn motion(&mut self, event: &MouseEvent, at: Point, px: i32, set: &Setting) -> Pointed {
+        match self.held {
+            Some(Held::Picture(last)) => {
+                let now = pixel(event, set.cell);
+                if let Some(loupe) = &self.loupe {
+                    loupe.drag([now[0] - last[0], now[1] - last[1]]);
+                }
+                self.held = Some(Held::Picture(now));
+                return Pointed::Done;
+            }
+            Some(_) => return self.drag(at, px, set),
+            None => {}
+        }
+        let over = self.at(at).map(|does| (does, at, px));
+        if std::mem::replace(&mut self.over, over) == over { Pointed::Nothing } else { Pointed::Done }
+    }
+
+    /// The pointer went elsewhere.
+    pub fn left(&mut self) {
+        self.over = None;
+    }
+
+    /// The line or the volume follows the pointer.
+    fn drag(&mut self, at: Point, px: i32, set: &Setting) -> Pointed {
+        let does = if self.held == Some(Held::Loudness) { Does::Loudness } else { Does::Line };
+        self.over = Some((does, at, px));
+        let Some(cells) = self.placed.plan.cells(does, self.placed.bar) else {
+            return Pointed::Done;
+        };
+        let part = bar::along(cells, at, px, set.cell);
+        if does == Does::Loudness {
+            return Pointed::Volume((part * 100.0).round() as i32);
+        }
+        if let Some(length) = self.length() {
+            self.seek(length * part);
+        }
+        Pointed::Done
+    }
+
+    /// The pixel of the loupe's frame under the pointer.
+    pub fn spot(&self, event: &MouseEvent, origin: Point, set: &Setting) -> Option<[f32; 2]> {
+        let [x, y] = pixel(event, set.cell);
+        let Rect { x: left, y: top, .. } = self.placed.frame;
+        let from = [(origin.x + left) * set.cell.w, (origin.y + top) * set.cell.h];
+        self.loupe.is_some().then(|| [x - from[0] as f32, y - from[1] as f32])
+    }
+}
+
+/// The room a picture is looked at in, in frames of at most `most` pixels, and those frames.
+pub fn closer(area: Rect, set: &Setting, most: Size) -> (loupe::Room, Fit) {
+    let whole = [(area.w * set.cell.w).max(1) as f32, (area.h * set.cell.h).max(1) as f32];
+    let scale = (most.w as f32 / whole[0]).min(most.h as f32 / whole[1]).clamp(0.01, 1.0);
+    let [wide, high] = whole.map(|side| ((side * scale) as i32).max(1));
+    let size = Size::new(wide, high);
+    // half a cell is all that blocks can tell apart
+    let blocks = [set.cell.w as f32 * scale, set.cell.h as f32 / 2.0 * scale];
+    let grid = if set.colors == Colors::Full { [1.0; 2] } else { blocks };
+    let home = [wide as f32 / 2.0, high as f32 / 2.0];
+    let cells = Size::new(area.w, area.h);
+    let fit = Fit { cells, pixels: size, image: size, at: Point::new(0, 0) };
+    (loupe::Room { size, home, grid, scale }, fit)
+}
+
+/// Where the pointer is on the screen, in pixels.
+fn pixel(event: &MouseEvent, cell: Size) -> [f32; 2] {
+    let along = |pixel: i32, cells: i32, side: i32| {
+        if pixel >= 0 { pixel as f32 } else { (cells as f32 + 0.5) * side as f32 }
+    };
+    [along(event.px, event.x, cell.w), along(event.py, event.y, cell.h)]
+}
+
+/// A soft shadow around the cells of a picture.
+fn shadow(canvas: &mut Canvas<'_>, area: Rect, set: &Setting) {
+    if area.is_empty() || !canvas.has_shapes() {
+        return;
+    }
+    canvas.shape(Shape {
+        kind: ShapeKind::Shadow,
+        area,
+        radius: 56,
+        blur: 24,
+        strength: 200,
+        fill: Color::rgb(0, 0, 0),
+        stands: Some(set.ground),
+        ..Shape::default()
+    });
+}
+
+/// The cells `area`, in pixels of `frame`, takes at least a part of.
+fn outward(area: Area, frame: Rect, cell: Size) -> Rect {
+    let (wide, high) = (cell.w.max(1) as f32, cell.h.max(1) as f32);
+    let (left, top) = ((area[0] / wide).floor() as i32, (area[1] / high).floor() as i32);
+    let (right, bottom) = ((area[2] / wide).ceil() as i32, (area[3] / high).ceil() as i32);
+    Rect::new(frame.x + left, frame.y + top, right - left, bottom - top)
+}
+
+/// Cells within `frame` as pixels of it, when it has `of` of those.
+fn within(cells: Rect, frame: Rect, of: Size) -> Area {
+    let along = |cells: i32, all: i32, pixels: i32| cells as f32 * pixels as f32 / all as f32;
+    let (x, y) = (cells.x - frame.x, cells.y - frame.y);
+    [
+        along(x, frame.w, of.w),
+        along(y, frame.h, of.h),
+        along(x + cells.w, frame.w, of.w),
+        along(y + cells.h, frame.h, of.h),
+    ]
+}
+
+fn around(a: Rect, b: Rect) -> Rect {
+    let (x, y) = (a.x.min(b.x), a.y.min(b.y));
+    Rect::new(x, y, a.right().max(b.right()) - x, a.bottom().max(b.bottom()) - y)
 }
 
 /// The cells a picture may take of `area`.
 pub fn margins(area: Rect) -> Size {
-    Size::new(area.w - 2, area.h - i32::from(area.h > 4))
+    let room = inner(area);
+    Size::new(room.w, room.h)
+}
+
+fn inner(area: Rect) -> Rect {
+    Rect::new(area.x + 1, area.y, area.w - 2, area.h - i32::from(area.h > 4))
 }
 
 /// The cells a picture takes at its own size, at most `room`: blown up it only gets blurred.

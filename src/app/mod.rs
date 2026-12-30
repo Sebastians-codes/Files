@@ -803,7 +803,7 @@ impl Files {
                 self.set_shows(ui, Shows { big: false, ..self.shows });
             }
             PreviewEvent::Close => self.toggle_side(ui),
-            PreviewEvent::Shown(_) => {}
+            PreviewEvent::Shown(_) | PreviewEvent::Whole | PreviewEvent::Light(_) => {}
         }
     }
 

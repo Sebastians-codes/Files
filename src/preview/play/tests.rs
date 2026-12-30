@@ -206,8 +206,12 @@ fn watch(run: &Run, source: &Source, folder: &Path, meanwhile: impl FnOnce(&dyn 
     });
 }
 
-const FIT: Fit =
-    Fit { cells: Size { w: 4, h: 2 }, pixels: Size { w: 32, h: 24 }, image: Size { w: 32, h: 24 } };
+const FIT: Fit = Fit {
+    cells: Size { w: 4, h: 2 },
+    pixels: Size { w: 32, h: 24 },
+    image: Size { w: 32, h: 24 },
+    at: Point { x: 0, y: 0 },
+};
 
 /// Whether the frames on the screen are the clock's, but for a busy moment.
 fn keeps_time(run: &Run, shown: &dyn Fn() -> f64) -> bool {

@@ -45,6 +45,7 @@ impl App for Viewer {
             PreviewEvent::Step(by) => self.step(ui, by),
             PreviewEvent::Close => ui.quit(),
             PreviewEvent::Shown(_) => self.prepare(ui),
+            PreviewEvent::Whole | PreviewEvent::Light(_) => {}
         }
     }
 

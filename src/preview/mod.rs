@@ -6,6 +6,8 @@
 //! jobs of the app's; they are shared with the desktop's other programs.
 
 mod alone;
+mod bar;
+mod blend;
 pub mod code;
 mod contents;
 mod find;
@@ -13,6 +15,7 @@ mod foot;
 mod header;
 pub mod kind;
 mod load;
+mod loupe;
 mod markup;
 pub mod media;
 mod pages;
@@ -20,9 +23,11 @@ mod pdf;
 pub mod play;
 mod prose;
 pub mod scroll;
+mod signs;
 mod stage;
 pub mod text;
 pub mod thumbs;
+mod tones;
 pub mod tool;
 mod view;
 
