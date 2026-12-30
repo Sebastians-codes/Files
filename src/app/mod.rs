@@ -12,8 +12,8 @@ mod model;
 mod open;
 mod paint;
 mod pathbar;
-mod places;
 mod peek;
+mod places;
 mod rename_many;
 mod rows;
 mod settings_page;
@@ -341,7 +341,9 @@ impl Files {
         };
         // the trash shows all that was put in it
         let look = match shelf {
-            true => Look { hidden: true, group: crate::read::Group::None, ..Files::shelf_look(look) },
+            true => {
+                Look { hidden: true, group: crate::read::Group::None, ..Files::shelf_look(look) }
+            }
             false => look,
         };
         (view, look)
@@ -1713,12 +1715,17 @@ pub fn run(start: Start) -> io::Result<()> {
     files.listing_mut().seek(start.select);
     // Shift+click takes a range; a terminal that keeps Shift leaves v and Shift+arrows
     ui.shift_mouse(true);
+    let watch = files.watch_drives(&ui);
     ui.run(&mut files);
+    if let Some(mut watch) = watch {
+        let _ = watch.kill();
+        let _ = watch.wait();
+    }
     Ok(())
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use qxtui::terminal::{MouseEvent, MouseKind};
     use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
@@ -1727,7 +1734,7 @@ mod tests {
     use crate::settings::GridSize;
 
     /// The window on a home of the test's own, with no terminal.
-    fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
+    pub(super) fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
         let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders").join(test);
         let _ = std::fs::remove_dir_all(&at);
         std::fs::create_dir_all(at.join("home/box")).unwrap();
@@ -1750,7 +1757,7 @@ mod tests {
     }
 
     /// Draws frames, which takes in the news, until `done` says so.
-    fn until(ui: &mut Ui<Files>, app: &mut Files, done: impl Fn(&Files) -> bool) {
+    pub(super) fn until(ui: &mut Ui<Files>, app: &mut Files, done: impl Fn(&Files) -> bool) {
         let limit = Instant::now() + Duration::from_secs(5);
         loop {
             ui.frame(app, &mut Vec::new());
@@ -2451,7 +2458,7 @@ mod tests {
     }
 
     /// Draws until the count's news has come in.
-    fn settle(ui: &mut Ui<Files>, app: &mut Files) {
+    pub(super) fn settle(ui: &mut Ui<Files>, app: &mut Files) {
         for _ in 0..50 {
             ui.frame(app, &mut Vec::new());
             std::thread::sleep(Duration::from_millis(5));

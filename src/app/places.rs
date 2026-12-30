@@ -4,9 +4,10 @@
 use std::collections::{HashMap, HashSet};
 use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
+use std::process::Child;
 use std::sync::atomic::AtomicBool;
 use std::sync::mpsc;
-use std::time::SystemTime;
+use std::time::{Duration, SystemTime};
 
 use qxtui::Point;
 use qxtui::core::{ContextMenu, MenuItem, Ui};
@@ -72,6 +73,8 @@ pub enum Act {
     Answer(qxtui::core::Id<Modal<Files>>, mpsc::Sender<Option<String>>, Option<String>),
     Disconnect(PathBuf),
     Shares(Vec<network::Share>),
+    /// Something happened to the disks.
+    DrivesChanged,
 }
 
 fn act(act: Act) -> Msg {
@@ -265,8 +268,8 @@ impl Files {
     pub(super) fn ask_purge(&mut self, ui: &mut Ui<Self>, items: Vec<Trashed>, all: bool) {
         let what = match items.as_slice() {
             [] => return,
-            _ if all => format!("all {} items in the trash", items.len()),
             [one] => format!("“{}”", shown(&one.original)),
+            many if all => format!("all {} items in the trash", many.len()),
             many => format!("{} items", many.len()),
         };
         let modal = ui.open(
@@ -499,6 +502,7 @@ impl Files {
                 let _ = reply.send(answer);
             }
             Act::Disconnect(path) => self.disconnect(ui, path),
+            Act::DrivesChanged => self.load_drives(ui),
             Act::Shares(shares) => {
                 self.shares = shares;
                 self.arrange();
@@ -540,6 +544,13 @@ impl Files {
                 sender.post(act(Act::Drives(volumes)));
             }
         });
+    }
+
+    pub(super) fn watch_drives(&self, ui: &Ui<Self>) -> Option<Child> {
+        let tools = drives::Tools::find(&self.env.desktop);
+        let sender = ui.sender();
+        let quiet = Duration::from_millis(300);
+        drives::watch(&tools, quiet, move || sender.post(act(Act::DrivesChanged)))
     }
 
     fn drives_are(&mut self, ui: &Ui<Self>, volumes: Vec<drives::Volume>) {
@@ -747,3 +758,6 @@ fn ask(ui: &mut Ui<Files>, question: &network::Question, reply: mpsc::Sender<Opt
         ModalEvent::Moved => None,
     });
 }
+
+#[cfg(test)]
+mod tests;

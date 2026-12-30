@@ -4,11 +4,11 @@ use std::path::PathBuf;
 
 use qxtui::Color;
 use qxtui::Rect;
+use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Flags, View, Widget};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
-use qxtui::core::MenuItem;
 
 use super::paint::{ink, row_colors};
 use super::places::Act;
@@ -74,8 +74,8 @@ impl Widget<Files> for Sidebar {
                     canvas.text(1, y, title, ink(theme.dim, theme.panel_bg));
                 }
                 Item::Place { name, path, sign, letter, tint, full, role } => {
-                    let current = *path == cx.app.tab().folder.path()
-                        && !matches!(role, Role::Connect);
+                    let current =
+                        *path == cx.app.tab().folder.path() && !matches!(role, Role::Connect);
                     // a drive that is not mounted has nothing to show yet
                     let away = matches!(role, Role::Drive(v) if v.mounted.is_none());
                     let hover = cx.hovered() && self.hover == Some(at);

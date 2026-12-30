@@ -4,10 +4,12 @@
 
 use super::Dirs;
 use std::ffi::OsString;
-use std::io::{self, Write};
+use std::io::{self, BufRead, BufReader, Write};
 use std::os::unix::ffi::OsStringExt;
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
+use std::sync::mpsc;
+use std::time::Duration;
 
 /// The programs used, each as its words so a test can put its own in front.
 #[derive(Debug, Clone, Default)]
@@ -250,6 +252,37 @@ pub fn users(proc: &Path, mounts: &[PathBuf]) -> Vec<String> {
     }
     names.sort();
     names
+}
+
+/// Calls `changed` whenever the disks change, by this program's doing or another's: once for a
+/// flurry of news, when `quiet` has passed without more. It watches until the program given
+/// back is killed.
+pub fn watch(tools: &Tools, quiet: Duration, changed: impl Fn() + Send + 'static) -> Option<Child> {
+    let udisksctl = tools.udisksctl.as_ref()?;
+    let mut child = Command::new(&udisksctl[0])
+        .args(&udisksctl[1..])
+        .arg("monitor")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let out = BufReader::new(child.stdout.take()?);
+    let (said, news) = mpsc::channel();
+    std::thread::spawn(move || {
+        for _ in out.split(b'\n').map_while(Result::ok) {
+            if said.send(()).is_err() {
+                break;
+            }
+        }
+    });
+    std::thread::spawn(move || {
+        while news.recv().is_ok() {
+            while news.recv_timeout(quiet).is_ok() {}
+            changed();
+        }
+    });
+    Some(child)
 }
 
 /// One line of `lsblk -P`: `KEY="value"` pairs, awkward bytes as `\xHH`.
@@ -505,5 +538,20 @@ mod tests {
         assert!(matches!(e, DriveError::Busy));
         let log = std::fs::read_to_string(f.0.join("log")).unwrap();
         assert!(!log.contains("power-off"));
+    }
+
+    #[test]
+    fn a_flurry_of_news_is_told_once() {
+        let f = Folder::new();
+        let tools = tools(&f, "echo a; echo b; echo c; exec sleep 5");
+        let (told, news) = mpsc::channel();
+        let mut child = watch(&tools, Duration::from_millis(100), move || {
+            let _ = told.send(());
+        })
+        .unwrap();
+        news.recv_timeout(Duration::from_secs(2)).unwrap();
+        assert!(news.recv_timeout(Duration::from_millis(300)).is_err());
+        child.kill().unwrap();
+        child.wait().unwrap();
     }
 }
