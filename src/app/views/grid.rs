@@ -1,6 +1,5 @@
 //! The folder as tiles with small pictures, in the sizes of [`GridSize`].
 
-use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 
@@ -15,6 +14,7 @@ use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
 use super::super::peek::{Look, Wish};
 use super::{Files, Flow, Shape, cut};
+use crate::app::Msg;
 use crate::preview::Edge;
 use crate::read::Entry;
 use crate::settings::{Choice, FolderPictures, GridSize};
@@ -162,7 +162,7 @@ fn folder_at(app: &Files, at: usize) -> Option<(PathBuf, Option<i64>)> {
     Some((path, entry.facts.map(|facts| facts.modified)))
 }
 
-/// Asks what is inside the folders that show, and keeps what those a screen away showed.
+/// Asks what is inside the folders that show.
 fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
     let pixels = pixels(size, cell);
     let wish = Wish {
@@ -175,15 +175,11 @@ fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) 
         app.peeks.forget();
         return;
     }
-    let page = shown.len();
-    let around = shown.start.saturating_sub(page)..shown.end + page;
-    let near: HashSet<PathBuf> =
-        around.filter_map(|at| folder_at(app, at)).map(|folder| folder.0).collect();
     let folders = shown
         .filter_map(|at| folder_at(app, at))
         .filter_map(|(path, time)| Some((path, time?)))
         .collect();
-    app.peeks.want(folders, &near, wish);
+    app.peeks.want(folders, wish);
 }
 
 /// Has the pictures of the folders that show painted, those there are none of yet. A folder
@@ -205,13 +201,29 @@ pub fn draw_folders(
         app.peeks.plain.entry(plain).or_insert_with(|| {
             let (w, h) = (plain.size.w as usize, plain.size.h as usize);
             let image = folder_art::folder(known, &[], 0.0, w, h, tones);
-            ui.picture(Still::pixels(plain.size, Format::Rgba, image.rgba))
+            let still = Still::pixels(plain.size, Format::Rgba, image.rgba);
+            ui.picture_then(still, move |picture| Msg::Plain(plain, picture));
+            None
         });
         app.peeks.paint(&path, |rise| {
             let step = (rise * STEPS).round() as u8;
             Look { step, ..plain }
         });
     }
+}
+
+/// Whether the entries `shown` have the pictures that only had to be fetched or painted.
+pub fn has_pictures(app: &Files, shown: Range<usize>) -> bool {
+    let drawn =
+        |path: &PathBuf| match app.peeks.held.get(path) {
+            Some(held) if !held.photos.is_empty() => held.made.is_some(),
+            _ => app.peeks.plain.iter().any(|(look, picture)| {
+                picture.is_some() && look.known == app.known.get(path).copied()
+            }),
+        };
+    !app.pictures.is_fetching()
+        && !app.peeks.is_fetching()
+        && shown.filter_map(|at| folder_at(app, at)).all(|(path, _)| drawn(&path))
 }
 
 /// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
@@ -229,7 +241,10 @@ fn folder(
         let pixels = pixels(size, cx.graphics().cell);
         let look = Look { known, size: pixels, tones: Tones::of(canvas.theme()), step: 0 };
         let own = held.and_then(|held| held.made.as_ref()).map(|made| &made.1);
-        let made = own.or_else(|| cx.app.peeks.plain.get(&look));
+        let plain = &cx.app.peeks.plain;
+        // until the right one is there, one of another size or in other colours
+        let like = || plain.iter().find_map(|(one, p)| p.as_ref().filter(|_| one.known == known));
+        let made = own.or_else(|| plain.get(&look)?.as_ref()).or_else(like);
         if let Some(picture) = made {
             canvas.picture(area, picture.id(), canvas.bounds(), ground);
             return;
@@ -249,7 +264,7 @@ pub fn paint(
     hover: Option<usize>,
 ) {
     let theme = canvas.theme();
-    let listing = cx.app.listing();
+    let listing = cx.app.seen().listing;
     let art = art(size);
     let mut whole = None;
     for at in shown.clone() {
@@ -316,7 +331,7 @@ fn line(canvas: &mut Canvas<'_>, tile: Rect, y: i32, said: &str, style: TextStyl
 
 fn picture(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, area: Rect, entry: &Entry<'_>) {
     let theme = canvas.theme();
-    let shown = cx.app.listing().shown.as_ref();
+    let shown = cx.app.seen().listing.shown.as_ref();
     let path = shown.map(|shown| shown.path_of(entry));
     let graphics = cx.graphics();
     let made = path.and_then(|path| cx.app.pictures.of(&path));

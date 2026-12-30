@@ -37,6 +37,14 @@ pub struct Look {
     pub filter: String,
 }
 
+impl Look {
+    /// Whether the order of the rows depends on more than their names.
+    pub fn needs_facts(&self) -> bool {
+        !matches!(self.sort, Sort::Name | Sort::Extension)
+            || matches!(self.group, Group::Date | Group::Size)
+    }
+}
+
 impl Default for Look {
     fn default() -> Self {
         Self {

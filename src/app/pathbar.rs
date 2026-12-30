@@ -10,6 +10,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
 use super::paint::ink;
+use crate::settings::View as ViewKind;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Act {
@@ -87,14 +88,14 @@ impl Widget<Files> for PathBar {
         if !cx.hovered() {
             self.hover = None;
         }
-        let tab = cx.app.tab();
+        let seen = cx.app.seen();
         let mut x = 1;
-        x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
-        x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
-        x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
+        x = self.chip(canvas, x, "‹", Act::Back, seen.back);
+        x = self.chip(canvas, x, "›", Act::Forward, seen.forward);
+        x = self.chip(canvas, x, "↑", Act::Up, seen.path.parent().is_some());
         x += 2;
         // how the folder shows, at the right
-        let grid = cx.app.is_grid();
+        let grid = seen.view.view == ViewKind::Grid;
         let mut right = canvas.width() - 4;
         self.chip(canvas, right, if grid { "≡" } else { "▦" }, Act::Grid, true);
         if grid {
@@ -102,7 +103,7 @@ impl Widget<Files> for PathBar {
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
             self.chip(canvas, next, "+", Act::Size(1), true);
         }
-        let parts = parts(tab.folder.path(), cx.app.home());
+        let parts = parts(seen.path, cx.app.home());
         // the folder itself matters most: drop from the front until the rest fits
         let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let mut first = 0;

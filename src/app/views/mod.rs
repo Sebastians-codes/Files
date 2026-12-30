@@ -16,7 +16,7 @@ use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
-pub use grid::{fitting, resized};
+pub use grid::{draw_folders, fitting, has_pictures, resized, want};
 
 use super::model::Listing;
 use super::paint::ink;
@@ -30,14 +30,12 @@ pub enum Mode {
     Grid(GridSize),
 }
 
-/// The flow of the view of the current folder. `step`: the rows from one line of the list
-/// to the next.
-fn flow(app: &Files, width: i32) -> Flow {
-    let shape = match app.mode(width) {
-        Mode::Details => details::flow(width, app.step()),
+/// Where the rows of `listing` go. `step`: the rows from one line of the list to the next.
+pub fn flow(listing: &Listing, mode: Mode, step: i32, width: i32) -> Flow {
+    let shape = match mode {
+        Mode::Details => details::flow(width, step),
         Mode::Grid(size) => grid::flow(size, width),
     };
-    let listing = app.listing();
     shape.lay(starts(listing), listing.len())
 }
 
@@ -53,7 +51,7 @@ pub fn beside(listing: &Listing, across: usize, down: bool) -> isize {
 
 /// Names each section that shows above its entries.
 fn headings(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, flow: &Flow, offset: i32) {
-    let Some(shown) = &cx.app.listing().shown else { return };
+    let Some(shown) = &cx.app.seen().listing.shown else { return };
     let theme = canvas.theme();
     let sections: Vec<_> = shown.sections().collect();
     for line in flow.showing(offset, canvas.height()) {
@@ -73,7 +71,7 @@ fn headings(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, flow: &Flow, offset: 
 }
 
 fn cut(app: &Files, entry: &Entry<'_>) -> bool {
-    let shown = app.listing().shown.as_ref();
+    let shown = app.seen().listing.shown.as_ref();
     shown.is_some_and(|shown| app.is_cut(&shown.path_of(entry)))
 }
 
@@ -86,13 +84,26 @@ pub struct Pane {
 }
 
 impl Pane {
-    fn scroll_to(app: &mut Files, flow: &Flow, height: i32, offset: i32) {
-        let view = flow.scroll(app.listing().offset, height);
-        app.listing_mut().offset = offset.min(view.total - view.visible).max(0);
+    /// The entry at a place in the pane; `None` also while that shows a folder that was left.
+    pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
+        if app.before.is_some() {
+            return None;
+        }
+        let listing = app.listing();
+        let flow = flow(listing, app.mode(app.tab().view, width), app.step(), width);
+        flow.at(x, y, listing.offset)
     }
 
-    pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
-        flow(app, width).at(x, y, app.listing().offset)
+    /// The mouse over a folder that was left: what is under it is about to change, so only going
+    /// back and forward counts.
+    fn passing(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+        match (event.kind, event.button) {
+            (MouseKind::Release, _) => return self.grab.take().is_some(),
+            (MouseKind::Press, 8 | 9) => _ = rows::press(cx, event, None),
+            _ => return false,
+        }
+        cx.app.changed(&mut cx.ui);
+        true
     }
 }
 
@@ -110,40 +121,16 @@ impl Widget<Files> for Pane {
     }
 
     fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
-        let rect = cx.ui.rect();
-        let mode = cx.app.mode(rect.w);
-        let flow = flow(cx.app, rect.w);
-        // not laid out yet: scrolling to the cursor now would go by a room that isn't there
-        if rect.w < 1 || rect.h <= flow.shape.head {
-            return;
-        }
-        cx.app.across = flow.shape.across as isize;
-        let listing = cx.app.listing_mut();
-        let mut offset = listing.offset;
-        if std::mem::take(&mut listing.reveal) {
-            offset = flow.reveal(offset, listing.cursor, rect.h);
-        }
-        Pane::scroll_to(cx.app, &flow, rect.h, offset);
-        let shown = flow.shown(cx.app.listing().offset, rect.h);
-        cx.app.tab().folder.in_view(shown.clone());
-        let cell = cx.ui.cell_pixels();
-        if let Mode::Grid(size) = mode {
-            grid::want(cx.app, size, cell, shown.clone());
-            grid::draw_folders(cx.app, &mut cx.ui, size, cell, shown);
-        } else {
-            // no other view shows any
-            cx.app.pictures.rest();
-            cx.app.peeks.rest();
-        }
+        cx.app.arrange(&mut cx.ui);
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme();
         self.width = canvas.width();
         canvas.fill(theme.panel_bg);
-        let mode = cx.app.mode(canvas.width());
-        let flow = flow(cx.app, canvas.width());
-        let listing = cx.app.listing();
+        let seen = cx.app.seen();
+        let (listing, mode) = (seen.listing, cx.app.mode(seen.view, canvas.width()));
+        let flow = flow(listing, mode, cx.app.step(), canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
         let said = listing.shown.as_ref().and_then(|shown| match &shown.state {
             State::Failed(error) => Some(format!("This folder cannot be read: {error}")),
@@ -182,8 +169,12 @@ impl Widget<Files> for Pane {
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
         let rect = cx.ui.rect();
         let (x, y) = (event.x - rect.x, event.y - rect.y);
-        let mode = cx.app.mode(rect.w);
-        let flow = flow(cx.app, rect.w);
+        if cx.app.before.is_some() {
+            return self.passing(cx, event);
+        }
+        let mode = cx.app.mode(cx.app.tab().view, rect.w);
+        let flow = flow(cx.app.listing(), mode, cx.app.step(), rect.w);
+        let scroll = |app: &mut Files, to| app.listing_mut().scroll_to(&flow, rect.h, to);
         let head = flow.shape.head;
         let view = flow.scroll(cx.app.listing().offset, rect.h);
         let track = Track { top: rect.y + head, height: rect.h - head };
@@ -191,14 +182,14 @@ impl Widget<Files> for Pane {
         // a row of tiles is as far as several rows of a list
         let wheel = if mode == Mode::Details { 3 } else { 1 };
         match event.kind {
-            MouseKind::WheelUp => Pane::scroll_to(cx.app, &flow, rect.h, view.offset - wheel),
-            MouseKind::WheelDown => Pane::scroll_to(cx.app, &flow, rect.h, view.offset + wheel),
+            MouseKind::WheelUp => scroll(cx.app, view.offset - wheel),
+            MouseKind::WheelDown => scroll(cx.app, view.offset + wheel),
             MouseKind::Release => return self.grab.take().is_some(),
             MouseKind::Motion => match self.grab {
                 Some(grab) => {
                     let cell = cx.ui.cell_pixels().h;
                     let offset = track.drag(point, cell, grab, view);
-                    Pane::scroll_to(cx.app, &flow, rect.h, offset);
+                    scroll(cx.app, offset);
                 }
                 None => {
                     let at = Pane::index(cx.app, rect.w, x, y);

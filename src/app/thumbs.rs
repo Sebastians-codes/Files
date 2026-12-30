@@ -1,18 +1,19 @@
 //! The small pictures of the grid: only of what is in view, the first there first. Those in the
 //! cache are fetched on threads of their own, and never wait for one that has to be made.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qxtui::Size;
 use qxtui::core::{Cancel, Picture};
 
+use super::kept::{Most, trim};
 use super::lanes::{Lanes, Work};
 use crate::preview::{Edge, Failed, Thumb, Thumbs, Types};
 
-/// Past this many, those out of view are dropped, and fetched from the cache when back.
-const KEPT: usize = 600;
+/// The bytes are those of the pixels. What is dropped is fetched from the cache when back.
+const KEPT: Most = Most { count: 600, bytes: 64 << 20 };
 
 /// A file as it was when its picture was asked for, and how large it is to be.
 pub type Of = (PathBuf, i128, Edge);
@@ -30,21 +31,36 @@ struct Held {
     edge: Edge,
     /// `None`: there is no picture of it.
     made: Option<(Picture, Size)>,
+    /// When it was last in view, by [`Pictures::turn`].
+    seen: u64,
+}
+
+impl Held {
+    fn bytes(&self) -> usize {
+        let Some((_, size)) = &self.made else { return 0 };
+        4 * size.w.max(0) as usize * size.h.max(0) as usize
+    }
 }
 
 #[derive(Default)]
 pub struct Pictures {
     held: HashMap<PathBuf, Held>,
+    /// Counts the times asked.
+    turn: u64,
+    /// Those on their way to the terminal.
+    pub coming: usize,
     lanes: Arc<Lanes<Of>>,
 }
 
 impl Pictures {
-    /// Starts the threads that fetch and make pictures; `done` is told each, on one of them.
+    /// Starts the threads that fetch and make pictures; `done` is told each, on one of them, and
+    /// `fetched` is called when all that only have to be fetched have been.
     pub fn start(
         &self,
         thumbs: &Thumbs,
         types: &Types,
         done: impl Fn(Of, Option<Thumb>) + Clone + Send + 'static,
+        fetched: impl Fn() + Clone + Send + 'static,
     ) {
         let cache = thumbs.clone();
         let quick = move |of: &Of| cache.cached(&of.0, of.2).map(Some);
@@ -54,7 +70,7 @@ impl Pictures {
             let made = thumbs.get(&of.0, &types(&of.0), of.2, cancel);
             (!matches!(made, Err(Failed::Cancelled))).then(|| made.ok())
         };
-        self.lanes.start(at_once, quick, slow, done);
+        self.lanes.start(at_once, quick, slow, done, fetched);
     }
 
     /// The picture of `path`; while a new one is made, the one there was.
@@ -65,12 +81,13 @@ impl Pictures {
     /// Asks for those of `files` that there are none of, the first of them first. What was asked
     /// for before and is not among them is given up, also when it is being made.
     pub fn want(&mut self, files: Vec<(PathBuf, i128)>, edge: Edge) {
-        if self.held.len() > KEPT {
-            // never those in view: they can be more than is kept, and would be asked for again
-            // at every frame
-            let shown: HashSet<&Path> = files.iter().map(|(path, _)| path.as_path()).collect();
-            self.held.retain(|path, _| shown.contains(path.as_path()));
+        self.turn += 1;
+        for (path, _) in &files {
+            if let Some(held) = self.held.get_mut(path) {
+                held.seen = self.turn;
+            }
         }
+        trim(&mut self.held, self.turn, &KEPT, |held| (held.seen, held.bytes()));
         let missing = |(path, time): &(PathBuf, i128)| {
             self.held.get(path).is_none_or(|held| held.time != *time || held.edge < edge)
         };
@@ -79,7 +96,27 @@ impl Pictures {
     }
 
     pub fn made(&mut self, (path, time, edge): Of, made: Option<(Picture, Size)>) {
-        self.held.insert(path, Held { time, edge, made });
+        self.held.insert(path, Held { time, edge, made, seen: self.turn });
+    }
+
+    /// There is no picture of a file. Answers whether the one from before it changed shows on.
+    pub fn failed(&mut self, of: Of) -> bool {
+        let before = self.held.remove(&of.0).and_then(|held| held.made);
+        let kept = before.is_some();
+        self.made(of, before);
+        kept
+    }
+
+    /// Drops the picture that shows on, unless the file has changed once more.
+    pub fn gone(&mut self, (path, time, _): &Of) {
+        if let Some(held) = self.held.get_mut(path).filter(|held| held.time == *time) {
+            held.made = None;
+        }
+    }
+
+    /// Whether some that only have to be fetched aren't there yet.
+    pub fn is_fetching(&self) -> bool {
+        self.coming > 0 || self.lanes.is_fetching()
     }
 
     /// Gives up what was asked for.
@@ -106,18 +143,23 @@ mod tests {
     fn a_view_of_more_than_is_kept_asks_for_each_once() {
         let mut pictures = Pictures::default();
         let edge = Edge::filling(100);
-        pictures.want(files(0..KEPT + 100), edge);
-        assert_eq!(pictures.lanes.all().len(), KEPT + 100);
+        pictures.want(files(0..KEPT.count + 100), edge);
+        assert_eq!(pictures.lanes.all().len(), KEPT.count + 100);
         for of in pictures.lanes.all() {
             pictures.made(of, None);
         }
         for _ in 0..3 {
-            pictures.want(files(0..KEPT + 100), edge);
-            assert_eq!((pictures.held.len(), pictures.lanes.all().len()), (KEPT + 100, 0));
+            pictures.want(files(0..KEPT.count + 100), edge);
+            assert_eq!((pictures.held.len(), pictures.lanes.all().len()), (KEPT.count + 100, 0));
         }
-        // scrolled on: what is still in view stays, the rest goes
-        pictures.want(files(KEPT..KEPT + 150), edge);
-        assert_eq!((pictures.held.len(), pictures.lanes.all().len()), (100, 50));
+        // scrolled on: what is still in view stays, of the rest as many as are kept
+        pictures.want(files(KEPT.count..KEPT.count + 150), edge);
+        assert_eq!((pictures.held.len(), pictures.lanes.all().len()), (KEPT.count, 50));
+        assert!(
+            files(KEPT.count..KEPT.count + 100)
+                .iter()
+                .all(|(path, _)| pictures.held.contains_key(path))
+        );
     }
 
     #[test]

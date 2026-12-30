@@ -5,6 +5,7 @@ use std::ffi::OsString;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use super::views::Flow;
 use crate::read::{Entry, Id, Look, Shown, Sort};
 
 /// How a row is taken.
@@ -29,7 +30,7 @@ pub fn tick() -> u64 {
 
 /// Rows are numbers on the screen and [`Id`]s underneath: the folder changes and is sorted
 /// again under the cursor, which stays on its file.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct Listing {
     pub shown: Option<Shown>,
     pub look: Look,
@@ -147,6 +148,12 @@ impl Listing {
             self.picked.extend(ids);
             self.sticky = true;
         }
+    }
+
+    /// Has the view begin `offset` rows down, or as far as there is something to show.
+    pub fn scroll_to(&mut self, flow: &Flow, height: i32, offset: i32) {
+        let view = flow.scroll(self.offset, height);
+        self.offset = offset.min(view.total - view.visible).max(0);
     }
 
     /// The folder's news.

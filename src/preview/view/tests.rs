@@ -330,7 +330,7 @@ fn a_long_text_written_again_keeps_its_place_until_all_of_it_is_read() {
 fn a_picture_written_again_stays_until_the_new_one_is_ready() {
     let mut rig = Rig::new("view-again-picture");
     let picture = rig.ffmpeg("a.png", &["color=red:s=320x200", "-frames:v", "1"]);
-    let standing = |rig: &Rig| match &rig.widget().content {
+    let standing = |rig: &Rig| match rig.widget().seen() {
         Content::Media(stage) => {
             (stage.picture.as_ref().map(|picture| picture.id()), stage.look.unwrap().width)
         }
@@ -348,6 +348,29 @@ fn a_picture_written_again_stays_until_the_new_one_is_ready() {
     rig.settle();
     let (new, wide) = standing(&rig);
     assert!(new.is_some() && new != old && wide == 100.0);
+}
+
+#[test]
+fn a_picture_that_takes_long_does_not_hold_the_one_before_for_ever() {
+    let mut rig = Rig::new("view-slow-picture");
+    let [one, two] = ["one.png", "two.png"]
+        .map(|name| rig.ffmpeg(name, &["color=red:s=320x200", "-frames:v", "1"]));
+    rig.show(&one);
+    rig.settle();
+    rig.pass(SETTLE);
+    rig.show(&two);
+    // it is known what it is, and nobody decodes it
+    rig.ui.run_held_jobs();
+    rig.frame();
+    rig.pass(STAYS - Duration::from_millis(1));
+    assert!(rig.row(0).starts_with("one.png"));
+    assert_eq!(rig.widget().facts().map(|facts| &facts.path), Some(&one));
+    assert!(!rig.shown().contains(&"two.png"));
+    rig.pass(Duration::from_millis(1));
+    assert!(rig.row(0).starts_with("two.png"));
+    assert_eq!(rig.shown().last(), Some(&"two.png"));
+    rig.settle();
+    assert!(matches!(rig.widget().seen(), Content::Media(stage) if stage.picture.is_some()));
 }
 
 #[test]
@@ -448,10 +471,11 @@ fn a_picture_waits_until_nobody_walks_on() {
     assert!(rig.row(0).ends_with("320 × 200"));
     rig.show(&two);
     rig.settle();
-    assert!(rig.row(0).starts_with("two.png") && fit(&rig).is_none());
+    // meanwhile the one before stays, with its name
+    assert!(rig.row(0).starts_with("one.png") && fit(&rig).is_none());
     rig.pass(SETTLE);
     rig.settle();
-    assert!(fit(&rig) == Some(first));
+    assert!(rig.row(0).starts_with("two.png") && fit(&rig) == Some(first));
     // another room, another picture, once it has kept its size
     rig.ui.resize(30, 14);
     rig.frame();

@@ -49,6 +49,8 @@ pub struct Shown {
     /// What the rows were made with.
     pub look: Look,
     pub state: State,
+    /// The rows are all there and in their order. What the disk says of some may still be missing.
+    pub settled: bool,
     /// Changes on the disk come by themselves; if not, [`Folder::refresh`] is the way.
     pub live: bool,
     /// Of the rows: how many are folders, how many are not, and the bytes in the latter.
@@ -491,8 +493,10 @@ impl Model {
         match letter {
             Letter::Look(look) => self.set_look(look),
             Letter::InView(rows) => {
+                let others = self.in_view != rows;
                 self.in_view = rows;
                 self.look_first();
+                self.urgent |= self.news && others && self.knows_view();
             }
             Letter::Refresh if self.reading || self.round.is_some() => self.read_again = true,
             Letter::Refresh => self.start_again(shared),
@@ -619,7 +623,15 @@ impl Model {
         shared.look_at_all(dir, round);
     }
 
+    /// Whether the disk has been asked about all rows on the screen.
+    fn knows_view(&self) -> bool {
+        let slots = self.in_view.clone().filter_map(|row| self.rows.get(row));
+        let mut there = slots.filter(|&&slot| self.entries.is_live(slot));
+        there.all(|&slot| self.entries.get(slot).facts.is_some())
+    }
+
     fn learn(&mut self, seen: Vec<(Id, Option<Seen>)>) {
+        let knew = self.knows_view();
         for (id, seen) in seen {
             let Some(slot) = self.entries.slot(id) else { continue };
             if self.newer.contains(&id) {
@@ -636,6 +648,8 @@ impl Model {
             }
         }
         (self.unsorted, self.news) = (true, true);
+        // these are waited for, the others come with the next news
+        self.urgent |= !knew && self.knows_view();
     }
 
     fn note(&mut self, reading: u32, change: Change, shared: &Arc<Shared>) {
@@ -861,6 +875,7 @@ impl Model {
             rows: self.rows.clone(),
             look: self.look.clone(),
             state: self.state.clone(),
+            settled: !self.reading && (self.round.is_none() || !self.look.needs_facts()),
             live: self.live,
             folders,
             files: self.rows.len() - folders,

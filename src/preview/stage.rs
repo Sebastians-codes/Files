@@ -28,6 +28,12 @@ pub struct Stage {
     pub picture: Option<Picture>,
     /// What the picture was decoded for; `None` for the small one.
     pub fit: Option<Fit>,
+    /// It is the small one of a larger, whose size isn't known yet.
+    pub is_small: bool,
+    /// What one was decoded for last, which may still be on its way to the terminal.
+    pub asked: Option<Fit>,
+    /// The number of the picture; one with a lower number comes too late.
+    pub number: u64,
     /// The one that moves, until its first frame is there.
     pub coming: Option<(Picture, Fit)>,
     /// What plays, and its number.
@@ -63,15 +69,19 @@ pub enum Pointed {
 }
 
 impl Stage {
-    pub fn new(format: Format, look: Option<Look>, picture: Option<Picture>) -> Self {
+    /// The pictures of it have higher numbers than `number`.
+    pub fn new(format: Format, number: u64) -> Self {
         let nowhere = Rect::default();
         Self {
             format,
             top: false,
-            look,
+            look: None,
             info: None,
-            picture,
+            picture: None,
             fit: None,
+            is_small: false,
+            asked: None,
+            number,
             coming: None,
             run: None,
             line: nowhere,
@@ -106,6 +116,16 @@ impl Stage {
         self.info.as_ref()?.length
     }
 
+    /// Ends what plays, for it is only looked at until the next file is there: nothing of it
+    /// changes any more.
+    pub fn stop(&mut self) {
+        if let Some((_, run)) = &self.run {
+            let now = run.standing();
+            self.held = Some(!now.paused && !now.over);
+            run.stop();
+        }
+    }
+
     /// Goes to `to` seconds, a moment before the end at most.
     pub fn seek(&self, to: f64) {
         let last = self.length().map_or(f64::MAX, |length| (length - 0.1).max(0.0));
@@ -137,8 +157,8 @@ impl Stage {
 
     /// The cells the picture takes in `room`.
     fn takes(&self, look: &Look, room: Size, cell: Size) -> Size {
-        // the small one stands for one that fills the room, until its size is known
-        let room = if self.fit.is_some() { natural(look, room, cell) } else { room };
+        // the small one stands for one that fills the room
+        let room = if self.is_small { room } else { natural(look, room, cell) };
         media::fit(look, room, cell, None).cells
     }
 

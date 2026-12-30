@@ -9,7 +9,7 @@ use std::time::{Duration, SystemTime};
 use qxtui::anim::AnimId;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::ThemeRole;
-use qxtui::core::{App, Cancel, Cx, Flags, View, Widget};
+use qxtui::core::{App, Cancel, Cx, Flags, Picture, View, Widget};
 use qxtui::render::{TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format as Pixels, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
@@ -24,13 +24,16 @@ use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
 use super::prose::Prose;
 use super::stage::{LOUDER, Pointed, Stage, clock, margins, natural};
 use super::text::Text;
-use super::thumbs::Thumbs;
+use super::thumbs::{Edge, Thumbs};
 use super::tool::Failed;
 
 /// Somebody who walks on within this time doesn't want the file decoded.
 const SETTLE: Duration = Duration::from_millis(60);
 /// How long the room has to keep its size before a picture is decoded for it.
 const REFIT: Duration = Duration::from_millis(150);
+/// How long the file before stays when nothing can be shown of the next one yet, counted from
+/// when it is known what that is: until then there is nothing to go over to.
+const STAYS: Duration = Duration::from_millis(500);
 /// How often the time of what plays is painted.
 const TIME: Duration = Duration::from_millis(100);
 /// How far an arrow goes in something that plays, in seconds.
@@ -41,6 +44,7 @@ const AHEAD: usize = 4;
 const SETTLED: u32 = 0;
 const RESIZED: u32 = 1;
 const CLOCK: u32 = 2;
+const LEFT: u32 = 3;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -88,6 +92,10 @@ pub struct Preview {
     path: Option<PathBuf>,
     facts: Option<Facts>,
     content: Content,
+    /// The file before, which is painted while there is nothing to see of this one.
+    left: Option<Left>,
+    /// Counts the pictures brought to the terminal.
+    pictures: u64,
     find: Option<Find>,
 
     job: Cancel,
@@ -112,6 +120,12 @@ pub struct Preview {
     hurried: bool,
     refit: Option<AnimId>,
     clock: Option<AnimId>,
+    leaving: Option<AnimId>,
+}
+
+struct Left {
+    facts: Option<Facts>,
+    content: Content,
 }
 
 enum Content {
@@ -143,6 +157,16 @@ enum Said {
     /// Of the run with this number.
     Playing(u64, Result<Note, Failed>),
     Near(PathBuf, Option<Box<Near>>),
+    /// The terminal has the picture with this number.
+    There(u64, Seen),
+}
+
+struct Seen {
+    picture: Picture,
+    look: Look,
+    /// What it was decoded for; `None` for the small one.
+    fit: Option<Fit>,
+    is_small: bool,
 }
 
 enum Answer {
@@ -176,6 +200,8 @@ impl Preview {
             path: None,
             facts: None,
             content: Content::None,
+            left: None,
+            pictures: 0,
             find: None,
             job: Cancel::default(),
             turn: 0,
@@ -192,11 +218,13 @@ impl Preview {
             hurried: false,
             refit: None,
             clock: None,
+            leaving: None,
         }
     }
 
     /// Shows the file at `path`. What was there stays until the first of it is ready, a few
-    /// milliseconds; asked again before that, only the last file counts.
+    /// milliseconds, and for half a second at most when it takes a decoder longer; asked again
+    /// before that, only the last file counts.
     pub fn show<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, path: &Path)
     where
         A::Msg: Send,
@@ -211,9 +239,16 @@ impl Preview {
             cx.ui.cancel(timer);
         }
         self.settling = Some(cx.ui.after(SETTLED, SETTLE));
+        self.wait(cx);
         if let Some(at) = self.near.iter().position(|near| near.path == path) {
-            let Near { looked, opened, .. } = self.near.swap_remove(at);
+            let Near { mut looked, opened, .. } = self.near.swap_remove(at);
+            if let (Body::Media { small, .. }, Some(Opened { still: Some(_), .. })) =
+                (&mut looked.body, &opened)
+            {
+                *small = None;
+            }
             self.place(cx, looked);
+            self.wait(cx);
             if let Some(opened) = opened {
                 self.open_up(cx, opened);
             }
@@ -316,7 +351,15 @@ impl Preview {
 
     /// The file on the screen, which is an earlier one while the one asked for is being read.
     pub fn facts(&self) -> Option<&Facts> {
-        self.facts.as_ref()
+        match &self.left {
+            Some(left) => left.facts.as_ref(),
+            None => self.facts.as_ref(),
+        }
+    }
+
+    /// The content on the screen.
+    fn seen(&self) -> &Content {
+        self.left.as_ref().map_or(&self.content, |left| &left.content)
     }
 
     /// How loud what plays is, of 100, and whether it is heard at all.
@@ -338,7 +381,7 @@ impl Preview {
         }
     }
 
-    /// Whether the file asked for is the one on the screen.
+    /// Whether the file asked for is the one that was read last.
     fn is_shown(&self) -> bool {
         self.facts.as_ref().map(|facts| &facts.path) == self.path.as_ref()
     }
@@ -363,9 +406,11 @@ impl Preview {
     }
 
     fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
-        for timer in [self.clock.take(), self.refit.take()].into_iter().flatten() {
+        let timers = [self.clock.take(), self.refit.take(), self.leaving.take()];
+        for timer in timers.into_iter().flatten() {
             cx.ui.cancel(timer);
         }
+        self.left = None;
         self.search.cancel();
         self.search_turn += 1;
         self.searching = false;
@@ -373,15 +418,78 @@ impl Preview {
         self.content = content;
     }
 
+    /// Says why there is nothing to see of the file.
+    fn fail<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, why: &Failed) {
+        let first = self.left.is_some();
+        self.set_content(cx, Content::Words(why.to_string()));
+        if first {
+            self.told(cx);
+        }
+    }
+
+    // ---- from one file to the next ---------------------------------------------------------
+
+    /// Gives the file before its time, from now on.
+    fn wait<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if let Some(timer) = self.leaving.take() {
+            cx.ui.cancel(timer);
+        }
+        self.leaving = self.left.is_some().then(|| cx.ui.after(LEFT, STAYS));
+    }
+
+    /// Shows this file from now on, and no longer the one before.
+    fn go_over<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if let Some(timer) = self.leaving.take() {
+            cx.ui.cancel(timer);
+        }
+        if self.left.take().is_some() {
+            self.told(cx);
+            cx.ui.repaint();
+        }
+    }
+
+    /// Takes a picture to the terminal; it is shown once it is there.
+    fn bring<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        still: Still,
+        look: Look,
+        fit: Option<Fit>,
+    ) {
+        self.pictures += 1;
+        let number = self.pictures;
+        // a small one that isn't as large as they get is the whole picture
+        let longest = look.width.max(look.height);
+        let is_small =
+            fit.is_none() && Edge::ALL.iter().any(|edge| f64::from(edge.pixels()) == longest);
+        cx.ui.picture_then(still, move |picture| {
+            Box::new(Said::There(number, Seen { picture, look, fit, is_small }))
+        });
+    }
+
+    fn there<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, number: u64, seen: Seen) {
+        let Content::Media(stage) = &mut self.content else { return };
+        if number <= stage.number {
+            return;
+        }
+        stage.number = number;
+        (stage.picture, stage.look) = (Some(seen.picture), Some(seen.look));
+        (stage.fit, stage.is_small) = (seen.fit, seen.is_small);
+        self.go_over(cx);
+        cx.ui.repaint();
+    }
+
+    /// Says what is known of the file on the screen.
     fn told<A: App>(&self, cx: &mut Cx<'_, A, PreviewEvent>) {
-        if let Some(facts) = &self.facts {
+        if let Some(facts) = self.facts.as_ref().filter(|_| self.left.is_none()) {
             cx.ui.emit(PreviewEvent::Shown(facts.clone()));
         }
     }
 
     /// Puts what a look at the file found on the screen.
     fn place<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked) {
-        self.facts = Some(looked.facts);
+        let facts = self.facts.replace(looked.facts);
+        let mut small = None;
         let content = match looked.body {
             Body::Nothing(why) => Content::Words(why.to_owned()),
             Body::Prose(document) => Content::Prose(Prose::new(document)),
@@ -392,19 +500,33 @@ impl Preview {
                 code.set_wrap(wraps);
                 Content::Code(code)
             }
-            Body::Media { format, small } => {
-                let look = small.as_ref().map(|thumb| Look {
-                    width: thumb.size.w.into(),
-                    height: thumb.size.h.into(),
-                    rate: None,
-                    tiles: None,
-                });
-                let picture = small.map(|thumb| cx.ui.picture(thumb.still()));
-                Content::Media(Stage::new(format, look, picture))
+            Body::Media { format, small: thumb } => {
+                small = thumb;
+                Content::Media(Stage::new(format, self.pictures))
             }
         };
+        let left = matches!(content, Content::Media(_)).then(|| self.leave(facts)).flatten();
         self.set_content(cx, content);
+        self.left = left;
+        if let Some(thumb) = small {
+            let (width, height) = (thumb.size.w.into(), thumb.size.h.into());
+            self.bring(cx, thumb.still(), Look { width, height, rate: None, tiles: None }, None);
+        }
         self.told(cx);
+    }
+
+    /// What is on the screen, if it is to be seen until there is a picture of the next file.
+    fn leave(&mut self, facts: Option<Facts>) -> Option<Left> {
+        if self.left.is_some() {
+            return self.left.take();
+        }
+        let mut content = std::mem::replace(&mut self.content, Content::None);
+        match &mut content {
+            Content::None => return None,
+            Content::Media(stage) => stage.stop(),
+            _ => {}
+        }
+        Some(Left { facts, content })
     }
 
     /// Puts what is new of the file in the place of what is on the screen of it.
@@ -437,13 +559,7 @@ impl Preview {
                     self.facts = Some(Facts { content: content.unwrap_or_default(), ..facts });
                     return self.told(cx);
                 }
-                let old = (stage.look, stage.picture.take(), stage.fit);
                 self.place(cx, Looked { facts, body: Body::Media { format, small } });
-                if let Content::Media(stage) = &mut self.content
-                    && stage.picture.is_none()
-                {
-                    (stage.look, stage.picture, stage.fit) = old;
-                }
             }
             (_, body) => self.place(cx, Looked { facts, body }),
         }
@@ -477,6 +593,7 @@ impl Preview {
                 self.renew(cx, looked);
             } else {
                 self.place(cx, looked);
+                self.wait(cx);
             }
         }
         match &self.content {
@@ -492,7 +609,7 @@ impl Preview {
     fn room<A: App>(&self, cx: &Cx<'_, A, PreviewEvent>) -> Room {
         let rect = cx.ui.rect();
         Room {
-            cells: margins(self.areas(Size::new(rect.w, rect.h)).content),
+            cells: margins(self.areas(&self.content, Size::new(rect.w, rect.h)).content),
             cell: cx.ui.cell_pixels(),
             stills: !self.plays,
         }
@@ -517,7 +634,7 @@ impl Preview {
             let can = cx.ui.pictures_can();
             let fit = fitted(&look, room.cells, room.cell, Some(can.video));
             run.refit(fit);
-            stage.fit = Some(fit);
+            (stage.fit, stage.asked) = (Some(fit), Some(fit));
             return;
         }
         if plays && stage.run.is_none() && stage.plays() {
@@ -529,7 +646,7 @@ impl Preview {
         }
         let look = stage.info.as_ref().and_then(|info| info.picture);
         let fit = look.map(|look| fitted(&look, room.cells, room.cell, None));
-        if stage.info.is_some() && (look.is_none() || fit == stage.fit) {
+        if stage.info.is_some() && (look.is_none() || fit == stage.asked) {
             return;
         }
         let (format, known) = (stage.format, stage.info.clone());
@@ -542,16 +659,22 @@ impl Preview {
         A::Msg: Send,
     {
         let Content::Media(stage) = &mut self.content else { return };
-        if let Some((fit, pixels)) = still {
-            stage.picture = Some(cx.ui.picture(Still::pixels(fit.pixels, Pixels::Rgba, pixels)));
-            stage.fit = Some(fit);
+        let look = info.picture;
+        let still = still.zip(look);
+        if let Some(((fit, _), _)) = &still {
+            stage.asked = Some(*fit);
         }
-        // the shape of the small picture stands for it until there is another
-        stage.look = info.picture.or(stage.look);
         if let Some(facts) = &mut self.facts {
             facts.content = said(&info);
         }
         stage.info = Some(info);
+        if let Some(((fit, pixels), look)) = still {
+            self.bring(cx, Still::pixels(fit.pixels, Pixels::Rgba, pixels), look, Some(fit));
+        }
+        // a song without a cover, or a terminal without pictures: this is all there will be
+        if look.is_none() || cx.ui.pictures_can().colors == Colors::None {
+            self.go_over(cx);
+        }
         self.told(cx);
     }
 
@@ -640,10 +763,14 @@ impl Preview {
                 if let Some((picture, fit)) = stage.coming.take() {
                     stage.look = stage.info.as_ref().and_then(|info| info.picture);
                     (stage.picture, stage.fit) = (Some(picture), Some(fit));
+                    stage.is_small = false;
+                    // the small one may still be on its way
+                    (stage.asked, stage.number) = (Some(fit), self.pictures);
+                    self.go_over(cx);
                 }
             }
             Ok(Note::Changed) => {}
-            Err(failed) => return self.set_content(cx, Content::Words(failed.to_string())),
+            Err(failed) => return self.fail(cx, &failed),
         }
         self.keep_time(cx);
     }
@@ -751,7 +878,7 @@ impl Preview {
 
     /// Where in its content it is, for the end of the caption.
     fn position(&self) -> Option<String> {
-        let percent = match &self.content {
+        let percent = match self.seen() {
             Content::Code(code) => code.rows().percent(),
             Content::Prose(prose) => prose.rows().percent(),
             Content::Media(stage) if !stage.has_bar() => {
@@ -766,7 +893,8 @@ impl Preview {
     }
 
     fn paint_caption(&self, canvas: &mut Canvas<'_>) {
-        let shown = self.facts.as_ref().map(|facts| &facts.path).or(self.path.as_ref());
+        let facts = self.facts();
+        let shown = facts.map(|facts| &facts.path).or(self.path.as_ref());
         let Some(path) = shown else { return };
         let bg = canvas.color(ThemeRole::PanelBg);
         let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
@@ -778,25 +906,25 @@ impl Preview {
         let style = TextStyle { fg: canvas.color(ThemeRole::Text), bold: true, ..dim };
         let x = 1 + canvas.text_fit(1, 0, (right - 1).max(0), &name, style) + 2;
         // a song has all of it written beside its cover
-        let is_song = matches!(&self.content, Content::Media(stage) if stage.is_song());
-        let facts = self.facts.as_ref().filter(|_| !is_song);
-        let content = facts.map_or_else(String::new, |facts| facts.content.join(" · "));
+        let is_song = matches!(self.seen(), Content::Media(stage) if stage.is_song());
+        let known = facts.filter(|_| !is_song);
+        let content = known.map_or_else(String::new, |facts| facts.content.join(" · "));
         if x + width::of_text(&content).min(8) <= right {
             canvas.text_fit(x, 0, right - x, &content, dim);
         }
         if canvas.height() >= SPACIOUS
-            && let (Some(detail), Some(facts)) = (self.detail, &self.facts)
+            && let (Some(detail), Some(facts)) = (self.detail, facts)
         {
             canvas.text_fit(1, 1, canvas.width() - 2, &detail(facts), dim);
         }
     }
 
     /// Where the content goes in a preview of this size, and the row of what is under it.
-    fn areas(&self, size: Size) -> Areas {
+    fn areas(&self, content: &Content, size: Size) -> Areas {
         let spacious = size.h >= SPACIOUS;
         let detailed = spacious && self.detail.is_some();
         let top = if self.caption { 1 + i32::from(spacious) + i32::from(detailed) } else { 0 };
-        let bar = matches!(&self.content, Content::Media(stage) if stage.has_bar());
+        let bar = matches!(content, Content::Media(stage) if stage.has_bar());
         let foot = (self.find.is_some() || bar) && size.h > top + 2;
         // what plays keeps a free row over its bar, as it has one under the caption
         let under = i32::from(foot) + i32::from(foot && bar && spacious);
@@ -866,11 +994,12 @@ where
         if self.caption {
             self.paint_caption(canvas);
         }
-        let Areas { content: area, foot } = self.areas(Size::new(canvas.width(), canvas.height()));
+        let size = Size::new(canvas.width(), canvas.height());
+        let Areas { content: area, foot } = self.areas(self.seen(), size);
         if area.h < 1 || area.w < 4 {
             return;
         }
-        match &mut self.content {
+        match self.left.as_mut().map_or(&mut self.content, |left| &mut left.content) {
             Content::None => {}
             Content::Words(words) => {
                 let style = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
@@ -1024,6 +1153,10 @@ where
                     self.decode(cx);
                 }
             }
+            LEFT => {
+                self.leaving = None;
+                self.go_over(cx);
+            }
             _ => self.keep_time(cx),
         }
     }
@@ -1052,6 +1185,7 @@ where
                 return;
             }
             Said::Playing(number, note) => return self.playing(cx, number, note),
+            Said::There(number, seen) => return self.there(cx, number, seen),
             Said::Near(path, near) => {
                 if self.prepared.as_ref() != Some(&path) {
                     return;
@@ -1093,7 +1227,7 @@ where
             Answer::Opened(Err(failed)) => Some(failed),
         };
         if let Some(failed) = failed.filter(|failed| *failed != Failed::Cancelled) {
-            self.set_content(cx, Content::Words(failed.to_string()));
+            self.fail(cx, &failed);
         }
         if self.stale && !self.busy {
             self.look_again(cx);

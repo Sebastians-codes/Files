@@ -31,7 +31,7 @@ pub enum Edge {
 }
 
 impl Edge {
-    const ALL: [Edge; 4] = [Edge::Normal, Edge::Large, Edge::XLarge, Edge::XxLarge];
+    pub const ALL: [Edge; 4] = [Edge::Normal, Edge::Large, Edge::XLarge, Edge::XxLarge];
 
     /// The smallest that fills `pixels` a side.
     pub fn filling(pixels: i32) -> Edge {

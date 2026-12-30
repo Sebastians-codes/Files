@@ -1,9 +1,13 @@
 //! The window.
 
 mod actions;
+mod before;
+#[cfg(test)]
+mod blinks;
 mod folder_art;
 mod format;
 mod jobs;
+mod kept;
 mod kind;
 mod lanes;
 mod model;
@@ -26,21 +30,22 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::Duration;
 
 use qxtui::Color;
-use qxtui::Point;
 use qxtui::anim::{Easing, Transition};
 use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
-use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
+use qxtui::core::{App, ContextMenu, Id, MenuItem, Picture, Sender, Styled, Ui};
 use qxtui::layout::Direction;
 use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
 use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStrip, TabsEvent};
+use qxtui::{Point, Size};
 
 use crate::desktop::{self, drives, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types};
 use crate::read::{Folder, Look, Shown, Sort, State};
 use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
+use before::Before;
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
@@ -125,8 +130,11 @@ pub enum Msg {
     /// Something changed in a folder whose pictures show.
     Stir(PathBuf),
     Again(PathBuf),
-    /// A folder's own picture, painted.
+    /// A folder's own picture, painted, then once painting it shows it.
     Painted(PathBuf, peek::Look, folder_art::Image),
+    Drawn(PathBuf, peek::Look, Picture),
+    /// The picture of folders with nothing to show.
+    Plain(peek::Look, Picture),
     /// How far up what has just been found in a folder has come.
     Rise(PathBuf, f32),
     CutOff(Vec<ops::Unfinished>),
@@ -137,6 +145,14 @@ pub enum Msg {
     Went(PathBuf, io::Result<(PathBuf, bool)>),
     Preview(PreviewEvent),
     Thumb(thumbs::Of, Option<Thumb>),
+    /// The same, once painting it shows it.
+    Pictured(thumbs::Of, Picture, Size),
+    /// There was none of a file that has changed; nor has it changed again since.
+    Unpictured(thumbs::Of),
+    /// All pictures that only have to be fetched have been.
+    Fetched,
+    /// What was left has shown long enough.
+    Late,
     Say(String),
     OpenSettings,
     /// Shows the column in the list, or no longer.
@@ -187,6 +203,8 @@ pub struct Files {
     cut_off: Vec<ops::Unfinished>,
     tabs: Vec<Tab>,
     current: usize,
+    /// What still shows, where the current tab isn't ready to.
+    before: Option<Before>,
     strip: Id<TabStrip>,
     status: Id<Label>,
     /// The first `g` of `gg`, the first `y` of `yy` and so on.
@@ -279,6 +297,7 @@ impl Files {
     fn show(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
         let before = Look { filter: String::new(), ..self.listing().look.clone() };
         let (view, look) = self.look_at(&path, before);
+        self.leave();
         let tab = &mut self.tabs[self.current];
         tab.view = view;
         let mut listing = Listing::new(look.clone());
@@ -289,8 +308,6 @@ impl Files {
             listing.seek(vec![first.to_owned()]);
         }
         (tab.folder, tab.listing) = (Files::read(ui, path, &look), listing);
-        // what was waited for in the folder left is not wanted now
-        self.pictures.forget();
         self.titles(ui);
     }
 
@@ -364,6 +381,7 @@ impl Files {
 
     fn new_tab(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
         let tab = self.tab_on(ui, path);
+        self.leave();
         self.tabs.insert(self.current + 1, tab);
         self.current += 1;
         self.titles(ui);
@@ -371,12 +389,14 @@ impl Files {
 
     /// The same folder again, in another order or with another filter.
     fn look(&mut self, look: Look) {
+        self.leave();
         let tab = &mut self.tabs[self.current];
         tab.listing.look = look.clone();
         tab.folder.set_look(look);
     }
 
     fn sort_by(&mut self, sort: Sort) {
+        self.leave();
         let look = self.listing_mut().sort_by(sort);
         let tab = &mut self.tabs[self.current];
         (tab.view.sort, tab.view.descending) = (look.sort, look.descending);
@@ -401,6 +421,7 @@ impl Files {
 
     /// Has every tab show by the settings as they are now.
     fn look_again(&mut self) {
+        self.leave();
         for at in 0..self.tabs.len() {
             let tab = &self.tabs[at];
             let (view, look) = self.look_at(tab.folder.path(), tab.listing.look.clone());
@@ -429,11 +450,11 @@ impl Files {
         self.listing_mut().step(by, extend);
     }
 
-    /// How the folder is drawn in a pane this wide.
-    fn mode(&self, width: i32) -> Mode {
+    /// How a folder looked at this way is drawn in a pane this wide.
+    fn mode(&self, view: FolderView, width: i32) -> Mode {
         self.width.set(width);
-        match self.tab().view.view {
-            ViewKind::Grid => Mode::Grid(views::fitting(self.tab().view.grid_size, width)),
+        match view.view {
+            ViewKind::Grid => Mode::Grid(views::fitting(view.grid_size, width)),
             _ => Mode::Details,
         }
     }
@@ -442,6 +463,7 @@ impl Files {
         if self.tab().view.view == view {
             return;
         }
+        self.leave();
         let tab = &mut self.tabs[self.current];
         tab.view.view = view;
         // the offset counts other rows now
@@ -459,6 +481,7 @@ impl Files {
         let Some(size) = views::resized(kept, by, self.width.get()) else {
             return;
         };
+        self.leave();
         self.listing_mut().reveal = true;
         self.tabs[self.current].view.grid_size = size;
         self.remember();
@@ -466,6 +489,7 @@ impl Files {
 
     fn filter(&mut self, filter: String) {
         let look = Look { filter, ..self.listing().look.clone() };
+        self.leave();
         self.listing_mut().offset = 0;
         self.look(look);
     }
@@ -553,6 +577,9 @@ impl Files {
             self.quit(ui);
             return;
         }
+        if at == self.current {
+            self.leave();
+        }
         self.tabs.remove(at);
         if self.current > at || self.current == self.tabs.len() {
             self.current -= 1;
@@ -561,6 +588,10 @@ impl Files {
     }
 
     fn titles(&mut self, ui: &mut Ui<Self>) {
+        // with the folder, when that shows
+        if self.before.is_some() {
+            return;
+        }
         if let Some(strip) = ui.get_mut(self.strip) {
             let home = &self.env.desktop.home;
             strip.set_titles(self.tabs.iter().map(|tab| tab.title(home)));
@@ -675,21 +706,25 @@ impl Files {
     fn follow(&mut self, ui: &mut Ui<Self>) {
         let panes = self.panes;
         let (pane, at) = match () {
+            // of the folder that shows it shows the right one still
+            () if self.before.is_some() => return,
             () if self.shows.big => (panes.big, 1),
             () if self.shows.side => (panes.side, 0),
             () => return,
         };
         let now = self.here().map(|(path, _)| (path, self.stamp()));
-        // the preview keeps what it has of a path, so a changed file is put away first
         let changed = matches!((&self.previewing[at], &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
         self.previewing[at] = now.clone();
-        if changed || now.is_none() {
-            ui.with(self, pane, |preview, cx| preview.clear(cx));
-        }
-        if let Some((path, _)) = now {
-            ui.with(self, pane, |preview, cx| preview.show(cx, &path));
-        }
+        ui.with(self, pane, |preview, cx| match now {
+            None => preview.clear(cx),
+            Some((path, _)) => {
+                preview.show(cx, &path);
+                if changed {
+                    preview.look_again(cx);
+                }
+            }
+        });
     }
 
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
@@ -703,10 +738,11 @@ impl Files {
         }
     }
 
-    /// Takes in what was found in a folder; the first pictures of one come up softly, unless
-    /// the theme holds things still.
+    /// Takes in what was found in a folder; the first pictures of one that shows without come up
+    /// softly, unless the theme holds things still.
     fn peeked(&mut self, ui: &mut Ui<Self>, of: peek::Of, found: peek::Found) {
-        if !self.peeks.made(&of, found) || ui.theme().shapes.glide == 0 {
+        let first = self.peeks.made(&of, found);
+        if !first || self.before.is_some() || ui.theme().shapes.glide == 0 {
             return;
         }
         if let Some(held) = self.peeks.held.get_mut(&of.path) {
@@ -716,17 +752,15 @@ impl Files {
         }
     }
 
-    /// Shows a folder's picture that has been painted.
-    fn painted(
-        &mut self,
-        ui: &mut Ui<Self>,
-        path: &Path,
-        look: peek::Look,
-        image: folder_art::Image,
-    ) {
-        if let Some(held) = self.peeks.with_photos(path) {
-            let still = Still::pixels(look.size, Format::Rgba, image.rgba);
-            held.made = Some((look, ui.picture(still)));
+    /// Shows the small picture of a file; where there is none any more, the one from before the
+    /// file changed stays a moment, for it may only be half written.
+    fn pictured(&mut self, ui: &mut Ui<Self>, of: thumbs::Of, thumb: Option<Thumb>) {
+        if let Some(thumb) = thumb {
+            let size = thumb.size;
+            self.pictures.coming += 1;
+            ui.picture_then(thumb.still(), move |picture| Msg::Pictured(of, picture, size));
+        } else if self.pictures.failed(of.clone()) {
+            ui.after(UNPICTURED, move || Msg::Unpictured(of.clone()));
         }
     }
 
@@ -740,13 +774,14 @@ impl Files {
 
     /// Paints what the listing or the path changed.
     fn changed(&mut self, ui: &mut Ui<Self>) {
+        self.settle(ui);
         self.follow(ui);
         self.status(ui);
         ui.invalidate_all();
     }
 
     fn status(&mut self, ui: &mut Ui<Self>) {
-        let listing = self.listing();
+        let listing = self.seen().listing;
         let count = |n: usize, what: &str| format!("{n} {what}{}", if n == 1 { "" } else { "s" });
         let mut said = format!(" {}", count(listing.len(), "item"));
         if let Some(shown) = &listing.shown {
@@ -903,8 +938,15 @@ impl Files {
     }
 
     fn turn_tab(&mut self, ui: &mut Ui<Self>, by: usize) {
-        self.current = (self.current + by) % self.tabs.len();
+        self.go_to_tab((self.current + by) % self.tabs.len());
         self.titles(ui);
+    }
+
+    fn go_to_tab(&mut self, at: usize) {
+        if at != self.current {
+            self.leave();
+            self.current = at;
+        }
     }
 }
 
@@ -913,7 +955,7 @@ impl App for Files {
 
     fn update(&mut self, ui: &mut Ui<Self>, msg: Msg) {
         match msg {
-            Msg::Tab(at) => self.current = at.min(self.tabs.len() - 1),
+            Msg::Tab(at) => self.go_to_tab(at.min(self.tabs.len() - 1)),
             Msg::CloseTab(at) => self.close_tab(ui, at),
             Msg::NewTab => {
                 let path = self.home().to_owned();
@@ -1029,14 +1071,28 @@ impl App for Files {
                 self.start(ui, ops::Op::Trash(paths));
             }
             Msg::Preview(event) => self.previewed(ui, event),
-            Msg::Thumb(of, thumb) => {
-                let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
-                self.pictures.made(of, made);
+            Msg::Thumb(of, thumb) => self.pictured(ui, of, thumb),
+            Msg::Pictured(of, picture, size) => {
+                self.pictures.coming -= 1;
+                self.pictures.made(of, Some((picture, size)));
             }
+            Msg::Unpictured(of) => self.pictures.gone(&of),
+            Msg::Fetched if self.before.is_none() => return,
+            Msg::Fetched => {}
+            Msg::Late => self.go_over(ui),
             Msg::Peek(of, found) => self.peeked(ui, of, found),
             Msg::Stir(path) => self.stirred(ui, path),
             Msg::Again(path) => self.peeks.again(&path),
-            Msg::Painted(path, look, image) => self.painted(ui, &path, look, image),
+            Msg::Painted(path, look, image) => {
+                let still = Still::pixels(look.size, Format::Rgba, image.rgba);
+                ui.picture_then(still, move |picture| Msg::Drawn(path.clone(), look, picture));
+            }
+            Msg::Drawn(path, look, picture) => {
+                if let Some(held) = self.peeks.with_photos(&path) {
+                    held.made = Some((look, picture));
+                }
+            }
+            Msg::Plain(look, picture) => _ = self.peeks.plain.insert(look, Some(picture)),
             Msg::Rise(path, up) => {
                 if let Some(held) = self.peeks.held.get_mut(&path) {
                     held.rise = up;
@@ -1140,6 +1196,9 @@ fn detail(facts: &crate::preview::Facts) -> String {
 /// From a change in a shown folder to looking into it again.
 const AGAIN: Duration = Duration::from_secs(1);
 
+/// How long a file that has changed may be without a picture before it loses the one it had.
+const UNPICTURED: Duration = Duration::from_secs(1);
+
 /// How long what is found in a folder takes to come up.
 const RISE: Duration = Duration::from_millis(280);
 
@@ -1226,12 +1285,15 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     ui.set_collapsed(side, !shows.side);
     let pictures = Pictures::default();
     let sender = ui.sender();
-    pictures.start(&thumbs, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
+    let fetched = ui.sender();
+    let tell = move |of, thumb| sender.post(Msg::Thumb(of, thumb));
+    pictures.start(&thumbs, &types, tell, move || fetched.post(Msg::Fetched));
     let peeks = Peeks::default();
     let sender = ui.sender();
     peeks.start(&thumbs, &by_name, move |news| {
         sender.post(match news {
             News::Found(of, found) => Msg::Peek(of, found),
+            News::Fetched => Msg::Fetched,
             News::Stirred(path) => Msg::Stir(path),
             News::Painted(path, look, image) => Msg::Painted(path, look, image),
         })
@@ -1259,6 +1321,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         env,
         tabs: Vec::new(),
         current: 0,
+        before: None,
         strip,
         status,
         pending: None,
@@ -1554,12 +1617,12 @@ mod tests {
         std::fs::write(home.join(".dot"), "x").unwrap();
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         let at = settings::OPTIONS.iter().position(|option| option.name == "hidden").unwrap();
-        app.set(&mut ui, at, "on");
+        app.update(&mut ui, Msg::Set(at, "on".to_owned()));
         until(&mut ui, &mut app, |app| app.listing().len() == 3);
         let folder = app.env.settings.clone();
         until(&mut ui, &mut app, |_| Settings::load(&folder).settings.hidden);
         let at = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
-        app.set(&mut ui, at, "grid");
+        app.update(&mut ui, Msg::Set(at, "grid".to_owned()));
         app.changed(&mut ui);
         until(&mut ui, &mut app, |app| app.across > 1);
         press(&mut ui, &mut app, ',', false);
@@ -1741,7 +1804,7 @@ mod tests {
         let (mut ui, mut app, _) = window("app-below");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         let at = settings::OPTIONS.iter().position(|option| option.name == "preview").unwrap();
-        app.set(&mut ui, at, "below");
+        app.update(&mut ui, Msg::Set(at, "below".to_owned()));
         for _ in 0..2 {
             ui.frame(&mut app, &mut Vec::new());
             let (folder, side) = (ui.rect(app.panes.folder), ui.rect(app.panes.side));
@@ -1778,7 +1841,7 @@ mod tests {
         app.close_tab(&mut ui, 1);
         ui.frame(&mut app, &mut Vec::new());
         let at = settings::OPTIONS.iter().position(|option| option.name == "open").unwrap();
-        app.set(&mut ui, at, "single");
+        app.update(&mut ui, Msg::Set(at, "single".to_owned()));
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         ui.frame(&mut app, &mut Vec::new());
         click(&mut ui, &mut app, 0);
@@ -1796,7 +1859,7 @@ mod tests {
         };
         assert_eq!((rows(&app, 0), rows(&app, 1)), (1, 1));
         let at = settings::OPTIONS.iter().position(|option| option.name == "rows").unwrap();
-        app.set(&mut ui, at, "roomy");
+        app.update(&mut ui, Msg::Set(at, "roomy".to_owned()));
         ui.frame(&mut app, &mut Vec::new());
         assert_eq!((rows(&app, 0), rows(&app, 1)), (2, 2));
     }
@@ -1810,7 +1873,7 @@ mod tests {
         hand.ask_trash = false;
         hand.save(&config).unwrap();
         let at = settings::OPTIONS.iter().position(|option| option.name == "hidden").unwrap();
-        app.set(&mut ui, at, "on");
+        app.update(&mut ui, Msg::Set(at, "on".to_owned()));
         drop(app);
         let kept = Settings::load(&config).settings;
         assert!(kept.hidden && !kept.ask_trash);
