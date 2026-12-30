@@ -6,9 +6,9 @@ use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
-use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
+use qxtui::core::{Cx, Drag, DragData, DropEffect, Flags, Offer, View, Widget};
 use qxtui::render::{Style, width};
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::carry;
 use super::paint::{ink, row_colors, target_colors};
@@ -55,13 +55,91 @@ pub struct Sidebar {
     top: i32,
     /// The place that what is dragged over the window would go into.
     over: Option<usize>,
+    /// A bookmark pressed, which may be dragged up or down.
+    armed: Option<(String, String, (i32, i32))>,
+    /// The row under which what is dragged would be put among the bookmarks.
+    line: Option<i32>,
+    /// A folder is carried over the list while there is no bookmark yet.
+    offering: bool,
+}
+
+/// A bookmark of the sidebar being dragged, by its address.
+struct Marked(String);
+
+/// Where among the bookmarks something would be put.
+#[derive(Debug, PartialEq)]
+struct Slot {
+    /// The row the line is drawn under, counted from the list's first.
+    under: i32,
+    /// The bookmark it would come ahead of; `None`: it would be the last.
+    before: Option<String>,
+}
+
+/// The slot a drag over row `y` means. `part` says how far down its cell the pointer is,
+/// where that is known; `moving` is the bookmark dragged, if it is one.
+fn slot_at(items: &[Item], y: i32, part: Option<f32>, moving: Option<&str>) -> Option<Slot> {
+    let Some(start) = bookmarks_head(items) else {
+        // none yet: the blank row under the user's own places is where the first goes
+        let at = items.iter().position(|item| matches!(item, Item::Gap))?;
+        let under = rows(&items[..at]);
+        return (y == under && moving.is_none()).then_some(Slot { under, before: None });
+    };
+    let head = rows(&items[..start]);
+    let rest = items[start + 1..].iter();
+    let marks: Vec<&str> = rest
+        .map_while(|item| match item {
+            Item::Place { role: Role::Mark(address), .. } => Some(address.as_str()),
+            _ => None,
+        })
+        .collect();
+    let count = marks.len() as i32;
+    let row = y - head - 1;
+    let slot = match () {
+        () if row == -1 => 0,
+        // the blank row that ends the section
+        () if row == count => count,
+        () if row < 0 || row > count => return None,
+        () => match (part, moving.and_then(|a| marks.iter().position(|m| *m == a))) {
+            (Some(part), Some(_)) => row + i32::from(part >= 0.5),
+            // the middle of a row is the folder itself
+            (Some(part), None) if part < 0.25 => row,
+            (Some(part), None) if part >= 0.75 => row + 1,
+            (None, Some(from)) => row + i32::from(row > from as i32),
+            _ => return None,
+        },
+    };
+    let before = marks.get(slot as usize).map(|&address| address.to_owned());
+    Some(Slot { under: head + slot, before })
+}
+
+fn bookmarks_head(items: &[Item]) -> Option<usize> {
+    items.iter().position(|item| matches!(item, Item::Head(title) if *title == "BOOKMARKS"))
+}
+
+impl Sidebar {
+    fn slot(&self, cx: &Cx<'_, Files, ()>, drag: &Drag, at: qxtui::Point) -> Option<Slot> {
+        let high = cx.ui.cell_pixels().h;
+        let part = drag
+            .pixel()
+            .filter(|_| high > 0)
+            .map(|pixel| (pixel.y - drag.at().y * high) as f32 / high as f32);
+        let moving = drag.payload().downcast_ref::<Marked>().map(|marked| marked.0.as_str());
+        slot_at(&cx.app.places, at.y + self.top, part, moving)
+    }
+
+    /// Draws the line where a drop would put something, or takes it away.
+    fn point(&mut self, cx: &mut Cx<'_, Files, ()>, under: Option<i32>) {
+        if std::mem::replace(&mut self.line, under) != under {
+            cx.ui.repaint();
+        }
+    }
 }
 
 impl Widget<Files> for Sidebar {
     type Event = ();
 
     fn flags(&self) -> Flags {
-        Flags { clickable: true, as_painted: true, ..Flags::default() }
+        Flags { clickable: true, as_painted: true, captures_mouse: true, ..Flags::default() }
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
@@ -144,9 +222,54 @@ impl Widget<Files> for Sidebar {
             }
             y += 1;
         }
+        if self.offering
+            && let Some(at) = cx.app.places.iter().position(|item| matches!(item, Item::Gap))
+        {
+            let y = rows(&cx.app.places[..at]) - self.top;
+            canvas.text(1, y, "BOOKMARKS", ink(theme.dim, theme.panel_bg));
+        }
+        // under the row, so that the names stay readable and nothing moves to make room
+        if let Some(under) = self.line {
+            let y = under - self.top;
+            for x in 0..width {
+                if let Some(cell) = canvas.cell(x, y)
+                    && cell.ch() == ' '
+                {
+                    cell.fg = theme.accent;
+                }
+            }
+            canvas.style(0, y, width, Style::UNDERLINE);
+        }
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+        let y = event.y - cx.ui.rect().y + self.top;
+        match event.kind {
+            MouseKind::Press if event.button == 0 => {
+                let pressed = item_at(&cx.app.places, y).map(|at| &cx.app.places[at]);
+                self.armed = match pressed {
+                    Some(Item::Place { name, role: Role::Mark(address), .. }) => {
+                        Some((address.clone(), name.clone(), (event.x, event.y)))
+                    }
+                    _ => None,
+                };
+                return false;
+            }
+            MouseKind::Release => self.armed = None,
+            MouseKind::Motion if event.button == 0 => {
+                if let Some((address, label, _)) =
+                    self.armed.take_if(|(.., from)| *from != (event.x, event.y))
+                {
+                    let payload = Box::new(Marked(address));
+                    let data =
+                        DragData { payload, label, count: 1, lift: None, ..DragData::default() };
+                    let me = cx.ui.me();
+                    cx.ui.begin_drag(me, data, qxtui::Point::new(event.x, event.y));
+                    return true;
+                }
+            }
+            _ => {}
+        }
         let step = match event.kind {
             MouseKind::WheelUp => -3,
             MouseKind::WheelDown => 3,
@@ -162,6 +285,11 @@ impl Widget<Files> for Sidebar {
         }
         let at = item_at(&cx.app.places, event.y - rect.y + self.top);
         std::mem::replace(&mut self.hover, at) != at || step != 0
+    }
+
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        let at = item_at(&cx.app.places, at.y - cx.rect().y + self.top)?;
+        matches!(cx.app.places[at], Item::Place { .. }).then_some(PointerShape::Hand)
     }
 
     fn menu(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {
@@ -200,6 +328,23 @@ impl Widget<Files> for Sidebar {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.drop_effect(drag, &into);
         }
+        let slot = self.slot(cx, drag, at);
+        if drag.payload().downcast_ref::<Marked>().is_some() {
+            self.point(cx, slot.as_ref().map(|slot| slot.under));
+            return slot.map_or(DropEffect::None, |_| DropEffect::Move);
+        }
+        let carried = drag.payload().downcast_ref::<carry::Carried>();
+        let folders = carried.and_then(|carried| carried.only_folders());
+        let unmarked = folders.is_some() && bookmarks_head(&cx.app.places).is_none();
+        if let Some((slot, first)) = slot.zip(folders.and_then(<[_]>::first)) {
+            let spot = carry::Spot { into: first.clone(), opens: None, marks: true };
+            *cx.app.spot.borrow_mut() = Some(spot);
+            (self.over, self.offering) = (None, unmarked);
+            self.point(cx, Some(slot.under));
+            cx.ui.repaint();
+            return DropEffect::Link;
+        }
+        self.point(cx, None);
         let over = item_at(&cx.app.places, at.y + self.top);
         // the list of recent files takes none, and is one to say so
         let over = over.and_then(|at| match &cx.app.places[at] {
@@ -212,18 +357,21 @@ impl Widget<Files> for Sidebar {
         let over = over.filter(|_| effect != DropEffect::None);
         drag.makes_way |= over.is_some();
         if let Some((_, into)) = &over {
-            let spot = carry::Spot { into: into.clone(), opens: None };
+            let spot = carry::Spot { into: into.clone(), opens: None, marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
         let over = over.map(|over| over.0);
-        if std::mem::replace(&mut self.over, over) != over {
+        // only a drag that is taken is sure to be heard leaving
+        let offering = unmarked && effect != DropEffect::None;
+        let offered = std::mem::replace(&mut self.offering, offering) != offering;
+        if std::mem::replace(&mut self.over, over) != over || offered {
             cx.ui.repaint();
         }
         effect
     }
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
-        self.over = None;
+        (self.over, self.line, self.offering) = (None, None, false);
         cx.ui.repaint();
     }
 
@@ -237,6 +385,19 @@ impl Widget<Files> for Sidebar {
         if drag.offer().is_some_and(Offer::is_pasted) {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.take_drop(&mut cx.ui, drag, into);
+        }
+        let slot = self.slot(cx, drag, at);
+        self.offering = false;
+        if let Some(marked) = drag.payload().downcast_ref::<Marked>() {
+            if let Some(slot) = slot {
+                let address = std::slice::from_ref(&marked.0);
+                cx.app.move_marks(&mut cx.ui, address, slot.before.as_deref());
+            }
+            return;
+        }
+        let carried = drag.payload().downcast_ref::<carry::Carried>();
+        if let Some((folders, slot)) = carried.and_then(|c| c.only_folders()).zip(slot) {
+            return cx.app.mark_at(&mut cx.ui, folders, slot.before.as_deref());
         }
         let Some(at) = item_at(&cx.app.places, at.y + self.top) else { return };
         if let Item::Place { path, .. } = &cx.app.places[at]
@@ -348,4 +509,49 @@ fn row_at(items: &[Item], y: i32) -> Option<(usize, i32)> {
         row += rows;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_edges_of_a_bookmark_are_between_it_and_the_next() {
+        let place = |role| Item::Place {
+            name: String::new(),
+            path: PathBuf::new(),
+            sign: Sign::Folder,
+            letter: "",
+            tint: Color::DEFAULT,
+            full: None,
+            role,
+        };
+        let mark = |address: &str| place(Role::Mark(address.to_owned()));
+        let items = [
+            place(Role::Folder),
+            Item::Gap,
+            Item::Head("BOOKMARKS"),
+            mark("a"),
+            mark("b"),
+            Item::Gap,
+        ];
+        let slot = |y, part, moving| slot_at(&items, y, part, moving);
+        let before =
+            |under, before: Option<&str>| Some(Slot { under, before: before.map(str::to_owned) });
+        // the heading, and the blank row under the last
+        assert_eq!(slot(2, None, None), before(2, Some("a")));
+        assert_eq!(slot(5, None, None), before(4, None));
+        // a folder: the edges of a row are beside it, its middle is into it
+        assert_eq!(slot(4, Some(0.1), None), before(3, Some("b")));
+        assert_eq!(slot(4, Some(0.5), None), None);
+        assert_eq!(slot(4, Some(0.9), None), before(4, None));
+        assert_eq!(slot(4, None, None), None);
+        // a bookmark: by the half, or by the way it is going
+        assert_eq!(slot(4, Some(0.4), Some("a")), before(3, Some("b")));
+        assert_eq!(slot(4, None, Some("a")), before(4, None));
+        assert_eq!(slot(3, None, Some("b")), before(2, Some("a")));
+        // the places above are not bookmarks
+        assert_eq!(slot(0, None, None), None);
+        assert_eq!(slot(1, None, Some("a")), None);
+    }
 }

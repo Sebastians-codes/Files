@@ -115,6 +115,8 @@ struct Tab {
     shelf: Option<places::Shelf>,
     /// The tab's other half, while it shows two folders.
     other: Option<Box<Tab>>,
+    /// The width and height the list was last laid out in, and whether the cursor showed.
+    laid: Option<(i32, i32, bool)>,
     /// Which side of the window this half is on.
     right: bool,
     /// Entries beside each other in the view: one in the list, more in the grid.
@@ -195,7 +197,8 @@ pub enum Msg {
     Found(u64, crate::read::Found),
     FindText(String),
     FindEnter,
-    FindWithin(Within),
+    /// What to search, and whether a key chose it.
+    FindWithin(Within, bool),
     Reveal,
     Job(u64, ops::Event),
     Done(u64, ops::Summary),
@@ -450,6 +453,7 @@ impl Files {
         let shelf = self.new_shelf(&path);
         Tab {
             shelf,
+            laid: None,
             view,
             folder: Files::read(ui, path, &look),
             listing: Listing::new(look),
@@ -1073,6 +1077,7 @@ impl Files {
             }
             PreviewEvent::Shown(_)
             | PreviewEvent::Failed
+            | PreviewEvent::Filled(_)
             | PreviewEvent::Light(_)
             | PreviewEvent::Left { .. } => {}
         }
@@ -1449,8 +1454,12 @@ impl App for Files {
                     self.enter(ui);
                 }
             }
-            Msg::FindWithin(within) => {
+            Msg::FindWithin(within, by_key) => {
                 self.open_find(ui, within);
+                // a click hands the keyboard back to the field; the arrows go on choosing
+                if by_key {
+                    ui.focus(self.bar.within);
+                }
                 self.changed(ui);
             }
             Msg::Reveal => match self.here() {
@@ -2042,6 +2051,7 @@ pub(super) mod tests {
     use crate::settings::GridSize;
     use qxtui::Size;
     use qxtui::terminal::{HeadlessHandle, HeadlessTerminal, Terminal, Waker};
+    use qxtui::widgets::button_width;
 
     /// The window on a home of the test's own, with no terminal.
     pub fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
@@ -2209,6 +2219,40 @@ pub(super) mod tests {
         (screen[y][..screen[y].find(text).unwrap()].chars().count(), y)
     }
 
+    #[test]
+    fn the_pointer_is_a_hand_over_the_bar_s_buttons_and_the_search_choice() {
+        let (mut ui, mut app, _, _, terminal) = dropping("app-hand");
+        let shape_at = |ui: &mut Ui<Files>, app: &mut Files, (x, y): (usize, usize)| {
+            // from a bare cell, so that the shape is said again
+            for (x, y) in [(99, 29), (x, y)] {
+                terminal.take_output();
+                terminal.input(format!("\x1b[<35;{};{}M", x + 1, y + 1).as_bytes());
+                ui.turn(app);
+                ui.drain();
+            }
+            let out = String::from_utf8_lossy(&terminal.take_output()).into_owned();
+            let said = out.rsplit_once("\x1b]22;").map(|(_, rest)| rest.split('\x1b').next());
+            said.flatten().unwrap_or("").to_owned()
+        };
+        let up = cell_of(&mut ui, &mut app, "↑");
+        assert_eq!(shape_at(&mut ui, &mut app, up), "pointer");
+        // between it and the path
+        assert_eq!(shape_at(&mut ui, &mut app, (up.0 + 2, up.1)), "");
+        let place = cell_of(&mut ui, &mut app, "Trash");
+        assert_eq!(shape_at(&mut ui, &mut app, place), "pointer", "a place of the sidebar");
+
+        app.open_find(&mut ui, Within::Names);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        let names = cell_of(&mut ui, &mut app, "Names");
+        assert_eq!(shape_at(&mut ui, &mut app, names), "pointer");
+        app.sort_by(Sort::Name);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        let best = cell_of(&mut ui, &mut app, "Best first");
+        assert_eq!(shape_at(&mut ui, &mut app, best), "pointer");
+    }
+
     fn base64(bytes: &[u8]) -> String {
         const ABC: &[u8] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
         let mut said = String::new();
@@ -2343,6 +2387,7 @@ pub(super) mod tests {
         app.go_to_tab(0);
         app.titles(&mut ui);
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        drawn_tab(&mut ui, &mut app, "box");
         assert_eq!(cell_of(&mut ui, &mut app, "box").1, 0, "the tab is what the pointer is on");
         paste_on(&mut ui, &mut app, &input, "box", &from.join("c"));
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
@@ -2419,7 +2464,22 @@ pub(super) mod tests {
         for _ in 0..3 {
             ui.frame(&mut app, &mut Vec::new());
         }
-        assert!(ui.rect(app.bar.field).w >= 18, "{:?}", ui.rect(app.bar.field));
+        assert!(ui.rect(app.bar.field).w >= 16, "{:?}", ui.rect(app.bar.field));
+        app.sort_by(Sort::Name);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        let bar = ui.screen().row_text(3);
+        assert!(bar.contains("Best first"), "{bar}");
+        // the field gives way before the button loses a column
+        for wide in [51, 49, 46] {
+            ui.resize(wide, 20);
+            for _ in 0..3 {
+                ui.frame(&mut app, &mut Vec::new());
+            }
+            let best = ui.rect(app.bar.within).right() + button_width("Best first") + 2;
+            assert!(best <= wide, "{wide}: ends at {best}, {:?}", ui.rect(app.bar.field));
+            assert!(ui.rect(app.bar.field).w >= 8, "{wide}: {:?}", ui.rect(app.bar.field));
+        }
     }
 
     #[test]
@@ -2456,6 +2516,13 @@ pub(super) mod tests {
         assert_eq!(ui.focused(), Some(app.bar.field.raw()));
         click(&mut ui, &mut app, strip.x + 2, strip.y);
         assert!(app.tab().find.as_ref().is_some_and(|find| find.within == Within::Names));
+        // chosen by the arrows, the keyboard stays with the choice and the next one goes on
+        ui.focus(app.bar.within);
+        for (arrow, within) in [(Key::Right, Within::Contents), (Key::Left, Within::Names)] {
+            key(&mut ui, &mut app, arrow);
+            frames(&mut ui, &mut app);
+            assert!(app.tab().find.as_ref().is_some_and(|find| find.within == within));
+        }
         // sorted, the way back to the best first stands beside them and is pressed
         app.sort_by(Sort::Name);
         app.changed(&mut ui);
@@ -2504,6 +2571,12 @@ pub(super) mod tests {
         ui.frame(&mut app, &mut Vec::new());
         let screen: Vec<String> = (0..30).map(|y| ui.screen().row_text(y)).collect();
         assert!(screen.join("\n").contains("2: hay and a Pin here"), "{screen:#?}");
+        // below the tile, so that the name under the pointer stays readable
+        let tile = (0..pane.h).filter(|&y| Pane::index(&app, pane.w, at.0, y) == Some(0));
+        let under = pane.y + tile.last().unwrap();
+        let said = screen.iter().position(|row| row.contains("2: hay")).unwrap();
+        assert!(said as i32 > under, "{said} by {under}: {screen:#?}");
+        assert!(screen.join("\n").contains("a.txt"), "{screen:#?}");
     }
 
     #[test]
@@ -2980,6 +3053,45 @@ pub(super) mod tests {
         until(ui, app, |app| app.before.is_none());
         for _ in 0..3 {
             ui.frame(app, &mut Vec::new());
+        }
+    }
+
+    /// Draws until the tab strip names `title`, which follows the folder's opening.
+    fn drawn_tab(ui: &mut Ui<Files>, app: &mut Files, title: &str) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !ui.screen().row_text(0).contains(title) {
+            assert!(Instant::now() < limit, "no tab {title}: {}", ui.screen().row_text(0));
+            ui.turn(app);
+            ui.frame(app, &mut Vec::new());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn a_smaller_window_keeps_the_chosen_row_in_sight() {
+        let (mut ui, mut app, home) = window("app-squeezed");
+        for n in 0..60 {
+            std::fs::write(home.join(format!("file{n:02}")), "y").unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 62);
+        let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+        for mode in ["details", "grid"] {
+            app.set(&mut ui, view, mode);
+            app.changed(&mut ui);
+            ui.resize(100, 40);
+            frames(&mut ui, &mut app);
+            key(&mut ui, &mut app, Key::Home);
+            for _ in 0..3 {
+                key(&mut ui, &mut app, Key::Down);
+            }
+            frames(&mut ui, &mut app);
+            let entry = app.listing().entry(app.listing().cursor).unwrap();
+            let name = entry.name.to_str().unwrap().to_owned();
+            let shows = |ui: &Ui<Files>, h| (0..h).any(|y| ui.screen().row_text(y).contains(&name));
+            assert!(shows(&ui, 40), "{mode}: {name}");
+            ui.resize(100, 14);
+            frames(&mut ui, &mut app);
+            assert!(shows(&ui, 14), "{mode}: {name}");
         }
     }
 
@@ -3543,6 +3655,93 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn the_first_bookmark_is_made_by_dragging_a_folder_under_the_places() {
+        let (mut ui, mut app, home) = carrying("app-carry-first-mark");
+        frames(&mut ui, &mut app);
+        let shows = |ui: &Ui<Files>| (0..30).any(|y| ui.screen().row_text(y).contains("BOOKMARKS"));
+        assert!(app.marks.is_empty() && !shows(&ui));
+        // a row that takes nothing keeps no word behind it
+        let nothing = at(&mut ui, &mut app, "NETWORK");
+        let list = at(&mut ui, &mut app, "note");
+        for end in [list, nothing] {
+            carry(&mut ui, &mut app, "box", nothing, false);
+            mouse(&mut ui, &mut app, MouseKind::Motion, end, false);
+            mouse(&mut ui, &mut app, MouseKind::Release, end, false);
+            frames(&mut ui, &mut app);
+            assert!(ui.drag().is_none() && !shows(&ui), "let go at {end:?}");
+        }
+        let trash = at(&mut ui, &mut app, "Trash");
+        // said where a drop is taken, and gone again on a row that takes nothing
+        carry(&mut ui, &mut app, "box", (trash.0, trash.1 + 1), false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(shows(&ui));
+        mouse(&mut ui, &mut app, MouseKind::Motion, nothing, false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(!shows(&ui));
+        mouse(&mut ui, &mut app, MouseKind::Release, nothing, false);
+        let under = (trash.0, trash.1 + 1);
+        carry(&mut ui, &mut app, "box", under, false);
+        ui.frame(&mut app, &mut Vec::new());
+        assert!(shows(&ui), "it says what the row is for");
+        assert!(ui.screen().row_text(29).contains("Add box to the sidebar"));
+        mouse(&mut ui, &mut app, MouseKind::Release, under, false);
+        frames(&mut ui, &mut app);
+        let marks: Vec<PathBuf> = app.marks.iter().filter_map(|mark| mark.path()).collect();
+        assert_eq!(marks, [home.join("box")]);
+    }
+
+    #[test]
+    fn folders_are_dragged_into_the_sidebar_and_bookmarks_up_and_down_it() {
+        let (mut ui, mut app, home) = carrying("app-carry-marks");
+        for name in ["tools", "more"] {
+            std::fs::create_dir(home.join(name)).unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 5);
+        app.mark(&mut ui, &home.join("tools"));
+        app.changed(&mut ui);
+        let kept = |app: &Files| -> Vec<String> {
+            let name = |path: PathBuf| path.file_name().unwrap().to_string_lossy().into_owned();
+            app.marks.iter().filter_map(|mark| mark.path()).map(name).collect()
+        };
+        let head = at(&mut ui, &mut app, "BOOKMARKS");
+        carry(&mut ui, &mut app, "box", head, false);
+        assert!(ui.screen().row_text(29).contains("Add box to the sidebar"));
+        mouse(&mut ui, &mut app, MouseKind::Release, head, false);
+        assert_eq!(kept(&app), ["box", "tools"]);
+        assert!(home.join("box").is_dir() && app.jobs.is_empty(), "nothing moves");
+
+        // the blank row under the last one
+        let last = (head.0, head.1 + 3);
+        carry(&mut ui, &mut app, "more", last, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, last, false);
+        assert_eq!(kept(&app), ["box", "tools", "more"]);
+
+        // a file is nothing to keep there
+        carry(&mut ui, &mut app, "note", head, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, head, false);
+        assert_eq!(kept(&app).len(), 3);
+
+        // a bookmark takes the place of the one it is let go on
+        let (first, third) = ((head.0 + 4, head.1 + 1), (head.0 + 4, head.1 + 3));
+        mouse(&mut ui, &mut app, MouseKind::Press, third, false);
+        mouse(&mut ui, &mut app, MouseKind::Motion, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, first, false);
+        assert_eq!(kept(&app), ["more", "box", "tools"]);
+        assert_eq!(app.tab().folder.path(), home, "a drag is no click");
+        // and downwards, ahead of the one it is let go above
+        mouse(&mut ui, &mut app, MouseKind::Press, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Motion, third, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, third, false);
+        assert_eq!(kept(&app), ["box", "tools", "more"]);
+        mouse(&mut ui, &mut app, MouseKind::Press, third, false);
+        mouse(&mut ui, &mut app, MouseKind::Motion, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Press, first, false);
+        mouse(&mut ui, &mut app, MouseKind::Release, first, false);
+        assert_eq!(app.tab().folder.path(), home.join("more"));
+    }
+
+    #[test]
     fn nothing_is_dragged_out_of_a_drives_trash() {
         let (mut ui, mut app, home) = carrying("app-carry-drive-trash");
         let uid = rustix::process::getuid().as_raw();
@@ -3570,6 +3769,7 @@ pub(super) mod tests {
         app.titles(&mut ui);
         until(&mut ui, &mut app, |app| app.current == 0 && app.listing().len() == 3);
         frames(&mut ui, &mut app);
+        drawn_tab(&mut ui, &mut app, "box");
         let onto = {
             let row = ui.screen().row_text(0);
             (row[..row.rfind("box").unwrap()].chars().count() as i32, 0)

@@ -221,6 +221,22 @@ fn what_is_dragged_out_of_an_archive_is_unpacked_and_nothing_is_dropped_into_one
 }
 
 #[test]
+fn a_folder_of_an_archive_is_no_bookmark() {
+    let (mut ui, mut app, home) = packed("app-inside-mark");
+    inside(&mut ui, &mut app, &home);
+    app.mark(&mut ui, &home.join("box"));
+    app.changed(&mut ui);
+    ui.frame(&mut app, &mut Vec::new());
+    let head = at(&mut ui, &mut app, "BOOKMARKS");
+    let folder = at(&mut ui, &mut app, " d ");
+    mouse(&mut ui, &mut app, MouseKind::Press, (folder.0 + 1, folder.1), false);
+    mouse(&mut ui, &mut app, MouseKind::Motion, (folder.0 + 2, folder.1), false);
+    mouse(&mut ui, &mut app, MouseKind::Motion, head, false);
+    mouse(&mut ui, &mut app, MouseKind::Release, head, false);
+    assert_eq!(app.marks.len(), 1);
+}
+
+#[test]
 fn an_archive_that_hides_its_names_asks_for_the_passphrase() {
     let (mut ui, mut app, home) = window("app-inside-sealed");
     let made = Command::new("7z")

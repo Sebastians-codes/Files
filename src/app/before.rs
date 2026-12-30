@@ -300,12 +300,18 @@ impl Files {
             return None;
         }
         self.tab_mut().across = flow.shape.across as isize;
+        // a line dragged or a smaller window takes no row from sight that was in it
+        let squeezed =
+            self.tab().laid.is_some_and(|(w, h, seen)| seen && (w, h) != (room.w, room.h));
         let listing = self.listing_mut();
         let mut offset = listing.offset;
-        if std::mem::take(&mut listing.reveal) {
+        if std::mem::take(&mut listing.reveal) || squeezed {
             offset = flow.reveal(offset, listing.cursor, room.h);
         }
         listing.scroll_to(&flow, room.h, offset);
+        let seen = flow.sees(listing.offset, listing.cursor, room.h);
+        self.tab_mut().laid = Some((room.w, room.h, seen));
+        let listing = self.listing();
         let shown = flow.shown(listing.offset, room.h);
         // the rows of a search are not the folder's
         if self.tab().find.is_none() {

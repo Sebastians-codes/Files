@@ -74,6 +74,8 @@ pub(super) enum Read {
     Small(Picture),
     Text(Result<(Text, Vec<usize>), Failed>),
     Words(Words),
+    /// The terminal has a picture of a book.
+    Illustration(Arc<str>, Picture),
 }
 
 impl Preview {
@@ -146,7 +148,7 @@ impl Preview {
     }
 
     /// Takes a picture of a page to the terminal: once it is there, `read` says what it is.
-    fn bring_read<A: App>(
+    pub(super) fn bring_read<A: App>(
         &self,
         cx: &mut Cx<'_, A, PreviewEvent>,
         still: Still,
@@ -289,6 +291,16 @@ impl Preview {
     where
         A::Msg: Send,
     {
+        let read = match read {
+            Read::Illustration(name, picture) => {
+                if let Some(book) = self.book_mut() {
+                    book.drawn(&name, Some(picture));
+                    cx.ui.repaint();
+                }
+                return;
+            }
+            read => read,
+        };
         match (read, &mut self.content) {
             (Read::Chapters(chapters), _) => {
                 if let Some(reading) = &mut self.reading {

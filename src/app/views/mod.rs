@@ -306,6 +306,18 @@ impl Widget<Files> for Pane {
         hint
     }
 
+    // a hint over a hit must not cover the name it is about
+    fn hover_rect(&self, cx: &View<'_, Files>, item: u64) -> Option<Rect> {
+        let at = usize::try_from(item).ok()?;
+        cx.app.look_at_side(self.right);
+        let tab = cx.app.tab();
+        let flow = flow(&tab.listing, mode(tab.view, self.width), cx.app.step_of(tab), self.width);
+        let tile = flow.rect(at, tab.listing.offset);
+        cx.app.aside.set(false);
+        let pane = cx.rect();
+        Some(Rect::new(pane.x + tile.x, pane.y + tile.y, tile.w, tile.h))
+    }
+
     fn drag_over(
         &mut self,
         cx: &mut Cx<'_, Files, ()>,
@@ -336,7 +348,7 @@ impl Widget<Files> for Pane {
         let over = under.filter(|_| takes);
         if takes {
             let opens = over.as_ref().map(|_| Some(self.right));
-            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens });
+            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens, marks: false });
         }
         cx.app.aside.set(false);
         self.comes_over(cx, over, whole);

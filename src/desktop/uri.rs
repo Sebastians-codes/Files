@@ -36,7 +36,8 @@ pub fn to_path(uri: &str) -> Option<PathBuf> {
     (!bytes.contains(&0)).then(|| PathBuf::from(OsString::from_vec(bytes)))
 }
 
-fn decode(text: &str) -> Vec<u8> {
+/// The bytes meant by a text with `%20` and the like in it.
+pub fn decode(text: &str) -> Vec<u8> {
     let b = text.as_bytes();
     let hex = |i: usize| b.get(i).and_then(|&c| (c as char).to_digit(16));
     let mut out = Vec::with_capacity(b.len());

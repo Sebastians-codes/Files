@@ -124,6 +124,15 @@ impl Listing {
         shown.iter().any(|e| self.picked.contains(&e.id) && e.is_folder())
     }
 
+    /// Whether an action would take folders and nothing else.
+    pub fn targets_all_folders(&self) -> bool {
+        let Some(shown) = &self.shown else { return false };
+        if self.picked.is_empty() {
+            return self.targets_hold_folder();
+        }
+        shown.iter().filter(|e| self.picked.contains(&e.id)).all(|e| e.is_folder())
+    }
+
     /// What an action takes: the rows shown as selected, in the order shown.
     pub fn targets(&self) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };

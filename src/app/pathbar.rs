@@ -6,7 +6,7 @@ use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Styled, View, Widget};
 use qxtui::render::{Style, width};
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::Files;
 use super::carry;
@@ -206,6 +206,10 @@ impl Widget<Files> for PathBar {
         before != self.spot(x).map(|spot| spot.0)
     }
 
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        self.spot(at.x - cx.rect().x).map(|_| PointerShape::Hand)
+    }
+
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
         let Some((_, _, act)) = self.spot(at.x) else { return };
         match act.clone() {
@@ -237,7 +241,7 @@ impl Widget<Files> for PathBar {
         let effect = part.as_ref().map_or(DropEffect::None, |path| cx.app.drop_answer(drag, path));
         let lit = (effect != DropEffect::None).then_some(at.x);
         if let Some(into) = part.filter(|_| lit.is_some()) {
-            let spot = carry::Spot { into, opens: Some(self.side) };
+            let spot = carry::Spot { into, opens: Some(self.side), marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
         if std::mem::replace(&mut self.hover, lit) != lit {

@@ -9,3 +9,4 @@ pub mod settings;
 #[cfg(test)]
 mod testing;
 pub mod usage;
+pub mod zip;

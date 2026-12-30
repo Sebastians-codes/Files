@@ -251,6 +251,14 @@ impl Flow {
         offset.min(from as i32).max(least as i32)
     }
 
+    /// Whether all of the entry `at` shows, scrolled by `offset` lines.
+    pub fn sees(&self, offset: i32, at: usize, height: i32) -> bool {
+        let line = self.lines.line_of(at);
+        let room = height - self.shape.head;
+        usize::try_from(offset).is_ok_and(|first| first <= line)
+            && self.lines.top(line + 1) - self.scrolled(offset) <= room
+    }
+
     /// The lines that show, one cut off at the bottom among them.
     pub fn showing(&self, offset: i32, height: i32) -> Range<usize> {
         let first = usize::try_from(offset).unwrap_or(0).min(self.lines.count());

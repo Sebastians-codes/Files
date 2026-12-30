@@ -10,6 +10,7 @@ use super::*;
 use crate::preview::bar::Does;
 use crate::testing::Keeper;
 
+mod book;
 mod paper;
 
 /// Takes the sound and lets nobody hear it.
@@ -62,6 +63,7 @@ impl Rig {
                 ("wav", "audio/x-wav"),
                 ("pdf", "application/pdf"),
                 ("gif", "image/gif"),
+                ("html", "text/html"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
