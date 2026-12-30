@@ -2202,6 +2202,12 @@ mod tests {
         ui.frame(&mut app, &mut Vec::new());
         let screen: Vec<String> = (0..30).map(|y| ui.screen().row_text(y)).collect();
         assert!(screen.join("\n").contains("2: hay and a Pin here"), "{screen:#?}");
+        // below the tile, so that the name under the pointer stays readable
+        let tile = (0..pane.h).filter(|&y| Pane::index(&app, pane.w, at.0, y) == Some(0));
+        let under = pane.y + tile.last().unwrap();
+        let said = screen.iter().position(|row| row.contains("2: hay")).unwrap();
+        assert!(said as i32 > under, "{said} by {under}: {screen:#?}");
+        assert!(screen.join("\n").contains("a.txt"), "{screen:#?}");
     }
 
     #[test]
