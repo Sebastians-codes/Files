@@ -30,6 +30,12 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// The files another program can be given. An archive's entries are none until they
+    /// are unpacked, so they stay in this window.
+    fn leaving(&self) -> Option<Vec<PathBuf>> {
+        self.unpacked.is_none().then(|| self.paths.clone())
+    }
+
     /// Those of them that a drop into `into` would do something with.
     fn sources(&self, into: &Path) -> Vec<PathBuf> {
         let moves = |path: &&PathBuf| path.parent() != Some(into) && !into.starts_with(path);
@@ -146,8 +152,13 @@ impl Files {
             paths,
         };
         let count = carried.paths.len();
+        let files = carried.leaving();
         let data = DragData { payload: Box::new(carried), label, count, lift: None };
-        ui.begin_drag(pane, data, Point::new(event.x, event.y))
+        let begun = ui.begin_drag(pane, data, Point::new(event.x, event.y));
+        if let Some(files) = files.filter(|_| begun) {
+            ui.drag_files(files);
+        }
+        begun
     }
 
     fn kind_of_targets(&self) -> &'static str {
@@ -365,6 +376,19 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_that_are_on_disk_leave_the_window() {
+        let carried = |unpacked| Carried {
+            paths: vec!["/a/b".into()],
+            folders: false,
+            mounts: Vec::new(),
+            unpacked,
+        };
+        assert_eq!(carried(None).leaving(), Some(vec!["/a/b".into()]));
+        let archive = Some(("/a.zip".into(), vec!["b".into()]));
+        assert_eq!(carried(archive).leaving(), None);
+    }
 
     #[test]
     fn a_disk_is_what_is_mounted_over_a_path() {
