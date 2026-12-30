@@ -136,3 +136,17 @@ fn a_web_page_shows_as_a_page_and_by_a_key_as_its_source() {
     rig.write("s");
     assert!(rig.all().contains("second") && !rig.all().contains("<h1>"), "{}", rig.all());
 }
+
+#[test]
+fn a_picture_in_a_page_shows_also_where_the_terminal_keeps_none() {
+    let mut rig = Rig::new("view-page-picture");
+    rig.ffmpeg("red.png", &["color=c=red:s=96x96", "-frames:v", "1"]);
+    let page =
+        b"<p>above</p><img src=red.png alt='a red square'><img src=gone.png alt='not there'>";
+    open(&mut rig, "page.html", page);
+    rig.settle();
+    let all = rig.all();
+    assert!(all.contains("not there") && !all.contains("a red square"), "{all}");
+    assert!(all.contains("████"), "{all}");
+    assert!(rig.ui.pictures_can().colors == Colors::Blocks);
+}

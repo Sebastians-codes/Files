@@ -823,8 +823,8 @@ impl Preview {
     {
         let rect = cx.ui.rect();
         let area = self.areas(Size::new(rect.w, rect.h)).content;
-        let is_full = cx.ui.pictures_can().colors == Colors::Full;
-        let cell = is_full.then(|| cx.ui.cell_pixels());
+        let colors = cx.ui.pictures_can().colors;
+        let cell = picture_cell(colors, cx.ui.cell_pixels());
         let Content::Book(book) = &mut self.content else { return };
         if area.h < 1 || area.w < 4 {
             return;
@@ -1058,7 +1058,7 @@ impl Preview {
             Content::Code(code) => code.paint(canvas, area, bg),
             Content::Prose(prose) => prose.paint(canvas, area, bg),
             Content::Book(book) => {
-                let cell = (graphics.colors == Colors::Full).then_some(graphics.cell);
+                let cell = picture_cell(graphics.colors, graphics.cell);
                 book.paint(canvas, area, bg, cell);
             }
             Content::Media(stage) => stage.paint(canvas, area, &set),
@@ -1114,6 +1114,12 @@ impl Preview {
 
 /// From this height on the caption has a gap under it, and its second line.
 const SPACIOUS: i32 = 12;
+
+/// A cell's pixels, for the pictures in a text; none where no picture shows at all.
+fn picture_cell(colors: Colors, cell: Size) -> Option<Size> {
+    let known = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
+    (colors != Colors::None).then_some(known)
+}
 
 struct Areas {
     /// Of the chapters, beside the content.
@@ -1446,7 +1452,8 @@ where
                 }
                 match pixels {
                     Some(pixels) => {
-                        let cell = cx.ui.cell_pixels();
+                        let colors = cx.ui.pictures_can().colors;
+                        let cell = picture_cell(colors, cx.ui.cell_pixels()).unwrap_or(size);
                         let cells = Size::new(size.w / cell.w.max(1), size.h / cell.h.max(1));
                         let still = Still::pixels(size, Pixels::Rgba, pixels);
                         self.bring_read(cx, still, cells, move |picture| {
