@@ -50,13 +50,17 @@ pub(super) struct Opened {
     pub info: Info,
     /// Its picture's pixels, if it stands still.
     pub still: Option<(Fit, Vec<u8>)>,
+    /// The small picture's pixels otherwise: the bar floats on them until there is a frame.
+    pub small: Option<Level>,
 }
 
 /// Opens a file and decodes its picture for `room`, unless it is one that moves.
+/// `thumb`: the small picture there is of it already.
 pub(super) fn open(
     path: &Path,
     format: Format,
     known: Option<Info>,
+    thumb: Option<&Thumb>,
     room: &Room,
     cancel: &Cancel,
 ) -> Result<Opened, Failed> {
@@ -68,10 +72,12 @@ pub(super) fn open(
     stage.info = Some(info.clone());
     let set = &room.set;
     if set.colors == Colors::None {
-        return Ok(Opened { info, still: None });
+        return Ok(Opened { info, still: None, small: None });
     }
     let Some(fit) = stage.still(room.area, set, room.most) else {
-        return Ok(Opened { info, still: None });
+        let small = thumb.and_then(|thumb| media::unpacked(&thumb.png));
+        let small = small.map(|(size, bytes)| Level { size, bytes: bytes.to_vec() });
+        return Ok(Opened { info, still: None, small });
     };
     let drawn = |look: &Look| media::still(path, format, look, fit, 0.0, cancel);
     let pixels = if !stage.is_song() {
@@ -83,7 +89,7 @@ pub(super) fn open(
         stage::finish(&mut pixels, &fit, set.cell);
         Some(pixels)
     };
-    Ok(Opened { info, still: pixels.map(|pixels| (fit, pixels)) })
+    Ok(Opened { info, still: pixels.map(|pixels| (fit, pixels)), small: None })
 }
 
 /// What a file says of itself, for the line under its name. In the viewer a song's title stands
@@ -166,15 +172,17 @@ impl Preview {
             stage.made = fit;
             return;
         }
-        let (format, known) = (stage.format, stage.info.clone());
-        self.start(cx, move |cancel| Answer::Opened(open(&path, format, known, &room, cancel)));
+        let (format, known, thumb) = (stage.format, stage.info.clone(), stage.thumb.clone());
+        self.start(cx, move |cancel| {
+            Answer::Opened(open(&path, format, known, thumb.as_ref(), &room, cancel))
+        });
     }
 
     /// Takes in what a job found when it opened the file.
     pub(super) fn open_up<A: App>(
         &mut self,
         cx: &mut Cx<'_, A, PreviewEvent>,
-        Opened { info, still }: Opened,
+        Opened { info, still, small }: Opened,
     ) where
         A::Msg: Send,
     {
@@ -184,6 +192,7 @@ impl Preview {
         }
         let info_look = info.picture;
         stage.info = Some(info);
+        stage.small = small;
         if stage.is_song()
             && let (Some(info), Some(path)) = (&mut stage.info, &self.path)
         {

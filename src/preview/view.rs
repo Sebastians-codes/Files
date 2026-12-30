@@ -21,7 +21,7 @@ use super::code::{self, Code, Match};
 use super::find::{self, Find, Typed};
 use super::foot::Foot;
 use super::kind::{Format, Kind};
-use super::load::{self, Body, Looked, Small};
+use super::load::{self, Body, Looked};
 use super::loupe::Level;
 use super::media::{Fit, Info, Look};
 use super::pages::{self, Pages, Print, Zoom};
@@ -30,7 +30,7 @@ use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
 use super::prose::Prose;
 use super::stage::{LOUDER, Pointed, Setting, Stage, clock};
 use super::text::Text;
-use super::thumbs::{Edge, Thumbs};
+use super::thumbs::{Edge, Thumb, Thumbs};
 use super::tool::Failed;
 
 use media::{Opened, Room, open};
@@ -315,10 +315,8 @@ impl Preview {
             let Near { mut looked, ready, .. } = self.near.swap_remove(at);
             // with the picture itself at hand the small one is only a change more
             match (&mut looked.body, &ready) {
-                (Body::Media { small, .. }, Some(Ready::Media(Opened { still: Some(_), .. }))) => {
-                    *small = None;
-                }
-                (Body::Paper { small, .. }, Some(Ready::Page(..))) => *small = None,
+                (Body::Media { small, .. }, Some(Ready::Media(Opened { still: Some(_), .. })))
+                | (Body::Paper { small, .. }, Some(Ready::Page(..))) => *small = None,
                 _ => {}
             }
             // what was probed already says how large the small one has to show
@@ -419,8 +417,9 @@ impl Preview {
         self.preparing = cx.ui.spawn(move |cancel| {
             let near = load::look(&path, &types, &thumbs, cancel).ok().map(|looked| {
                 let ready = match &looked.body {
-                    Body::Media { format, .. } if !room.is_empty() => {
-                        open(&path, *format, None, &room, cancel).ok().map(Ready::Media)
+                    Body::Media { format, small } if !room.is_empty() => {
+                        let small = small.as_ref();
+                        open(&path, *format, None, small, &room, cancel).ok().map(Ready::Media)
                     }
                     Body::Paper { paper, contents, .. } if is_full && sheet.h > 0 => {
                         let list = contents.as_ref().map_or(0, |list| list.columns(whole));
@@ -680,10 +679,9 @@ impl Preview {
     }
 
     /// The small picture there was of a file before anything opened it.
-    fn bring_small<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, small: Small) {
-        let Small { thumb, level } = small;
+    fn bring_small<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, thumb: Thumb) {
         if let Content::Media(stage) = &mut self.content {
-            stage.small = level;
+            stage.thumb = Some(thumb.clone());
         }
         let (width, height) = (thumb.size.w.into(), thumb.size.h.into());
         self.bring(cx, thumb.still(), Look { width, height, rate: None, tiles: None }, None);

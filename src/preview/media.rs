@@ -427,8 +427,8 @@ pub fn cover(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Fai
     }
 }
 
-/// A thumbnail's size and its pixels, four bytes each. `None` for one that is damaged, interlaced or too large, as another program may have left
-/// in the cache.
+/// A thumbnail's size and its pixels, four bytes each. `None` for one that is damaged,
+/// interlaced or too large, as another program may have left in the cache.
 pub fn unpacked(png: &Arc<[u8]>) -> Option<(Size, Arc<[u8]>)> {
     png::size(png).filter(|size| size.w.max(size.h) <= LONGEST)?;
     match Still::png(Arc::clone(png)).decoded()? {

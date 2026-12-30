@@ -17,6 +17,7 @@ use super::kind::Format;
 use super::loupe::{self, Level, Loupe};
 use super::media::{self, Fit, Info, Look};
 use super::play::Run;
+use super::thumbs::Thumb;
 use super::tones::Tones;
 
 mod song;
@@ -91,7 +92,9 @@ pub struct Stage {
     pub lettered: Option<Size>,
     /// The body of a bar that is in no frame, and what it was made for.
     pub pill: Option<(Picture, Pill)>,
-    /// The pixels of the small one, until there are frames with the bar in them.
+    /// The small one as it was found.
+    pub thumb: Option<Thumb>,
+    /// Its pixels under what plays, until there are frames with the bar in them.
     pub small: Option<Level>,
     /// How much of the bar is there: it fades away while nobody needs it.
     pub light: f32,
@@ -156,6 +159,7 @@ impl Stage {
             lettering: None,
             lettered: None,
             pill: None,
+            thumb: None,
             small: None,
             light: 1.0,
             placed: Placed::default(),
