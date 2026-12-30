@@ -705,3 +705,45 @@ pub fn clock(seconds: f64) -> String {
         format!("{minutes}:{seconds:02}")
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use qxtui::core::theme::Theme;
+
+    use super::*;
+
+    #[test]
+    fn a_bar_lies_on_the_picture_or_below_it_and_never_on_its_edge() {
+        let tones = Tones::of(&Theme::default());
+        let set = Setting {
+            colors: Colors::Full,
+            cell: Size::new(12, 24),
+            masks: None,
+            tones,
+            ground: tones.stage,
+            viewer: true,
+            whole: false,
+            steps: true,
+            volume: 100,
+            muted: false,
+        };
+        let area = Rect::new(3, 4, 106, 25);
+        let (mut on, mut below) = (0, 0);
+        for width in (200..4000).step_by(40) {
+            let look =
+                Look { width: f64::from(width), height: 1000.0, rate: Some(25.0), tiles: None };
+            let mut stage = Stage::new(Format::Matroska, Some(look), None);
+            let length = Some(60.0);
+            stage.info = Some(Info { picture: Some(look), length, ..Info::default() });
+            let Placed { picture, bar, plan, .. } = stage.place(area, &set);
+            assert!(!plan.is_empty() && bar.bottom() < area.bottom(), "{width}: {bar:?}");
+            if bar.y >= picture.bottom() {
+                below += 1;
+            } else {
+                on += 1;
+                assert!(bar.bottom() < picture.bottom(), "{width}: {bar:?} on {picture:?}");
+            }
+        }
+        assert!(on > 9 && below > 9, "{on} and {below}");
+    }
+}

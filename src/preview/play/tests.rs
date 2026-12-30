@@ -291,3 +291,23 @@ fn what_is_no_video_is_said_to_be_none() {
     let said = run.play(&source, Some(Screen { frames, rate: 25.0 }), &[], &|_| ());
     assert_eq!(said, Err(Failed::Because(UNREADABLE.into())));
 }
+
+#[test]
+fn what_is_laid_over_a_video_shows_while_it_stands_still_too() {
+    let folder = folder("play-laid");
+    let source = dawn(&folder, false);
+    let run = Run::new(Some(FIT), false, 0.0, false);
+    watch(&run, &source, &folder, |shown| {
+        wait_for("it plays", || shown() > 10.0);
+        run.pause(true);
+        thread::sleep(Duration::from_millis(100));
+        let still = shown();
+        let bar = Some(([-40.0, -40.0, 72.0, 64.0], 1.0));
+        let body = Color::rgb(0, 251, 0);
+        run.lay(Laid { of: FIT.pixels, bar, body, ..Laid::default() });
+        wait_for("the bar", || shown() == 251.0);
+        run.lay(Laid { of: FIT.pixels, ..Laid::default() });
+        wait_for("the picture again", || shown() == still);
+        assert!(run.standing().paused);
+    });
+}

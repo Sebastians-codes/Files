@@ -90,7 +90,10 @@ impl Plan {
                     all[1].2 = 1;
                     all.push((On, sign, 1, 1));
                 }
-                all.extend([(At, time, 1 + i32::from(large), 6), (Line, LINE, 2, 8)]);
+                // where both have no room the volume takes the line's, and the sign stays where
+                // the pointer is
+                let line = if sound && louder { 2 } else { 8 };
+                all.extend([(At, time, 1 + i32::from(large), 6), (Line, LINE, 2, line)]);
                 if sound && louder {
                     all.push((Loudness, LOUDNESS, 2, 7));
                 } else {
@@ -147,9 +150,10 @@ impl Plan {
         };
         let mut x = pad;
         let mut pieces = Vec::with_capacity(wishes.len());
+        let grows = if wishes.iter().any(|wish| wish.0 == Line) { Line } else { Loudness };
         for (n, &(does, mut columns, gap, _)) in wishes.iter().enumerate() {
             x += if n > 0 { gap } else { 0 };
-            if does == Line {
+            if does == grows {
                 columns += wide - least;
             }
             pieces.push(Piece { does, x, wide: columns });
@@ -418,4 +422,90 @@ pub fn along(line: Rect, at: Point, px: i32, cell: Size) -> f64 {
         f64::from(at.x - line.x) * wide / (wide - 1.0).max(1.0)
     };
     (x / wide).clamp(0.0, 1.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const CELL: Size = Size { w: 12, h: 24 };
+
+    fn all() -> [Shows; 4] {
+        let song = Shows::Plays {
+            at: 3.0,
+            whole: 4000.0,
+            paused: false,
+            volume: 80,
+            muted: false,
+            sound: true,
+        };
+        let silent = Shows::Plays {
+            at: 0.0,
+            whole: 9.0,
+            paused: true,
+            volume: 80,
+            muted: false,
+            sound: false,
+        };
+        [song, silent, Shows::Round { paused: false }, Shows::Still { percent: 25.0 }]
+    }
+
+    #[test]
+    fn a_bar_leaves_out_what_matters_least_when_room_gets_short() {
+        use Does::*;
+        for (shows, main) in all().iter().zip([Toggle, Toggle, Toggle, Percent]) {
+            for (tall, louder) in [(TALL, false), (TALL, true), (SMALL, false), (SMALL, true)] {
+                let mut last = usize::MAX;
+                for room in (0..90).rev() {
+                    let plan = Plan::new(shows, room, tall, CELL, true, louder);
+                    let seen = |does| plan.pieces.iter().any(|piece| piece.does == does);
+                    assert!(plan.wide <= room && plan.pieces.len() <= last, "{plan:?}");
+                    last = plan.pieces.len();
+                    for (one, other) in [(Previous, Next), (Back, On), (Less, More)] {
+                        assert_eq!(seen(one), seen(other), "one of a pair in {plan:?}");
+                    }
+                    let mut end = Plan::ends(tall, CELL);
+                    for piece in &plan.pieces {
+                        assert!(piece.x >= end, "{plan:?}");
+                        end = piece.x + piece.wide;
+                    }
+                    assert!(plan.is_empty() || end + Plan::ends(tall, CELL) <= plan.wide);
+                    assert!(room < 40 || seen(main), "{plan:?}");
+                }
+                assert_eq!(last, 0);
+            }
+        }
+    }
+
+    #[test]
+    fn the_sign_of_the_sound_stays_under_the_pointer_as_its_volume_opens() {
+        for (tall, room) in
+            [TALL, SMALL].into_iter().flat_map(|tall| (0..90).map(move |n| (tall, n)))
+        {
+            let [shut, open] =
+                [false, true].map(|louder| Plan::new(&all()[0], room, tall, CELL, true, louder));
+            let at = Rect::new(0, 0, shut.wide, tall);
+            if let Some(sign) = shut.cells(Does::Sound, at) {
+                assert_eq!(open.cells(Does::Sound, at), Some(sign), "{room}: {open:?}");
+                assert!(open.cells(Does::Loudness, at).is_some(), "{room}: {open:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn there_is_no_dead_cell_between_two_signs_that_stand_together() {
+        let plan = Plan::new(&all()[3], 60, TALL, CELL, false, false);
+        let at = Rect::new(10, 5, plan.wide, plan.tall);
+        let (less, more) =
+            (plan.cells(Does::Less, at).unwrap(), plan.cells(Does::More, at).unwrap());
+        for y in at.y..at.bottom() {
+            for x in less.x..more.right() {
+                assert!(plan.at(at, x, y).is_some(), "{x}");
+            }
+        }
+        assert_eq!(plan.at(at, less.x, at.y - 1), None);
+        assert_eq!(plan.at(at, at.x, at.y), None);
+        // with nothing else to go to there are no signs for that
+        assert!(plan.cells(Does::Next, at).is_none());
+    }
 }

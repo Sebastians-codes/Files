@@ -108,7 +108,8 @@ pub fn paste(into: &mut Pixels<'_>, at: [i32; 2], from: &[u8], size: Size, alpha
         let source = &from[row + first as usize * 4..row + last as usize * 4];
         let to = ((y + at[1]) as usize * wide + (first + at[0]) as usize) * 4;
         let target = &mut into.bytes[to..to + source.len()];
-        for (pixel, new) in target.chunks_exact_mut(4).zip(source.chunks_exact(4)) {
+        for (pixel, new) in target.as_chunks_mut::<4>().0.iter_mut().zip(source.as_chunks::<4>().0)
+        {
             let part = alpha * f32::from(new[3]) / 255.0;
             if part >= 1.0 {
                 pixel.copy_from_slice(new);

@@ -474,3 +474,98 @@ fn scaled(from: &[u8], size: Size, to: Size) -> Vec<u8> {
     }
     bytes
 }
+
+#[cfg(test)]
+mod tests {
+    use qxtui::core::theme::Theme;
+
+    use super::*;
+
+    /// The colours of a terminal and the size of its cells.
+    const LOOKS: [(Colors, Size); 3] = [
+        (Colors::Full, Size { w: 12, h: 24 }),
+        (Colors::Full, Size { w: 9, h: 19 }),
+        (Colors::Blocks, Size { w: 12, h: 24 }),
+    ];
+
+    fn strip(colors: Colors, cell: Size, room: i32) -> Strip {
+        let types: Types = Arc::new(|_| "image/png".to_owned());
+        let mut strip = Strip::new(types, Thumbs::new(Path::new("/nowhere")));
+        let set = Set { cell, colors, tones: Tones::of(&Theme::default()) };
+        strip.area = strip.laid(Rect::new(3, 20, room, HIGH), &set).0;
+        strip.set = Some(set);
+        strip
+    }
+
+    #[test]
+    fn the_small_pictures_stand_in_even_gaps_to_both_sides() {
+        for (colors, cell) in LOOKS {
+            let measure = Measure::of(cell, colors);
+            let sides = measure.sides(1200) as i32;
+            // an even and an odd row: the middle one is in the middle of either
+            for wide in [measure.wide(sides as usize), measure.wide(sides as usize) + 1] {
+                let row: Vec<_> =
+                    (-sides..=sides).map(|off| measure.place(wide, off as f32)).collect();
+                for pair in row.windows(2) {
+                    let gap = pair[1].0[0] - (pair[0].0[0] + pair[0].1.w);
+                    assert!((gap - measure.gap).abs() <= 1, "{gap} in {colors:?} {cell:?}");
+                }
+                let ([first, _], (last, size)) = (row[0].0, row[row.len() - 1]);
+                let after = wide - (last[0] + size.w);
+                assert!(first >= 0 && (first - after).abs() <= 1, "{first} and {after}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_click_is_for_the_file_that_lies_there() {
+        for (colors, cell) in LOOKS {
+            let mut strip = strip(colors, cell, 100);
+            let (y, count) = (strip.area.y + 1, 9);
+            let row = |strip: &Strip| -> Vec<Option<usize>> {
+                let area = strip.area;
+                (area.x..area.right()).map(|x| strip.hit(Point::new(x, y), count)).collect()
+            };
+            strip.at = 4.0;
+            let hit = row(&strip);
+            assert_eq!(hit[hit.len() / 2], Some(4), "{colors:?} {cell:?}");
+            let mut files: Vec<usize> = hit.iter().flatten().copied().collect();
+            files.dedup();
+            let sides = Measure::of(cell, colors).sides(1200).min(4);
+            assert_eq!(files, (4 - sides..=4 + sides).collect::<Vec<_>>(), "{hit:?}");
+            // before the first and after the last there is nothing to go to
+            strip.at = 8.0;
+            let hit = row(&strip);
+            assert_eq!(hit.iter().flatten().max(), Some(&8));
+            assert_eq!(hit.last(), Some(&None));
+            assert_eq!(strip.hit(Point::new(strip.area.x, strip.area.y - 1), count), None);
+        }
+    }
+
+    #[test]
+    fn the_file_shown_is_brighter_than_those_beside_it() {
+        let mut strip = strip(Colors::Blocks, Size::new(12, 24), 80);
+        let (set, files) = (strip.set.unwrap(), ["a", "b", "c"].map(PathBuf::from));
+        let measure = Measure::of(set.cell, set.colors);
+        let white = |size: Size| vec![255; (size.w * size.h * 4) as usize];
+        for file in &files {
+            let thumb = Thumb { large: white(measure.large), small: white(measure.small) };
+            strip.held.insert(file.clone(), Held::Made(thumb));
+        }
+        strip.at = 1.0;
+        let size = Size::new(strip.area.w, measure.high);
+        let covered = |strip: &Strip, off: f32| {
+            let mut bytes = vec![0; (size.w * size.h * 4) as usize];
+            let mut whole = Pixels { bytes: &mut bytes, size };
+            strip.compose(&mut whole, &measure, measure.sides(size.w), &files);
+            let ([x, y], of) = measure.place(size.w, off);
+            bytes[(((y + of.h / 2) * size.w + x + of.w / 2) * 4 + 3) as usize]
+        };
+        let beside = covered(&strip, 1.0);
+        assert_eq!((covered(&strip, 0.0), covered(&strip, -1.0)), (255, beside));
+        assert!((90..115).contains(&beside), "{beside}");
+        assert_eq!(covered(&strip, 2.0), 0);
+        assert!(strip.point(Some(2)) && !strip.point(Some(2)));
+        assert!(covered(&strip, 1.0) > beside + 50);
+    }
+}

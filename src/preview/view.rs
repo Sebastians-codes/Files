@@ -167,7 +167,7 @@ enum Content {
     Words(String),
     Code(Code),
     Prose(Prose),
-    Media(Stage),
+    Media(Box<Stage>),
     Pages(Pages),
 }
 
@@ -504,7 +504,7 @@ impl Preview {
                     tiles: None,
                 });
                 let picture = small.map(|thumb| cx.ui.picture(thumb.still()));
-                Content::Media(Stage::new(format, look, picture))
+                Content::Media(Box::new(Stage::new(format, look, picture)))
             }
         };
         self.set_content(cx, content);

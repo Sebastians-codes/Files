@@ -461,7 +461,7 @@ fn draw(
         let (x, down) = (left as f32, y as f32);
         let mut at =
             [first[0] + step[0] * x + step[1] * down, first[1] + step[2] * x + step[3] * down];
-        for pixel in line.chunks_exact_mut(4) {
+        for pixel in line.as_chunks_mut::<4>().0 {
             sample(level, at, pixel);
             at = [at[0] + step[0], at[1] + step[2]];
         }
@@ -533,7 +533,7 @@ fn half(of: &Level) -> Level {
     for y in 0..size.h as usize {
         let (upper, lower) =
             (&of.bytes[2 * y * row..][..row], &of.bytes[(2 * y + 1) * row..][..row]);
-        for (up, down) in upper.chunks_exact(8).zip(lower.chunks_exact(8)) {
+        for (up, down) in upper.as_chunks::<8>().0.iter().zip(lower.as_chunks::<8>().0) {
             let four = [&up[..4], &up[4..], &down[..4], &down[4..]];
             let alpha: u32 = four.iter().map(|pixel| u32::from(pixel[3])).sum();
             for n in 0..3 {

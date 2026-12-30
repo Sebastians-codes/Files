@@ -202,7 +202,7 @@ mod tests {
     use std::fs;
     use std::time::{Duration, Instant};
 
-    use qxtui::terminal::{Key, KeyEvent};
+    use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 
     use super::super::tests::{key, press, until, window};
     use super::*;
@@ -253,6 +253,55 @@ mod tests {
             assert!(Instant::now() < limit, "no {words:?} in {all}");
             std::thread::sleep(Duration::from_millis(2));
         }
+    }
+
+    fn click(ui: &mut Ui<Files>, app: &mut Files, (x, y): (i32, i32), button: i32) {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            let (px, py, shift, ctrl, alt) = (-1, -1, false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(app, &event);
+        }
+        ui.frame(app, &mut Vec::new());
+    }
+
+    /// Where on the screen these words begin.
+    fn place_of(ui: &Ui<Files>, words: &str) -> (i32, i32) {
+        let rows = (0..30).map(|y| (y, ui.screen().row_text(y)));
+        let found = rows
+            .filter_map(|(y, row)| Some((row.find(words).map(|at| row[..at].chars().count())?, y)));
+        let (x, y) = found.last().unwrap();
+        (x as i32, y)
+    }
+
+    #[test]
+    fn a_double_click_and_the_menu_open_it_and_a_click_closes_it() {
+        let files: [(&str, &[u8]); 2] = [("a.png", DOT), ("c.png", DOT)];
+        let (mut ui, mut app, _) = among("open-click", &files, "a.png");
+        ui.frame(&mut app, &mut Vec::new());
+        let row = place_of(&ui, "c.png");
+        click(&mut ui, &mut app, row, 0);
+        assert!(app.open.is_none());
+        click(&mut ui, &mut app, row, 0);
+        until(&mut ui, &mut app, |app| app.open.is_some());
+        assert_eq!((way_of(&ui, &app).len(), here(&app).as_str()), (2, "c.png"));
+        // the sign that closes it
+        ui.frame(&mut app, &mut Vec::new());
+        let sign = (90..100).rev().find(|&x| ui.screen().row_text(2).chars().nth(x) == Some('×'));
+        click(&mut ui, &mut app, (sign.unwrap() as i32, 2), 0);
+        until(&mut ui, &mut app, |app| app.open.is_none());
+
+        let row = place_of(&ui, "a.png");
+        click(&mut ui, &mut app, row, 2);
+        ui.frame(&mut app, &mut Vec::new());
+        let (x, y) = place_of(&ui, "Open with…");
+        click(&mut ui, &mut app, (x, y - 1), 0);
+        until(&mut ui, &mut app, |app| app.open.is_some());
+        assert_eq!(here(&app), "a.png");
+        ui.frame(&mut app, &mut Vec::new());
+        // beside it, on the window below
+        click(&mut ui, &mut app, (0, 20), 0);
+        until(&mut ui, &mut app, |app| app.open.is_none());
+        assert_eq!(here(&app), "a.png");
     }
 
     #[test]

@@ -253,12 +253,15 @@ impl Preview {
         A::Msg: Send,
     {
         let gently = cx.ui.theme().shapes.glide > 0;
-        let Content::Media(Stage { loupe: Some(loupe), .. }) = &self.content else {
-            return false;
-        };
+        let Some(loupe) = self.loupe() else { return false };
         change(loupe, gently);
         self.sharpen(cx);
         true
+    }
+
+    fn loupe(&self) -> Option<&Loupe> {
+        let Content::Media(stage) = &self.content else { return None };
+        stage.loupe.as_deref()
     }
 
     /// Reads the picture at its own size once that is seen.
@@ -287,9 +290,7 @@ impl Preview {
     }
 
     pub(super) fn sharp(&mut self, levels: Vec<Arc<Level>>) {
-        if let Content::Media(Stage { loupe: Some(loupe), .. }) = &self.content
-            && !levels.is_empty()
-        {
+        if let Some(loupe) = self.loupe().filter(|_| !levels.is_empty()) {
             loupe.sharpen(levels);
         }
     }

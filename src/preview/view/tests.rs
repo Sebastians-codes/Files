@@ -539,3 +539,29 @@ fn what_does_not_begin_by_itself_begins_when_asked() {
     rig.press(KeyEvent::of(Key::Enter));
     rig.wait_for("it plays", |rig| rig.widget().run().is_some_and(|run| run.standing().at > 0.1));
 }
+
+#[test]
+fn what_a_sign_is_for_is_told_once_the_pointer_rests_on_it() {
+    let mut rig = Rig::live("view-told");
+    let sound = rig.ffmpeg("sound.wav", &["anullsrc=r=48000:cl=stereo", "-t", "60"]);
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    let preview = rig.ui.get_mut(rig.preview).unwrap();
+    (preview.plays, preview.viewer) = (false, true);
+    rig.show(&sound);
+    rig.wait_for("the bar", |rig| rig.bar().contains("1:00"));
+    let point = |rig: &mut Rig, does| {
+        let cells = rig.cells(does);
+        rig.mouse(MouseKind::Motion, cells.x, cells.y);
+    };
+    point(&mut rig, Does::Whole);
+    rig.pass(Duration::from_millis(300));
+    assert!(!rig.all().contains("Fill"), "{}", rig.all());
+    rig.pass(Duration::from_millis(300));
+    assert!(rig.all().contains("Fill the window  F"), "{}", rig.all());
+    // from one to the next there is nothing to wait for
+    point(&mut rig, Does::Toggle);
+    assert!(rig.all().contains("Play  P") && !rig.all().contains("Fill"), "{}", rig.all());
+    rig.mouse(MouseKind::Motion, 0, 0);
+    rig.pass(Duration::from_secs(1));
+    assert!(!rig.all().contains("Play  P"), "{}", rig.all());
+}

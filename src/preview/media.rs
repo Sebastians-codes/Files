@@ -521,6 +521,15 @@ mod tests {
     const TILES: &[u8] = include_bytes!("media/tiles.avif");
 
     #[test]
+    fn a_title_cannot_say_anything_to_the_filter() {
+        assert_eq!(quoted(" Plain words "), "Plain words");
+        assert_eq!(quoted("a:b"), r"a\\:b");
+        assert_eq!(quoted("it's"), r"it\\\'s");
+        assert_eq!(quoted("[x],y;z"), r"\[x\]\,y\;z");
+        assert_eq!(quoted("one\ntwo"), "one two");
+    }
+
+    #[test]
     fn a_photo_in_tiles_is_seen_whole_and_turned() {
         let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/media-tiles");
         _ = fs::remove_dir_all(&folder);

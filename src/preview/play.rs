@@ -602,9 +602,9 @@ impl Run {
         let mut next = vec![0; fit.pixels.w as usize * 4 * fit.pixels.h as usize];
         let (mut count, mut put, mut unshown) = (0u32, Instant::now(), false);
         while out.read_exact(&mut next).is_ok() {
-            plate.take(&mut next, fit.pixels);
             count += 1;
             if count == 1 {
+                plate.take(&mut next, fit.pixels);
                 self.insist(frames, plate);
                 first();
                 self.ready(VIDEO, leg.number);
@@ -615,6 +615,8 @@ impl Run {
                 Next::Due(at) => at - when,
                 Next::GetReady | Next::Leave => return Ok(count),
             };
+            // not before it is due: a pause shows again what is on the screen
+            plate.take(&mut next, fit.pixels);
             // a late frame is left out, but never all of them
             unshown = late > 2.0 / rate && put.elapsed() < Duration::from_millis(100);
             if !unshown {
