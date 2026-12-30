@@ -333,6 +333,24 @@ mod tests {
     }
 
     #[test]
+    fn a_quick_end_that_comes_late_takes_nothing_back() {
+        let lanes = Lanes::default();
+        lanes.want(&[1]);
+        assert_eq!(lanes.quick(), 1);
+        // out of view and back while the first is still at its quick step
+        lanes.want(&[]);
+        lanes.want(&[1]);
+        assert_eq!(lanes.quick(), 1);
+        unmade(&lanes, 1);
+        let cancel = lanes.slow().1;
+        unmade(&lanes, 1);
+        lanes.after_quick(1, Some(()), |_, ()| panic!("it is being made"));
+        // it is still the one that is given up with the view
+        lanes.want(&[]);
+        assert!(cancel.is_cancelled());
+    }
+
+    #[test]
     fn the_threads_go_on_to_what_has_changed_since() {
         let lanes = Arc::new(Lanes::default());
         let (told, heard) = std::sync::mpsc::channel();
