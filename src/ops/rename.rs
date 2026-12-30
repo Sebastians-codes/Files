@@ -8,7 +8,7 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::os::unix::fs::{MetadataExt, PermissionsExt, lchown, symlink};
 use std::path::{Path, PathBuf};
 
-use super::copy::{names_in, plain_name, rename_new};
+use super::copy::{free_name, names_in, plain_name, rename_new};
 use super::job::Job;
 use super::{New, Step};
 
@@ -173,31 +173,71 @@ impl Job<'_> {
             }
         }
         self.progress.items_total += work.len() as u64;
-        // a name one of these still has is freed by way of a passing one
-        let leaving: HashSet<PathBuf> = work.iter().map(|(from, _)| from.clone()).collect();
-        let mut waiting = Vec::new();
-        for (number, (from, to)) in work.into_iter().enumerate() {
-            if !self.control.go() {
-                break;
+        self.rename_in_order(work);
+    }
+
+    /// A name one of these still has is taken after it has left, so that what stays where it is
+    /// is asked about, not written over. Only a ring of names goes by way of a passing one.
+    fn rename_in_order(&mut self, mut work: Vec<(PathBuf, PathBuf)>) {
+        let mut holds: HashMap<PathBuf, usize> =
+            work.iter().enumerate().map(|(i, (from, _))| (from.clone(), i)).collect();
+        // the name each one set aside had
+        let mut aside: Vec<Option<PathBuf>> = vec![None; work.len()];
+        let mut done = vec![false; work.len()];
+        for first in 0..work.len() {
+            if done[first] || !self.control.go() {
+                continue;
             }
-            let case_only = same_file(&from, &to);
-            if leaving.contains(&to) || case_only {
-                let passing = from.with_file_name(format!(".files-rename-{number}"));
+            // each in the chain wants the name the next one has
+            let mut chain = vec![first];
+            let mut seen = HashSet::from([first]);
+            let ring = loop {
+                let last = chain[chain.len() - 1];
+                let (from, to) = &work[last];
+                if same_file(from, to) && from.file_name() != to.file_name() {
+                    // only the case differs, on a drive that takes both for one
+                    break (!holds.contains_key(to)).then_some(last);
+                }
+                match holds.get(to) {
+                    Some(&next) if seen.insert(next) => chain.push(next),
+                    Some(&next) => break Some(next),
+                    None => break None,
+                }
+            };
+            if let Some(one) = ring {
+                let from = work[one].0.clone();
+                let passing = free_name(&from.with_file_name(format!(".files-rename-{one}")));
                 if self.move_item(&from, &passing) {
                     self.progress.items_done -= 1;
-                    waiting.push((passing, to, from));
+                    holds.remove(&from);
+                    aside[one] = Some(from);
+                    work[one].0 = passing;
                 }
-            } else {
-                self.move_item(&from, &to);
             }
-        }
-        // also when cancelled: nothing is left under a passing name
-        for (passing, to, from) in waiting {
-            if !self.move_item(&passing, &to)
-                && fs::symlink_metadata(&passing).is_ok()
-                && rename_new(&passing, &from).is_ok()
-            {
-                self.record.push(Step::Moved { from: passing, to: from });
+            for &one in chain.iter().rev() {
+                let (from, to) = work[one].clone();
+                done[one] = true;
+                let went = self.control.go() && self.move_item(&from, &to);
+                holds.remove(&from);
+                // nothing is left under a passing name, not even when cancelled
+                if !went
+                    && let Some(old) = &aside[one]
+                    && fs::symlink_metadata(&from).is_ok()
+                {
+                    let back = match rename_new(&from, old) {
+                        Ok(()) => old.clone(),
+                        Err(_) => {
+                            let other = free_name(old);
+                            if let Err(error) = rename_new(&from, &other) {
+                                self.fail(&from, error);
+                                continue;
+                            }
+                            self.fail(old, "its name is taken: it has a number now");
+                            other
+                        }
+                    };
+                    self.record.push(Step::Moved { from, to: back });
+                }
             }
         }
     }

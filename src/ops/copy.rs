@@ -1,17 +1,20 @@
 //! Copying and moving.
 
 use std::ffi::{OsStr, OsString};
-use std::fs::{self, File, FileTimes, Metadata, OpenOptions};
+use std::fs::{self, File, FileTimes, Metadata, OpenOptions, Permissions};
 use std::io::{self, Read, Seek, SeekFrom, Write};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, symlink};
+use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt, symlink};
 use std::path::{Component, Path, PathBuf};
 
-use rustix::fs::{AtFlags, CWD, Mode, OFlags, RenameFlags, Timespec, Timestamps};
+use rustix::fs::{
+    AtFlags, CWD, FlockOperation, Mode, OFlags, RenameFlags, ResolveFlags, Timespec, Timestamps,
+    flock,
+};
 use rustix::io::Errno;
 
 use super::job::Job;
-use super::journal::Journal;
+use super::journal::{Choice, Journal};
 use super::{Answer, Kind, New, Step};
 
 const CHUNK: usize = 4 << 20;
@@ -42,6 +45,8 @@ impl Job<'_> {
             };
             let meta = match fs::symlink_metadata(source) {
                 Ok(meta) => meta,
+                // moved before the job was cut off
+                Err(error) if self.resuming && error.kind() == io::ErrorKind::NotFound => continue,
                 Err(error) => {
                     self.fail(source, error);
                     continue;
@@ -68,8 +73,9 @@ impl Job<'_> {
                 let drive = |path: &Path| fs::symlink_metadata(path).map(|meta| meta.dev()).ok();
                 drive(source) != drive(&real_into)
             });
-        let _journal =
-            (lasting && !self.resuming).then(|| Journal::open(self.dirs, moving, sources, into));
+        if lasting && !self.resuming {
+            self.journal = Journal::open(self.dirs, moving, sources, into);
+        }
         for (source, target) in items {
             if !self.control.go() {
                 break;
@@ -80,10 +86,18 @@ impl Job<'_> {
                 self.copy_item(source, &target, true);
             }
         }
+        if !self.resuming {
+            self.journal = None;
+        }
     }
 
     /// Settles what is at `target` before `source` goes there.
     fn place(&mut self, source: &Path, target: &Path, moving: bool) -> io::Result<Place> {
+        let chosen = self.chosen(source).map(|choice| choice.target.clone());
+        let target = match &chosen {
+            Some(chosen) if self.resuming => chosen.as_path(),
+            _ => target,
+        };
         let there = match fs::symlink_metadata(target) {
             Ok(meta) => meta,
             Err(error) if error.kind() == io::ErrorKind::NotFound => {
@@ -94,26 +108,55 @@ impl Job<'_> {
         let here = fs::symlink_metadata(source)?;
         if (here.dev(), here.ino()) == (there.dev(), there.ino()) {
             // onto itself: a copy duplicates, a move has nothing to do
-            return Ok(if moving { Place::Leave } else { Place::Free(free_name(target)) });
-        }
-        if self.resuming && here.is_dir() && there.is_dir() {
-            return Ok(Place::Merge(target.to_owned()));
-        }
-        if self.resuming && here.is_file() && there.is_file() && alike(&here, &there) {
-            if moving {
-                // the source goes only if every byte is over there
-                let (mut a, mut b) = (File::open(source)?, File::open(target)?);
-                if !same_start(&mut a, &mut b, here.len())? {
-                    return self.settle(source, target, &here, &there);
-                }
-                b.sync_all()?;
-                fs::remove_file(source)?;
-                let from = source.to_owned();
-                self.record.push(Step::Moved { from, to: target.to_owned() });
+            if !moving {
+                return Ok(Place::Free(free_name(target)));
             }
-            return Ok(Place::Arrived);
+            if real(source)? != real(target)? {
+                return Err(io::Error::other("the same file is there already, under this name"));
+            }
+            return Ok(Place::Leave);
         }
-        self.settle(source, target, &here, &there)
+        if self.resuming {
+            // only where this job was already putting things does it go on without asking
+            if chosen.is_some() && here.is_dir() && there.is_dir() {
+                return Ok(Place::Merge(target.to_owned()));
+            }
+            if alike(source, &here, target, &there) {
+                if !moving {
+                    return Ok(Place::Arrived);
+                }
+                if same_content(source, &here, target)? {
+                    File::open(parent_of(target))?.sync_all()?;
+                    fs::remove_file(source)?;
+                    let from = source.to_owned();
+                    self.record.push(Step::Moved { from, to: target.to_owned() });
+                    return Ok(Place::Arrived);
+                }
+            }
+        }
+        let place = self.settle(source, target, &here, &there)?;
+        if let (Some(journal), Place::Free(to) | Place::Merge(to)) = (&mut self.journal, &place) {
+            journal.note(source, to, false);
+        }
+        Ok(place)
+    }
+
+    fn chosen(&self, source: &Path) -> Option<&Choice> {
+        self.journal.as_ref()?.choice(source)
+    }
+
+    /// Whether the folder `source` was going to was made by this job before it was cut off.
+    fn was_made(&self, source: &Path) -> bool {
+        self.resuming && self.chosen(source).is_some_and(|choice| choice.made)
+    }
+
+    /// The folder a copy or a move makes for `source`.
+    fn make_folder(&mut self, source: &Path, target: &Path) -> io::Result<()> {
+        make_dir(target)?;
+        if let Some(journal) = &mut self.journal {
+            journal.note(source, target, true);
+        }
+        Ok(())
     }
 
     /// Asks about what is in the way, and does as told.
@@ -145,12 +188,20 @@ impl Job<'_> {
             let meta = fs::symlink_metadata(source)?;
             let target = match job.place(source, target, false)? {
                 Place::Free(target) => target,
+                Place::Merge(target) if job.was_made(source) => {
+                    if note {
+                        job.record.push(Step::Created(target.clone()));
+                    }
+                    let whole = job.copy_into(source, &target, false);
+                    finish_dir(&meta, &target)?;
+                    return Ok(whole);
+                }
                 Place::Merge(target) => return Ok(job.copy_into(source, &target, true)),
                 Place::Leave => return Ok(false),
                 Place::Arrived => return Ok(true),
             };
             if meta.is_dir() {
-                make_dir(&target)?;
+                job.make_folder(source, &target)?;
                 if note {
                     job.record.push(Step::Created(target.clone()));
                 }
@@ -200,9 +251,10 @@ impl Job<'_> {
 
     /// Writes beside the target and renames into place, so no half file ever has the final name.
     fn copy_file(&mut self, source: &Path, meta: &Metadata, target: &Path) -> io::Result<()> {
-        let part = part_of(target);
+        // held locked until it has its final name: no other job writes into it
+        let (part, mut to) = open_part(target)?;
         let before = self.progress.bytes_done;
-        let result = self.fill(source, meta, &part).and_then(|()| rename_new(&part, target));
+        let result = self.fill(source, meta, &mut to).and_then(|()| rename_new(&part, target));
         if result.is_err() {
             self.progress.bytes_done = before;
             let _ = fs::remove_file(&part);
@@ -210,32 +262,24 @@ impl Job<'_> {
         result
     }
 
-    fn fill(&mut self, source: &Path, meta: &Metadata, part: &Path) -> io::Result<()> {
+    fn fill(&mut self, source: &Path, meta: &Metadata, to: &mut File) -> io::Result<()> {
         let nofollow = OFlags::NOFOLLOW.bits() as i32;
         let mut from = OpenOptions::new().read(true).custom_flags(nofollow).open(source)?;
-        let mut to = OpenOptions::new()
-            .read(true)
-            .write(true)
-            .create(true)
-            .truncate(false)
-            .mode(0o600)
-            .custom_flags(nofollow)
-            .open(part)?;
         // a part left by a copy that was cut off is taken up where it stops
         let mut had = to.metadata()?.len();
-        if had > 0 && (had > meta.len() || !same_start(&mut from, &mut to, had)?) {
+        if had > 0 && (had > meta.len() || !same_start(&mut from, to, had)?) {
             to.set_len(0)?;
             had = 0;
         }
         from.seek(SeekFrom::Start(had))?;
         to.seek(SeekFrom::Start(had))?;
         self.progress.bytes_done += had;
-        if had == 0 && rustix::fs::ioctl_ficlone(&to, &from).is_ok() {
+        if had == 0 && rustix::fs::ioctl_ficlone(&*to, &from).is_ok() {
             self.progress.bytes_done += meta.len();
         } else {
-            self.pour(&mut from, &mut to)?;
+            self.pour(&mut from, to)?;
         }
-        copy_attributes(&from, &to);
+        copy_attributes(&from, to);
         to.set_permissions(meta.permissions())?;
         to.set_times(times(meta))?;
         Ok(())
@@ -280,7 +324,15 @@ impl Job<'_> {
             loop {
                 let target = match job.place(source, target, true)? {
                     Place::Free(target) => target,
-                    Place::Merge(target) => return job.move_into(source, &target),
+                    Place::Merge(target) => {
+                        let made = job.was_made(source);
+                        let meta = fs::symlink_metadata(source)?;
+                        let whole = job.move_into(source, &target)?;
+                        if made {
+                            finish_dir(&meta, &target)?;
+                        }
+                        return Ok(whole);
+                    }
                     Place::Leave => return Ok(false),
                     Place::Arrived => return Ok(true),
                 };
@@ -305,11 +357,21 @@ impl Job<'_> {
 
     /// Empties the folder `source` into the one at `target`.
     fn move_into(&mut self, source: &Path, target: &Path) -> io::Result<bool> {
+        // what is in a mounted folder is not this folder's to give away
+        if mounted(source) {
+            return Err(io::Error::other("a mounted drive can't be moved"));
+        }
         let mode = fs::symlink_metadata(source)?.mode();
+        // nothing leaves a folder that can't be written to
+        let shut = closed(source);
+        if let Some(mode) = shut {
+            fs::set_permissions(source, Permissions::from_mode(mode | 0o200))?;
+        }
         let mut whole = true;
         for name in names_in(source)? {
             if !self.control.go() {
-                return Ok(false);
+                whole = false;
+                break;
             }
             self.progress.items_total += 1;
             whole &= self.move_item(&source.join(&name), &target.join(&name));
@@ -318,6 +380,8 @@ impl Job<'_> {
             fs::remove_dir(source)?;
             let path = source.to_owned();
             self.record.push(Step::Unmade { path, what: New::Folder, mode });
+        } else if let Some(mode) = shut {
+            fs::set_permissions(source, Permissions::from_mode(mode))?;
         }
         Ok(whole)
     }
@@ -327,27 +391,31 @@ impl Job<'_> {
         let meta = fs::symlink_metadata(source)?;
         if !meta.is_dir() {
             self.copy_leaf(source, &meta, target)?;
-            let now = fs::symlink_metadata(source)?;
             if meta.is_file() {
                 let written = File::open(target)?;
                 written.sync_all()?;
-                let same = written.metadata()?.len() == now.len()
-                    && (now.mtime(), now.mtime_nsec()) == (meta.mtime(), meta.mtime_nsec());
+                let now = fs::symlink_metadata(source)?;
+                let same = (now.mtime(), now.mtime_nsec()) == (meta.mtime(), meta.mtime_nsec())
+                    && same_content(source, &now, target)?;
                 if !same {
                     fs::remove_file(target)?;
                     return Err(io::Error::other("changed while it was copied: it stays here"));
                 }
                 sync_parent(target)?;
             }
-            fs::remove_file(source)?;
+            // tried again by itself: the copy is already there
+            if self.attempt(source, |_| fs::remove_file(source)).is_none() {
+                self.record.push(Step::Created(target.to_owned()));
+                return Ok(false);
+            }
             let from = source.to_owned();
             self.record.push(Step::Moved { from, to: target.to_owned() });
             return Ok(true);
         }
-        if meta.dev() != fs::symlink_metadata(parent_of(source))?.dev() {
+        if meta.dev() != fs::symlink_metadata(parent_of(source))?.dev() || mounted(source) {
             return Err(io::Error::other("a mounted drive can't be moved"));
         }
-        make_dir(target)?;
+        self.make_folder(source, target)?;
         let mark = self.record.len();
         let path = target.to_owned();
         self.record.push(Step::Made { path, what: New::Folder, mode: meta.mode() });
@@ -363,15 +431,31 @@ impl Job<'_> {
             self.progress.items_done += 1;
         }
         finish_dir(&meta, target)?;
-        if whole {
-            fs::remove_dir(source)?;
+        if whole && self.attempt(source, |_| fs::remove_dir(source)).is_some() {
             // all of it went: one step undoes it
             self.record.truncate(mark);
             let from = source.to_owned();
             self.record.push(Step::Moved { from, to: target.to_owned() });
+            return Ok(true);
         }
-        Ok(whole)
+        Ok(false)
     }
+}
+
+/// Whether something is mounted on `path`. A bind mount from the same drive has the same device
+/// number, so only the kernel's own lookup tells.
+pub(super) fn mounted(path: &Path) -> bool {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return true };
+    let flags = OFlags::PATH | OFlags::CLOEXEC;
+    let Ok(parent) = rustix::fs::open(parent, flags, Mode::empty()) else { return false };
+    let found = rustix::fs::openat2(
+        &parent,
+        name,
+        flags | OFlags::NOFOLLOW,
+        Mode::empty(),
+        ResolveFlags::NO_XDEV,
+    );
+    matches!(found, Err(Errno::XDEV))
 }
 
 /// The last name of an absolute path that has no `..` in it.
@@ -386,11 +470,15 @@ pub(super) fn parent_of(path: &Path) -> &Path {
 
 /// Whether `inside` is `folder` or lies in it, by where the folders really are.
 pub(super) fn holds(folder: &Path, inside: &Path) -> bool {
-    let real = |path: &Path| match (path.parent(), path.file_name()) {
+    matches!((real(folder), real(inside)), (Ok(folder), Ok(inside)) if inside.starts_with(&folder))
+}
+
+/// Where `path` really is: the folders on the way followed, the item itself not.
+fn real(path: &Path) -> io::Result<PathBuf> {
+    match (path.parent(), path.file_name()) {
         (Some(parent), Some(name)) => fs::canonicalize(parent).map(|parent| parent.join(name)),
         _ => fs::canonicalize(path),
-    };
-    matches!((real(folder), real(inside)), (Ok(folder), Ok(inside)) if inside.starts_with(&folder))
+    }
 }
 
 pub(super) fn names_in(folder: &Path) -> io::Result<Vec<OsString>> {
@@ -399,6 +487,28 @@ pub(super) fn names_in(folder: &Path) -> io::Result<Vec<OsString>> {
 
 /// Renames without ever putting something over something else.
 pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+    let denied = match rename_once(from, to) {
+        Err(error) if error.kind() == io::ErrorKind::PermissionDenied => error,
+        done => return done,
+    };
+    // a folder has to be writable to get another parent: it is for as long as that takes
+    let Some(mode) = closed(from) else { return Err(denied) };
+    if fs::set_permissions(from, Permissions::from_mode(mode | 0o200)).is_err() {
+        return Err(denied);
+    }
+    let done = rename_once(from, to);
+    let now = if done.is_ok() { to } else { from };
+    fs::set_permissions(now, Permissions::from_mode(mode))?;
+    done
+}
+
+/// The mode of a folder that its owner can't write to.
+fn closed(path: &Path) -> Option<u32> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    (meta.is_dir() && meta.mode() & 0o200 == 0).then(|| meta.mode() & 0o7777)
+}
+
+fn rename_once(from: &Path, to: &Path) -> io::Result<()> {
     match rustix::fs::renameat_with(CWD, from, CWD, to, RenameFlags::NOREPLACE) {
         Ok(()) => Ok(()),
         // a file system that can't promise it: look first
@@ -412,13 +522,49 @@ pub(super) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     }
 }
 
-/// The name a file has while it is written.
-fn part_of(target: &Path) -> PathBuf {
+/// The `number`th name a file can have while it is written.
+fn part_of(target: &Path, number: u32) -> PathBuf {
     let name = target.file_name().unwrap_or_default().as_bytes();
     let mut part = b".".to_vec();
-    part.extend_from_slice(&name[..name.len().min(NAME_MAX - 12)]);
+    part.extend_from_slice(&name[..name.len().min(NAME_MAX - 16)]);
     part.extend_from_slice(b".files-part");
+    if number > 1 {
+        part.extend_from_slice(format!("-{number}").as_bytes());
+    }
     target.with_file_name(OsString::from_vec(part))
+}
+
+/// Opens and locks a part for `target` that no other job is writing.
+fn open_part(target: &Path) -> io::Result<(PathBuf, File)> {
+    let mut last = io::Error::from(io::ErrorKind::ResourceBusy);
+    for number in 1..100 {
+        let part = part_of(target, number);
+        let opened = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .mode(0o600)
+            .custom_flags(OFlags::NOFOLLOW.bits() as i32)
+            .open(&part);
+        let file = match opened {
+            Ok(file) => file,
+            Err(error) => {
+                last = error;
+                continue;
+            }
+        };
+        if flock(&file, FlockOperation::NonBlockingLockExclusive).is_err() {
+            continue;
+        }
+        // its owner may have given it its final name between the two
+        let ours = file.metadata()?;
+        let there = fs::symlink_metadata(&part);
+        if there.is_ok_and(|there| (there.dev(), there.ino()) == (ours.dev(), ours.ino())) {
+            return Ok((part, file));
+        }
+    }
+    Err(last)
 }
 
 /// A name like `path`'s that nothing has: "name (2).ext", "name (3).ext", …
@@ -443,9 +589,24 @@ pub(super) fn free_name(path: &Path) -> PathBuf {
     }
 }
 
-/// The same length and written at the same moment: a copy keeps that.
-fn alike(a: &Metadata, b: &Metadata) -> bool {
-    (a.len(), a.mtime(), a.mtime_nsec()) == (b.len(), b.mtime(), b.mtime_nsec())
+/// Whether `b` looks like what a copy of `a` leaves: a link to the same place, or a file of the
+/// same length written at the same moment.
+fn alike(a: &Path, one: &Metadata, b: &Path, two: &Metadata) -> bool {
+    if one.is_symlink() && two.is_symlink() {
+        return fs::read_link(a).ok() == fs::read_link(b).ok();
+    }
+    one.is_file()
+        && two.is_file()
+        && (one.len(), one.mtime(), one.mtime_nsec()) == (two.len(), two.mtime(), two.mtime_nsec())
+}
+
+/// Whether `target` holds all of `source`, a file or a link that [`alike`] has passed.
+fn same_content(source: &Path, meta: &Metadata, target: &Path) -> io::Result<bool> {
+    if !meta.is_file() {
+        return Ok(true);
+    }
+    let (mut a, mut b) = (File::open(source)?, File::open(target)?);
+    Ok(b.metadata()?.len() == meta.len() && same_start(&mut a, &mut b, meta.len())?)
 }
 
 /// Writable until it is filled, whatever the original's permissions.

@@ -5,8 +5,13 @@ use std::io;
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
-use super::{Answer, Conflict, Control, Dirs, Event, Kind, Op, Progress, Record, Side, Summary};
+use super::journal::Journal;
+use super::{
+    Answer, Conflict, Control, Dirs, Event, Kind, Op, Progress, Record, Side, Summary, Unfinished,
+};
 
+/// Where in the held answers the one for problems is, past the four pairings.
+const PROBLEMS: usize = 4;
 const REPORT_EVERY: Duration = Duration::from_millis(100);
 
 pub(super) struct Job<'a> {
@@ -20,8 +25,10 @@ pub(super) struct Job<'a> {
     reported_bytes: u64,
     /// Taking up a job that was cut off.
     pub resuming: bool,
-    /// Answers given for all: for files, for folders, for problems.
-    held: [Option<Answer>; 3],
+    /// The note of the copy or move under way.
+    pub journal: Option<Journal>,
+    /// Answers given for all: for each pairing of files and folders, and for problems.
+    held: [Option<Answer>; 5],
 }
 
 /// Does `op`, blocking until it is over.
@@ -43,8 +50,9 @@ impl<'a> Job<'a> {
             progress: Progress::default(),
             reported: Instant::now(),
             reported_bytes: 0,
-            held: [None; 3],
+            held: [None; 5],
             resuming: false,
+            journal: None,
         }
     }
 
@@ -68,15 +76,21 @@ impl<'a> Job<'a> {
                 self.extract(&archive, &into, &only, passphrase.as_deref())
             }
             Op::Compress { sources, archive } => self.compress(&sources, &archive),
-            Op::Resume(job) => {
-                self.resuming = true;
-                self.transfer(&job.sources, &job.into, job.moving);
-                // kept while there is something left to do
-                if self.failed.is_empty() {
-                    job.forget();
-                }
-            }
+            Op::Resume(job) => self.resume(&job),
             Op::Replay(record) => self.replay(record),
+        }
+    }
+
+    fn resume(&mut self, job: &Unfinished) {
+        let Some(journal) = Journal::take(job) else {
+            return self.fail(&job.into, "this is being taken up already");
+        };
+        (self.journal, self.resuming) = (Some(journal), true);
+        self.transfer(&job.sources, &job.into, job.moving);
+        // kept while there is something left to do
+        let left = !self.failed.is_empty() || self.control.is_cancelled();
+        if let Some(mut journal) = self.journal.take() {
+            journal.keep = left;
         }
     }
 
@@ -99,12 +113,12 @@ impl<'a> Job<'a> {
                 Err(_) if self.control.is_cancelled() => return None,
                 Err(error) => error.to_string(),
             };
-            let answer = self.held[2].unwrap_or_else(|| {
+            let answer = self.held[PROBLEMS].unwrap_or_else(|| {
                 self.control.clear_answer();
                 (self.notify)(Event::Problem { path: path.to_owned(), error: error.clone() });
                 let (answer, for_all) = self.control.wait_answer();
                 if for_all && answer == Answer::Skip {
-                    self.held[2] = Some(answer);
+                    self.held[PROBLEMS] = Some(answer);
                 }
                 answer
             });
@@ -124,7 +138,8 @@ impl<'a> Job<'a> {
         let to = side(to)?;
         let folders = from.kind == Kind::Folder && to.kind == Kind::Folder;
         // "replace all" said of files must not go on to replace whole folders
-        let class = usize::from(folders);
+        let class =
+            usize::from(from.kind == Kind::Folder) * 2 + usize::from(to.kind == Kind::Folder);
         if let Some(answer) = self.held[class] {
             return Ok(answer);
         }

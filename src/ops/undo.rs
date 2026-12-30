@@ -168,37 +168,59 @@ impl Job<'_> {
         self.record.way = of.way;
         self.progress.items_total += of.steps.len() as u64;
         let mut steps = of.steps;
+        let mut undone = Vec::new();
         while let Some(step) = steps.pop() {
             if !self.control.go() {
                 steps.push(step);
                 break;
             }
             let done = self.progress.items_done;
-            self.reverse(&step);
+            // cancelled, skipped or half done: it can be tried again
+            if !self.reverse(&step) {
+                undone.push(step);
+            }
             self.progress.items_done = done + 1;
         }
+        steps.extend(undone.into_iter().rev());
         self.record.left = steps;
     }
 
-    fn reverse(&mut self, step: &Step) {
+    /// Whether nothing of the step is left to do.
+    fn reverse(&mut self, step: &Step) -> bool {
+        let gone = |path: &Path| {
+            fs::symlink_metadata(path)
+                .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound)
+        };
         match step {
             Step::Moved { from, to } => {
-                let back = super::copy::parent_of(from);
-                if self.attempt(back, |_| fs::create_dir_all(back)).is_some() {
-                    self.move_item(to, from);
+                // nothing to bring back: say so once and let it go
+                if gone(to) {
+                    self.fail(to, "no longer there");
+                    return true;
                 }
+                let back = super::copy::parent_of(from);
+                self.attempt(back, |_| fs::create_dir_all(back)).is_some()
+                    && self.move_item(to, from)
             }
             Step::Created(path) => {
-                if fs::symlink_metadata(path).is_ok() {
-                    self.attempt(path, |job| job.trash_one(path));
-                }
+                gone(path) || self.attempt(path, |job| job.trash_one(path)).is_some()
             }
-            Step::Trashed(item) => self.restore(item),
+            Step::Trashed(item) => {
+                if gone(&item.file) {
+                    self.fail(&item.original, "no longer in the trash");
+                    return true;
+                }
+                self.restore(item)
+            }
             Step::Made { path, what, mode } => self.unmake(path, what, *mode),
             Step::Unmade { path, what, mode } => {
-                self.attempt(path, |job| job.make_one(path, what, Some(*mode)));
+                self.attempt(path, |job| job.make_one(path, what, Some(*mode))).is_some()
             }
             Step::Mode { path, before, after } => {
+                if gone(path) {
+                    self.fail(path, "no longer there");
+                    return true;
+                }
                 let changed = self.attempt(path, |_| {
                     fs::set_permissions(path, fs::Permissions::from_mode(*before))
                 });
@@ -206,21 +228,27 @@ impl Job<'_> {
                     let path = path.clone();
                     self.record.push(Step::Mode { path, before: *after, after: *before });
                 }
+                changed.is_some()
             }
             Step::Owner { path, before, after } => {
+                if gone(path) {
+                    self.fail(path, "no longer there");
+                    return true;
+                }
                 let changed = self.attempt(path, |_| lchown(path, Some(before.0), Some(before.1)));
                 if changed.is_some() {
                     let path = path.clone();
                     self.record.push(Step::Owner { path, before: *after, after: *before });
                 }
+                changed.is_some()
             }
         }
     }
 
     /// Removes what was made, or trashes it if it holds something by now.
-    fn unmake(&mut self, path: &Path, what: &New, mode: u32) {
-        let Ok(meta) = fs::symlink_metadata(path) else { return };
-        self.attempt(path, |job| {
+    fn unmake(&mut self, path: &Path, what: &New, mode: u32) -> bool {
+        let Ok(meta) = fs::symlink_metadata(path) else { return true };
+        let done = self.attempt(path, |job| {
             let removed = match what {
                 New::File if meta.is_file() && meta.len() == 0 => fs::remove_file(path),
                 New::Link(_) if meta.is_symlink() => fs::remove_file(path),
@@ -240,5 +268,6 @@ impl Job<'_> {
                 Err(error) => Err(error),
             }
         });
+        done.is_some()
     }
 }

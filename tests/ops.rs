@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 
 use files::ops::{
     Answer, Control, Dirs, Event, History, Kind, New, Op, Rule, Summary, list_archive, plan_rename,
-    run, trash_list,
+    run, trash_list, unfinished,
 };
 
 struct Place {
@@ -438,4 +438,209 @@ fn taking_out_of_an_archive_writes_over_nothing_unasked() {
     assert_eq!(p.tree("out"), ["/", "f=old"]);
     p.done(extract(&archive, &p.folder("one"), &["f"]));
     assert_eq!(p.tree("one"), ["/", "f=new"]);
+}
+
+/// The files under `name` that are only there while something is under way.
+fn leftovers(p: &Place, name: &str) -> Vec<String> {
+    p.tree(name).into_iter().filter(|line| line.contains(".files-")).collect()
+}
+
+#[test]
+fn delete_works_in_a_folder_reached_through_a_link() {
+    let p = place("delete-through-link");
+    p.file("real/d/f", "1");
+    symlink(p.at("real"), p.at("way")).unwrap();
+    p.done(Op::Delete(vec![p.at("way/d")]));
+    assert_eq!(p.tree("real"), ["/"]);
+}
+
+#[test]
+fn a_part_another_job_holds_is_left_alone() {
+    let p = place("held-part");
+    let a = p.file("a/f", "mine");
+    let held = p.file("into/.f.files-part", "theirs, half");
+    let lock = fs::File::open(&held).unwrap();
+    rustix::fs::flock(&lock, rustix::fs::FlockOperation::LockExclusive).unwrap();
+    p.done(copy(&[&a], &p.at("into")));
+    assert_eq!(p.read("into/f"), "mine");
+    assert_eq!(p.read("into/.f.files-part"), "theirs, half");
+}
+
+#[test]
+fn replace_all_said_of_files_does_not_replace_a_folder_with_a_file() {
+    let p = place("replace-mixed");
+    let a = p.file("from/a", "new");
+    let b = p.file("from/b", "a file");
+    p.file("into/a", "old");
+    p.file("into/b/kept", "1");
+    let control = Control::default();
+    let mut asked = 0;
+    run(copy(&[&a, &b], &p.at("into")), &p.dirs, &control, |event| {
+        if matches!(event, Event::Conflict(_)) {
+            asked += 1;
+            control.answer(if asked == 1 { Answer::Replace } else { Answer::Skip }, true);
+        }
+    });
+    assert_eq!(asked, 2);
+    assert_eq!(p.read("into/b/kept"), "1");
+}
+
+#[test]
+fn an_undo_that_is_cancelled_or_skipped_can_be_done_later() {
+    let p = place("undo-cancelled");
+    let a = p.file("a", "1");
+    p.folder("into");
+    let mut history = History::default();
+    history.add(p.done(moving(&[&a], &p.at("into"))).record);
+    p.file("a", "newcomer");
+    for answer in [Answer::Cancel, Answer::Skip] {
+        let undo = history.undo().expect("still there");
+        history.add(p.answering(undo, answer).0.record);
+    }
+    fs::remove_file(&a).unwrap();
+    p.back(&mut history, false);
+    assert_eq!(p.read("a"), "1");
+}
+
+#[test]
+fn a_chain_of_names_with_a_taken_end_hides_nothing() {
+    let p = place("chain");
+    let renames = ["1", "2", "3"].map(|name| {
+        (p.file(&format!("d/{name}"), name), (name.parse::<u8>().unwrap() + 1).to_string().into())
+    });
+    p.file("d/4", "4");
+    let (summary, asked) = p.answering(Op::Rename(renames.to_vec()), Answer::Skip);
+    assert_eq!(asked, 3);
+    assert_eq!(p.tree("d"), ["/", "1=1", "2=2", "3=3", "4=4"]);
+    assert_eq!(summary.record.steps().len(), 0);
+}
+
+#[test]
+fn a_trash_on_a_drive_restores_nothing_off_the_drive() {
+    let mut p = place("drive-trash");
+    let uid = rustix::process::getuid().as_raw();
+    let trash = format!("drive/.Trash-{uid}");
+    p.file(&format!("{trash}/files/climbs"), "1");
+    p.file(&format!("{trash}/info/climbs.trashinfo"), "[Trash Info]\nPath=../escape\n");
+    p.file(&format!("{trash}/files/linked"), "2");
+    p.file(&format!("{trash}/info/linked.trashinfo"), "[Trash Info]\nPath=way/escape\n");
+    p.folder("outside");
+    symlink(p.at("outside"), p.at("drive/way")).unwrap();
+    p.dirs.mounts = vec![p.at("drive")];
+    let (summary, _) = p.answering(Op::Restore(trash_list(&p.dirs)), Answer::Skip);
+    assert_eq!(p.read("drive/climbs"), "1");
+    assert_eq!(p.read("escape"), "(none)");
+    assert_eq!(p.tree("outside"), ["/"]);
+    assert_eq!(summary.failed.len(), 1);
+}
+
+#[test]
+fn a_read_only_folder_is_moved_trashed_and_taken_out_of_an_archive() {
+    let p = place("read-only");
+    p.file("d/inner/f", "1");
+    let shut = |path: &str| {
+        fs::set_permissions(p.at(path), fs::Permissions::from_mode(0o555)).unwrap();
+    };
+    let mode = |path: &str| fs::metadata(p.at(path)).unwrap().permissions().mode() & 0o777;
+    shut("d/inner");
+    shut("d");
+    p.done(Op::Compress { sources: vec![p.at("d")], archive: p.at("d.tar") });
+    let into = p.folder("out");
+    p.done(extract(&p.at("d.tar"), &into, &[]));
+    assert_eq!((p.read("out/d/inner/f").as_str(), mode("out/d")), ("1", 0o555));
+    assert_eq!(leftovers(&p, "out"), Vec::<String>::new());
+    let mut history = History::default();
+    let there = p.folder("there");
+    history.add(p.done(moving(&[&p.at("out/d")], &there)).record);
+    history.add(p.done(Op::Trash(vec![p.at("there/d")])).record);
+    assert!(!p.at("there/d").exists());
+    p.back(&mut history, false);
+    assert_eq!(mode("there/d"), 0o555);
+    // a test run that follows has to be able to clear it away
+    for path in ["d", "d/inner", "there/d", "there/d/inner"] {
+        fs::set_permissions(p.at(path), fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+#[test]
+fn members_named_like_options_are_only_names() {
+    let p = place("option-names");
+    let sources: Vec<PathBuf> = ["-P", "--use-compress-program=touch PWNED", "^a$", "plain"]
+        .iter()
+        .map(|name| p.file(&format!("d/{name}"), "1"))
+        .collect();
+    p.done(Op::Compress { sources, archive: p.at("a.tar") });
+    let members = list_archive(&p.at("a.tar")).unwrap();
+    assert_eq!(members.len(), 4);
+    let into = p.folder("out");
+    let only = members.iter().map(|member| member.path.clone()).collect();
+    p.done(Op::Extract { archive: p.at("a.tar"), into, only, passphrase: None });
+    assert_eq!(p.tree("out/a"), p.tree("d"));
+}
+
+#[test]
+fn an_archive_that_would_not_hold_what_was_asked_is_not_made() {
+    let p = place("refused-archives");
+    let a = p.file("a/f", "a");
+    let b = p.file("b/f", "b");
+    for (sources, name) in [(vec![a.clone(), b], "two.zip"), (vec![a], "x.rar")] {
+        let (summary, _) = p.answering(Op::Compress { sources, archive: p.at(name) }, Answer::Skip);
+        assert_eq!(summary.failed.len(), 1, "{name}");
+        assert!(!p.at(name).exists());
+    }
+}
+
+#[test]
+fn a_resumed_job_keeps_to_what_was_chosen() {
+    let p = place("resume-keep-both");
+    p.file("from/d/one", "1");
+    p.file("from/d/two", "2");
+    p.file("into/d/theirs", "x");
+    fs::set_permissions(p.at("from/d"), fs::Permissions::from_mode(0o750)).unwrap();
+    // a second source that can't be read: the job stops to ask when "d" is settled
+    let shut = p.file("from/z", "z");
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o000)).unwrap();
+    let control = Control::default();
+    // copied beside it, then cut off: as a crash leaves it, the note stays
+    let note = p.at("data/files/jobs");
+    let mut kept = None;
+    let sources = [&p.at("from/d"), &shut];
+    run(copy(&sources, &p.at("into")), &p.dirs, &control, |event| match event {
+        Event::Conflict(_) => control.answer(Answer::KeepBoth, false),
+        Event::Problem { .. } => {
+            let path = fs::read_dir(&note).unwrap().next().unwrap().unwrap().path();
+            kept = Some((path.clone(), fs::read(path).unwrap()));
+            control.answer(Answer::Skip, false);
+        }
+        Event::Progress(_) => {}
+    });
+    fs::set_permissions(&shut, fs::Permissions::from_mode(0o644)).unwrap();
+    let (path, text) = kept.expect("a note was seen while it ran");
+    fs::write(path, text).unwrap();
+    fs::remove_file(p.at("into/d (2)/two")).unwrap();
+    fs::set_permissions(p.at("into/d (2)"), fs::Permissions::from_mode(0o700)).unwrap();
+
+    let job = unfinished(&p.dirs).remove(0);
+    p.done(Op::Resume(job));
+    assert_eq!(p.tree("into/d"), ["/", "theirs=x"]);
+    assert_eq!(p.tree("into/d (2)"), ["/", "one=1", "two=2"]);
+    assert_eq!(fs::metadata(p.at("into/d (2)")).unwrap().permissions().mode() & 0o777, 0o750);
+    assert_eq!(unfinished(&p.dirs), []);
+}
+
+#[test]
+fn an_owner_with_a_space_in_the_name_is_listed_all_the_same() {
+    let p = place("owner-space");
+    p.file("d/f", "1");
+    let made = std::process::Command::new("bsdtar")
+        .args(["--uname", "domain users", "--gname", "a b", "-cf"])
+        .arg(p.at("a.tar"))
+        .arg("-C")
+        .arg(p.at("d"))
+        .arg("f")
+        .status()
+        .unwrap();
+    assert!(made.success());
+    let members = list_archive(&p.at("a.tar")).unwrap();
+    assert_eq!((members[0].path.as_os_str(), members[0].len), (OsStr::new("f"), 1));
 }
