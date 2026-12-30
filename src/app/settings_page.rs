@@ -14,7 +14,6 @@ const NOT_YET: &[&str] = &[
     "grid-for-pictures",
     "endings",
     "drag",
-    "split",
     "follow-links",
     "keys",
     "start",
@@ -116,6 +115,9 @@ impl Files {
                 place_preview(ui, self.panes, &now, now.preview);
             }
             self.set_shows(ui, Shows { side, ..self.shows });
+        }
+        if before.split != now.split {
+            self.show_two(ui, now.split);
         }
         self.save();
     }

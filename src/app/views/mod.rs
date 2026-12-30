@@ -11,6 +11,9 @@ pub use grid::STEPS;
 #[cfg(test)]
 pub use grid::signs;
 
+use std::collections::HashSet;
+use std::path::PathBuf;
+
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, View, Widget};
@@ -22,14 +25,34 @@ pub use grid::{draw_folders, file_covers, fitting, folder_covers, has_pictures, 
 
 use super::model::Listing;
 use super::paint::ink;
+use super::peek::Wish;
 use super::{Files, Tab, rows};
+use crate::preview::Edge;
 use crate::read::{Entry, State};
-use crate::settings::GridSize;
+use crate::settings::{FolderView, GridSize, View as ViewKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Details,
     Grid(GridSize),
+}
+
+impl Mode {
+    /// How wide the picture of a tile is; nothing where there are none.
+    pub fn tile(self) -> i32 {
+        match self {
+            Mode::Details => 0,
+            Mode::Grid(size) => grid::art(size).w,
+        }
+    }
+}
+
+/// How a folder looked at this way is drawn in a pane this wide.
+pub fn mode(view: FolderView, width: i32) -> Mode {
+    match view.view {
+        ViewKind::Grid => Mode::Grid(fitting(view.grid_size, width)),
+        _ => Mode::Details,
+    }
 }
 
 /// Where the rows of `listing` go. `step`: the rows from one line of the list to the next.
@@ -99,8 +122,38 @@ fn cut(app: &Files, entry: &Entry<'_>) -> bool {
     shown.is_some_and(|shown| app.is_cut(&shown.path_of(entry)))
 }
 
+/// What the tiles that show want pictures of.
 #[derive(Default)]
+pub struct Wanted {
+    pictures: Vec<(PathBuf, i128)>,
+    edge: Option<Edge>,
+    folders: Vec<(PathBuf, i64)>,
+    wish: Option<Wish>,
+}
+
+impl Files {
+    /// Asks for what all sides want at once: one asking alone would have the other's given up.
+    pub(super) fn ask_pictures(&mut self, mut wanted: Wanted) {
+        // both may show the same
+        if self.tabs[self.current].other.is_some() {
+            let (mut pictures, mut folders) = (HashSet::new(), HashSet::new());
+            wanted.pictures.retain(|one| pictures.insert(one.clone()));
+            wanted.folders.retain(|one| folders.insert(one.clone()));
+        }
+        match wanted.edge {
+            Some(edge) => self.pictures.want(wanted.pictures, edge),
+            None => self.pictures.rest(),
+        }
+        match wanted.wish {
+            Some(wish) => self.peeks.want(wanted.folders, wish),
+            None => self.peeks.rest(),
+        }
+    }
+}
+
 pub struct Pane {
+    /// The side of the window it is on.
+    right: bool,
     hover: Option<usize>,
     /// The scrollbar's thumb is held.
     grab: Option<Grab>,
@@ -108,14 +161,18 @@ pub struct Pane {
 }
 
 impl Pane {
+    pub fn on(right: bool) -> Pane {
+        Pane { right, hover: None, grab: None, width: 0 }
+    }
+
     /// The entry at a place in the pane; `None` also while that shows a folder that was left.
     pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
-        if app.before.is_some() {
+        if app.stays() {
             return None;
         }
-        let listing = app.listing();
-        let flow = flow(listing, app.mode(app.tab().view, width), app.step(), width);
-        flow.at(x, y, listing.offset)
+        let tab = app.tab();
+        let flow = flow(&tab.listing, mode(tab.view, width), app.step_of(tab), width);
+        flow.at(x, y, tab.listing.offset)
     }
 
     /// The mouse over a folder that was left: what is under it is about to change, so only going
@@ -126,6 +183,7 @@ impl Pane {
             (MouseKind::Press, 8 | 9) => _ = rows::press(cx, event, None),
             _ => return false,
         }
+        cx.app.aside.set(false);
         cx.app.changed(&mut cx.ui);
         true
     }
@@ -145,15 +203,51 @@ impl Widget<Files> for Pane {
     }
 
     fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
+        cx.app.fit_halves(&mut cx.ui);
         cx.app.arrange(&mut cx.ui);
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
+        cx.app.look_at_side(self.right);
+        self.draw(cx, canvas);
+        cx.app.aside.set(false);
+    }
+
+    fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+        cx.app.look_at_side(self.right);
+        let taken = self.pointed(cx, event);
+        cx.app.aside.set(false);
+        taken
+    }
+
+    fn double_click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
+        let two = cx.app.settings.clicks == crate::settings::Clicks::Two;
+        // the press before it took this side into use
+        if two && at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
+            cx.app.enter(&mut cx.ui);
+        }
+    }
+
+    fn click_element(&self, cx: &View<'_, Files>, at: qxtui::Point) -> u64 {
+        cx.app.look_at_side(self.right);
+        let found = Pane::index(cx.app, self.width, at.x, at.y).map_or(u64::MAX, |at| at as u64);
+        cx.app.aside.set(false);
+        found
+    }
+
+    fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {
+        self.hover = None;
+        cx.ui.repaint();
+    }
+}
+
+impl Pane {
+    fn draw(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme();
         self.width = canvas.width();
         canvas.fill(theme.panel_bg);
         let seen = cx.app.seen();
-        let (listing, mode) = (seen.listing, cx.app.mode(seen.view, canvas.width()));
+        let (listing, mode) = (seen.listing, mode(seen.view, canvas.width()));
         let flow = flow(listing, mode, seen.step, canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
         if let Some(note) = cx.app.note() {
@@ -181,14 +275,15 @@ impl Widget<Files> for Pane {
         );
     }
 
-    fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+    fn pointed(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
         let rect = cx.ui.rect();
         let (x, y) = (event.x - rect.x, event.y - rect.y);
-        if cx.app.before.is_some() {
+        if cx.app.stays() {
             return self.passing(cx, event);
         }
-        let mode = cx.app.mode(cx.app.tab().view, rect.w);
-        let flow = flow(cx.app.listing(), mode, cx.app.step(), rect.w);
+        let tab = cx.app.tab();
+        let mode = mode(tab.view, rect.w);
+        let flow = flow(&tab.listing, mode, cx.app.step_of(tab), rect.w);
         let scroll = |app: &mut Files, to| app.listing_mut().scroll_to(&flow, rect.h, to);
         let head = flow.shape.head;
         let view = flow.scroll(cx.app.listing().offset, rect.h);
@@ -231,23 +326,8 @@ impl Widget<Files> for Pane {
             }
             _ => return false,
         }
+        cx.app.aside.set(false);
         cx.app.changed(&mut cx.ui);
         true
-    }
-
-    fn double_click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
-        let two = cx.app.settings.clicks == crate::settings::Clicks::Two;
-        if two && at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
-            cx.app.enter(&mut cx.ui);
-        }
-    }
-
-    fn click_element(&self, cx: &View<'_, Files>, at: qxtui::Point) -> u64 {
-        Pane::index(cx.app, self.width, at.x, at.y).map_or(u64::MAX, |at| at as u64)
-    }
-
-    fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {
-        self.hover = None;
-        cx.ui.repaint();
     }
 }

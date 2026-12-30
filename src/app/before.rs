@@ -1,7 +1,9 @@
 //! Another folder, order or view comes in one frame: until its rows are there, with the pictures
 //! that only have to be fetched, the window goes on showing what it did. Keys act on the new one
-//! from the start. The same goes for a key that takes the cursor out of view among pictures.
+//! from the start. The same goes for a key that takes the cursor out of view among pictures, and
+//! for a second half that opens or closes.
 
+use std::collections::HashSet;
 use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
@@ -9,8 +11,9 @@ use std::time::Duration;
 use qxtui::anim::AnimId;
 use qxtui::core::{Id, Ui};
 
+use super::halves::Sides;
 use super::model::Listing;
-use super::views::{self, Mode};
+use super::views::{self, Mode, Wanted};
 use super::{Files, Msg};
 use crate::read::State;
 use crate::settings::FolderView;
@@ -24,6 +27,18 @@ const MOVED: Duration = Duration::from_millis(100);
 
 /// What the window goes on showing.
 pub struct Before {
+    /// Which sides that is. One that shows and has nothing in `left` is as it is now.
+    sides: Sides,
+    left: [Option<Left>; 2],
+    /// Runs since the last thing done; not yet where that is new.
+    limit: Option<AnimId>,
+    new: bool,
+    /// It is the same folder in the same view, only further up or down.
+    moved: bool,
+}
+
+/// What a side shows that is to show something else.
+struct Left {
     path: PathBuf,
     listing: Listing,
     view: FolderView,
@@ -34,14 +49,9 @@ pub struct Before {
     /// Its disk use, where that showed, and whether the view goes with this.
     usage: Option<Id<UsageView>>,
     dropped: bool,
-    /// Runs since the last thing done; not yet where that is new.
-    limit: Option<AnimId>,
-    new: bool,
-    /// It is the same folder in the same view, only further up or down.
-    moved: bool,
 }
 
-/// What is painted of a tab.
+/// What is painted of a half.
 #[derive(Clone, Copy)]
 pub struct Seen<'a> {
     pub path: &'a Path,
@@ -54,66 +64,115 @@ pub struct Seen<'a> {
     /// Whether there is a folder to go back to, and one to go forward to.
     pub back: bool,
     pub forward: bool,
+    /// It stands beside the half in use.
+    pub calm: bool,
 }
 
 impl Files {
+    /// The sides that show.
+    pub fn sides(&self) -> Sides {
+        self.before.as_ref().map_or_else(|| self.tabs[self.current].sides(), |before| before.sides)
+    }
+
+    fn left(&self, right: bool) -> Option<&Left> {
+        self.before.as_ref()?.left[usize::from(right)].as_ref()
+    }
+
+    /// What shows of the half that `tab` speaks of.
     pub fn seen(&self) -> Seen<'_> {
-        if let Some(before) = &self.before {
+        self.seen_at(self.looked_at())
+    }
+
+    /// What shows of the half in use.
+    pub fn seen_in_use(&self) -> Seen<'_> {
+        self.seen_at(self.sides().right)
+    }
+
+    pub fn seen_at(&self, right: bool) -> Seen<'_> {
+        let sides = self.sides();
+        let calm = sides.two && sides.right != right;
+        if let Some(left) = self.left(right) {
             return Seen {
-                path: &before.path,
-                listing: &before.listing,
-                view: before.view,
-                step: before.step,
-                usage: before.usage,
-                back: before.back,
-                forward: before.forward,
+                path: &left.path,
+                listing: &left.listing,
+                view: left.view,
+                step: left.step,
+                usage: left.usage,
+                back: left.back,
+                forward: left.forward,
+                calm,
             };
         }
-        let tab = self.tab();
+        let tab = self.half(right);
         Seen {
             path: tab.folder.path(),
             listing: &tab.listing,
             view: tab.view,
-            step: self.step(),
-            usage: self.usage_view(),
+            step: self.step_of(tab),
+            usage: tab.usage.as_ref().map(|usage| usage.view()),
             back: !tab.back.is_empty(),
             forward: !tab.forward.is_empty(),
+            calm,
         }
     }
 
     /// What is said where there are no rows.
     pub fn note(&self) -> Option<String> {
-        match &self.before {
-            Some(before) => before.note.clone(),
+        match self.left(self.looked_at()) {
+            Some(left) => left.note.clone(),
             None => views::note(self.tab()),
         }
     }
 
-    /// Called before something else is to show: what shows now stays until that is ready.
+    /// Whether something else still shows than the half that `tab` speaks of.
+    pub fn stays(&self) -> bool {
+        self.before.as_ref().is_some_and(|before| {
+            before.left[usize::from(self.looked_at())].is_some()
+                || before.sides != self.tabs[self.current].sides()
+        })
+    }
+
+    /// Called before something else is to show in the half in use: what shows now stays until
+    /// that is ready.
     pub fn leave(&mut self) {
+        let right = self.tabs[self.current].right;
+        self.keep([!right, right]);
+    }
+
+    /// The same for all that shows, also before halves come or go.
+    pub fn leave_all(&mut self) {
+        self.keep([true, true]);
+    }
+
+    fn keep(&mut self, which: [bool; 2]) {
+        let sides = self.sides();
+        let left = [false, true].map(|right| {
+            let more = which[usize::from(right)] && sides.show(right) && self.left(right).is_none();
+            let seen = self.seen_at(right);
+            // nothing has shown yet
+            if !more || (seen.listing.shown.is_none() && seen.usage.is_none()) {
+                return None;
+            }
+            Some(Left {
+                path: seen.path.to_owned(),
+                listing: seen.listing.clone(),
+                view: seen.view,
+                step: seen.step,
+                note: views::note(self.half(right)),
+                back: seen.back,
+                forward: seen.forward,
+                usage: seen.usage,
+                dropped: false,
+            })
+        });
         if let Some(before) = &mut self.before {
             (before.new, before.moved) = (true, false);
-            return;
+            for (kept, left) in before.left.iter_mut().zip(left) {
+                *kept = kept.take().or(left);
+            }
+        } else if left.iter().any(Option::is_some) {
+            self.before = Some(Before { sides, left, limit: None, new: true, moved: false });
         }
-        let Seen { path, listing, view, step, usage, back, forward } = self.seen();
-        // nothing has shown yet
-        if listing.shown.is_none() && usage.is_none() {
-            return;
-        }
-        self.before = Some(Before {
-            path: path.to_owned(),
-            listing: listing.clone(),
-            view,
-            step,
-            note: self.note(),
-            back,
-            forward,
-            usage,
-            dropped: false,
-            limit: None,
-            new: true,
-            moved: false,
-        });
     }
 
     /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
@@ -129,8 +188,17 @@ impl Files {
 
     /// Whether a view of disk use that its tab has no more use for still shows, and goes later.
     pub fn keeps(&mut self, view: Id<UsageView>) -> bool {
-        let before = self.before.as_mut().filter(|before| before.usage == Some(view));
-        before.map(|before| before.dropped = true).is_some()
+        let left = self.before.iter_mut().flat_map(|before| before.left.iter_mut().flatten());
+        let mut left = left.filter(|left| left.usage == Some(view));
+        left.next().map(|left| left.dropped = true).is_some()
+    }
+
+    /// The other half was taken into use.
+    pub fn turned(&mut self) {
+        let right = self.tabs[self.current].right;
+        if let Some(before) = self.before.as_mut().filter(|before| before.sides.two) {
+            before.sides.right = right;
+        }
     }
 
     /// Goes over to what is to show if that is ready, else sees to what it needs.
@@ -143,46 +211,87 @@ impl Files {
                 ui.cancel(old);
             }
         }
-        // disk use and the results of a search come as they are found, and without room for the
-        // rows there is nothing to wait for
-        let tab = self.tab();
-        if tab.usage.is_some()
-            || tab.find.is_some()
-            || self.arrange(ui).is_none_or(|rows| self.is_ready(rows))
-        {
+        // a half that shows as it is holds nothing up
+        let left = before.left.each_ref().map(Option::is_some);
+        let (was, next) = (before.sides, self.tabs[self.current].sides());
+        let new = |right| next.show(right) && (left[usize::from(right)] || !was.show(right));
+        let rows = self.arrange(ui);
+        let ready = [false, true].into_iter().zip(rows).all(|(right, rows)| {
+            self.look_at_side(right);
+            let tab = self.tab();
+            // disk use and the results of a search come as they are found, and without room for
+            // the rows there is nothing to wait for
+            !new(right)
+                || tab.usage.is_some()
+                || tab.find.is_some()
+                || rows.is_none_or(|rows| self.is_ready(rows))
+        });
+        self.aside.set(false);
+        if ready {
             self.go_over(ui);
         }
     }
 
     pub fn go_over(&mut self, ui: &mut Ui<Self>) {
-        if let Some(before) = self.before.take() {
-            if let Some(limit) = before.limit {
-                ui.cancel(limit);
-            }
-            if let Some(view) = before.usage {
-                if before.dropped {
-                    ui.remove(view);
-                }
-                // it had more room than the rows get beside the preview
-                self.listing_mut().reveal = true;
-            }
-            self.titles(ui);
+        let Some(before) = self.before.take() else { return };
+        if let Some(limit) = before.limit {
+            ui.cancel(limit);
         }
+        for (right, left) in [false, true].into_iter().zip(before.left) {
+            let Some(left) = left else { continue };
+            let Some(view) = left.usage else { continue };
+            if left.dropped {
+                ui.remove(view);
+            }
+            // it had more room than the rows get beside the preview
+            self.look_at_side(right);
+            self.listing_mut().reveal = true;
+            self.aside.set(false);
+        }
+        self.titles(ui);
     }
 
-    /// Scrolls the current tab's folder to where it is to be, and asks for what is missing of
-    /// the rows then in view. `None` while the pane has no room.
-    pub fn arrange(&mut self, ui: &mut Ui<Self>) -> Option<Range<usize>> {
+    /// Scrolls the current tab's halves to where they are to be, and asks for what is missing of
+    /// the rows then in view. `None` for a side with no room or no rows.
+    pub fn arrange(&mut self, ui: &mut Ui<Self>) -> [Option<Range<usize>>; 2] {
+        let mut wanted = Wanted::default();
+        let mut rows = [None, None];
+        // the half in use has its pictures first
+        let used = self.tabs[self.current].right;
+        for right in [used, !used] {
+            rows[usize::from(right)] = self.lay(ui, right, &mut wanted);
+        }
+        self.ask_pictures(wanted);
+        // a folder that both show is painted as large as the larger needs it
+        let larger = self.half(true).mode().tile() > self.half(false).mode().tile();
+        let mut drawn = HashSet::new();
+        for right in [larger, !larger] {
+            self.look_at_side(right);
+            if let (Some(rows), Mode::Grid(size)) = (&rows[usize::from(right)], self.tab().mode()) {
+                views::draw_folders(self, ui, size, rows.clone(), &mut drawn);
+            }
+        }
+        self.aside.set(false);
+        rows
+    }
+
+    /// The same for one side, which adds to what is `wanted`.
+    fn lay(&mut self, ui: &mut Ui<Self>, right: bool, wanted: &mut Wanted) -> Option<Range<usize>> {
+        if !self.tabs[self.current].sides().show(right) || self.half(right).usage.is_some() {
+            return None;
+        }
         // the pane has no room of its own while disk use has it
-        let kept = self.before.as_ref().and_then(|before| before.usage);
-        let room = kept.map_or_else(|| ui.rect(self.panes.folder), |view| ui.rect(view));
-        let mode = self.mode(self.tab().view, room.w);
-        let flow = views::flow(self.listing(), mode, self.step(), room.w);
+        let kept = [false, true].map(|right| self.left(right).and_then(|left| left.usage));
+        let room = self.room(ui, right, kept);
+        self.look_at_side(right);
+        self.tab_mut().width = room.w;
+        let (mode, step) = (self.tab().mode(), self.step_of(self.tab()));
+        let flow = views::flow(self.listing(), mode, step, room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
         if room.w < 1 || room.h <= flow.shape.head {
             return None;
         }
-        self.across = flow.shape.across as isize;
+        self.tab_mut().across = flow.shape.across as isize;
         let listing = self.listing_mut();
         let mut offset = listing.offset;
         if std::mem::take(&mut listing.reveal) {
@@ -195,23 +304,19 @@ impl Files {
             self.tab().folder.in_view(shown.clone());
         }
         if let Mode::Grid(size) = mode {
-            let cell = ui.cell_pixels();
-            views::want(self, size, cell, shown.clone());
-            views::draw_folders(self, ui, size, cell, shown.clone());
-        } else {
-            // no other view shows any
-            self.pictures.rest();
-            self.peeks.rest();
+            views::want(self, size, ui.cell_pixels(), shown.clone(), wanted);
         }
         Some(shown)
     }
 
-    /// Whether nothing would still change that comes by itself in a moment. A picture that has
-    /// yet to be made doesn't count.
+    /// Whether nothing of the half that `tab` speaks of would still change that comes by itself
+    /// in a moment. A picture that has yet to be made doesn't count.
     fn is_ready(&self, rows: Range<usize>) -> bool {
         let listing = self.listing();
-        if let Some(before) = self.before.as_ref().filter(|before| before.moved) {
-            return before.listing.offset == listing.offset || views::has_pictures(self, rows);
+        if self.before.as_ref().is_some_and(|before| before.moved) {
+            let left = self.left(self.looked_at());
+            return left.is_none_or(|left| left.listing.offset == listing.offset)
+                || views::has_pictures(self, rows);
         }
         let Some(shown) = listing.shown.as_ref().filter(|shown| shown.look == listing.look) else {
             return false;
@@ -221,7 +326,6 @@ impl Files {
             State::Reading => shown.settled && rows.clone().all(known),
             _ => true,
         };
-        let mode = self.mode(self.tab().view, self.width.get());
-        whole && (mode == Mode::Details || views::has_pictures(self, rows))
+        whole && (self.tab().mode() == Mode::Details || views::has_pictures(self, rows))
     }
 }

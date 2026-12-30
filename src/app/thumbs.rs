@@ -117,6 +117,12 @@ impl Pictures {
         self.lanes.is_fetching()
     }
 
+    /// The files that a picture is still to come of.
+    #[cfg(test)]
+    pub fn asked(&self) -> Vec<PathBuf> {
+        self.lanes.all().into_iter().map(|(path, ..)| path).collect()
+    }
+
     /// Gives up what was asked for.
     pub fn rest(&self) {
         self.lanes.want(&[]);

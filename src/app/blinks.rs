@@ -112,9 +112,19 @@ impl Film {
 
     /// What is seen from now until `done`, and until nothing changes any more after that.
     fn watch(&mut self, what: &str, done: impl Fn(&Self) -> bool) -> Vec<Vec<Cell>> {
+        self.watch_on(REST, what, done)
+    }
+
+    /// The same, and only so many frames without a change.
+    fn watch_on(
+        &mut self,
+        rest: usize,
+        what: &str,
+        done: impl Fn(&Self) -> bool,
+    ) -> Vec<Vec<Cell>> {
         let mut frames = vec![self.ui.screen().cells().to_vec()];
         let (begun, mut still) = (Instant::now(), 0);
-        while still < REST {
+        while still < rest {
             assert!(begun.elapsed() < Duration::from_secs(20), "no {what}:\n{}", self.words());
             self.ui.clock_mut().advance(BEAT);
             self.ui.turn(&mut self.app);
@@ -221,6 +231,96 @@ fn a_folder_seen_before_comes_in_one_frame() {
 }
 
 #[test]
+fn a_second_half_comes_and_goes_in_one_frame_and_changes_alone() {
+    let mut film = Film::new("blinks-halves", false);
+    film.app.set_shows(&mut film.ui, Shows::default());
+    let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+    film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
+    film.made(4, &["a photos"]);
+    film.press(of(Key::Enter), "8 items");
+    film.made(9, &[]);
+    film.press(of(Key::Backspace), "4 items");
+
+    let mut all = Vec::new();
+    // the other half has the cursor on the first, too
+    for (key, two, folder) in [
+        (Key::F3, true, "home"),
+        (Key::Enter, true, "a photos"),
+        (Key::Tab, true, "home"),
+        (Key::Enter, true, "a photos"),
+        (Key::Backspace, true, "home"),
+        (Key::F3, false, "home"),
+        (Key::F3, true, "home"),
+    ] {
+        film.ui.dispatch_key(&mut film.app, &of(key));
+        let frames = film.watch(folder, |film| film.app.before.is_none());
+        let tab = film.app.tab();
+        assert_eq!((tab.other.is_some(), tab.folder.path().ends_with(folder)), (two, true));
+        assert!(frames.len() > 1, "{key:?} did nothing");
+        all.push((key, folder, blinks(&frames)));
+    }
+    all.retain(|(.., blinks)| *blinks != NONE);
+    assert!(all.is_empty(), "{all:#?}");
+}
+
+#[test]
+fn photos_in_one_half_stay_while_folders_open_in_the_other() {
+    let mut film = Film::new("blinks-beside", false);
+    film.app.set_shows(&mut film.ui, Shows::default());
+    let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+    film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
+    film.made(4, &["a photos"]);
+    film.ui.dispatch_key(&mut film.app, &of(Key::F3));
+    film.watch("two halves", |film| film.app.before.is_none());
+    let photos: Vec<PathBuf> =
+        (1..=8).map(|n| film.home.join(format!("a photos/{n}.png"))).collect();
+    let missing = |film: &Film| {
+        photos.iter().filter(|path| film.app.pictures.of(path).is_none()).cloned().collect()
+    };
+    let left = film.ui.rect(film.app.panes.folder[0]);
+    let of_left = |frames: Vec<Vec<Cell>>| -> Vec<Vec<Cell>> {
+        let rows = |frame: &Vec<Cell>| {
+            let row = |y| (y * SCREEN.w + left.x) as usize..(y * SCREEN.w + left.right()) as usize;
+            (left.y..left.bottom()).flat_map(|y| frame[row(y)].to_vec()).collect()
+        };
+        frames.iter().map(rows).collect()
+    };
+    let there = |film: &Film| film.app.before.is_none();
+
+    // the left has yet to have its photos made
+    film.ui.dispatch_key(&mut film.app, &of(Key::Enter));
+    film.watch_on(1, "folder of photos", there);
+    film.ui.dispatch_key(&mut film.app, &of(Key::Tab));
+    film.watch_on(1, "right half", there);
+    film.ui.dispatch_key(&mut film.app, &of(Key::Right));
+    let begun: Vec<PathBuf> = missing(&film);
+    assert!(!begun.is_empty(), "nothing to wait for");
+    let mut frames = Vec::new();
+    for key in [Key::Enter, Key::Enter, Key::Backspace] {
+        film.ui.dispatch_key(&mut film.app, &of(key));
+        let asked: Vec<PathBuf> = film.app.pictures.asked();
+        let given_up = missing(&film).into_iter().find(|path| !asked.contains(path));
+        assert_eq!(given_up, None, "{key:?}");
+        frames.extend(film.watch_on(1, "next folder", there));
+    }
+    frames.extend(film.watch("photos", |film| Vec::<PathBuf>::is_empty(&missing(film))));
+    assert_eq!(blinks(&of_left(frames)), NONE);
+
+    // and now it has them all
+    film.made(11, &["b trips/one", "b trips/two"]);
+    for key in [Key::Enter, Key::Backspace, Key::Right, Key::Enter, Key::Backspace, Key::Backspace]
+    {
+        film.ui.dispatch_key(&mut film.app, &of(key));
+        let frames = film.watch("next folder", there);
+        assert!(frames.len() > 1, "{key:?} did nothing");
+        assert_eq!(blinks(&frames), NONE, "{key:?}");
+        let mut left = of_left(frames);
+        left.dedup();
+        assert_eq!(left.len(), 1, "{key:?} changed the other half");
+    }
+}
+
+#[test]
 fn a_key_that_scrolls_photos_brings_them_in_one_frame() {
     let mut film = Film::new("blinks-keys", false);
     film.app.set_shows(&mut film.ui, Shows::default());
@@ -235,7 +335,7 @@ fn a_key_that_scrolls_photos_brings_them_in_one_frame() {
         std::fs::copy(photo(&film.home, n - 8), photo(&film.home, n)).unwrap();
     }
     film.press(of(Key::Enter), "16 items");
-    let across = film.app.across.unsigned_abs();
+    let across = film.app.tab().across.unsigned_abs();
     // the top shows a part of the third row, the end two whole ones
     let (first, last) = (1..=3 * across, (15 / across - 1) * across + 1..=16);
     let has = |film: &Film, mut photos: std::ops::RangeInclusive<usize>| {

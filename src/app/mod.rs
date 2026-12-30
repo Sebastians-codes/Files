@@ -8,6 +8,7 @@ mod disk;
 mod find;
 mod folder_art;
 mod format;
+mod halves;
 mod jobs;
 mod kept;
 mod kind;
@@ -37,7 +38,7 @@ use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Picture, Sender, Styled, Ui};
 use qxtui::terminal::pictures::{Format, Still};
-use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
+use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PosixTerminal};
 use qxtui::widgets::{
     Container, Label, Modal, Prompt, PromptEvent, Split, SplitEvent, TabStrip, TabsEvent,
 };
@@ -72,10 +73,18 @@ const LEAST_UNDER: (i32, i32) = (5, 6);
 #[derive(Clone, Copy)]
 struct Panes {
     split: Id<Split>,
-    folder: Id<Pane>,
-    /// Where the folder's pane stands, and the disk use views in its place.
-    holder: Id<Container>,
-    /// Holds the folder and the preview beside or under it.
+    /// The folder's pane on the left and on the right.
+    folder: [Id<Pane>; 2],
+    /// Where each pane stands, and the disk use views in its place.
+    holder: [Id<Container>; 2],
+    /// Each half's path above its holder.
+    column: [Id<Container>; 2],
+    path: [Id<PathBar>; 2],
+    /// The path across the window, while one folder shows.
+    page_path: Id<PathBar>,
+    /// The two halves beside each other.
+    halves: Id<Split>,
+    /// Holds the halves and the preview beside or under it.
     content: Id<Split>,
     /// The preview beside the folder, and the one that takes the whole window.
     side: Id<Preview>,
@@ -99,6 +108,14 @@ struct Tab {
     usage: Option<disk::Usage>,
     /// The search below this folder, while there is one.
     find: Option<find::Find>,
+    /// The tab's other half, while it shows two folders.
+    other: Option<Box<Tab>>,
+    /// Which side of the window this half is on.
+    right: bool,
+    /// Entries beside each other in the view: one in the list, more in the grid.
+    across: isize,
+    /// The cells its rows have for their width.
+    width: i32,
 }
 
 /// A step of a tab's history.
@@ -132,6 +149,14 @@ pub enum Msg {
     CloseTab(usize),
     NewTab,
     MoveTab(usize, usize),
+    /// Opens or closes the second folder.
+    Two,
+    /// This folder in the other half.
+    Beside(PathBuf),
+    /// What is chosen, copied into the other half's folder, or moved there.
+    ToOther(bool),
+    /// The line between the two folders was moved.
+    HalvesSized,
     /// A folder's news.
     Rows(Shown),
     Enter,
@@ -252,7 +277,7 @@ pub struct Files {
     cut_off: Vec<ops::Unfinished>,
     tabs: Vec<Tab>,
     current: usize,
-    /// What still shows, where the current tab isn't ready to.
+    /// What still shows, where the current tab or a half of it isn't ready to.
     before: Option<Before>,
     bar: find::Bar,
     /// Counts the searches.
@@ -281,8 +306,8 @@ pub struct Files {
     renaming: Option<rename_many::RenameMany>,
     /// The file each preview, beside and large, was last given, as it was then.
     previewing: [Previewed; 2],
-    /// Entries beside each other in the view: one in the list, more in the grid.
-    across: isize,
+    /// Set while the half not in use is drawn or scrolled.
+    aside: std::cell::Cell<bool>,
     counts: disk::Counts,
     cache: PathBuf,
     /// The disk use view that shows.
@@ -296,8 +321,6 @@ pub struct Files {
     beside: settings::Preview,
     /// The settings and folder views as this window last had them written or read.
     written: (Settings, Folders),
-    /// The folder's width as last drawn.
-    width: std::cell::Cell<i32>,
 }
 
 impl Files {
@@ -305,16 +328,12 @@ impl Files {
         &self.env.desktop.home
     }
 
-    fn tab(&self) -> &Tab {
-        &self.tabs[self.current]
-    }
-
     fn listing(&self) -> &Listing {
-        &self.tabs[self.current].listing
+        &self.tab().listing
     }
 
     fn listing_mut(&mut self) -> &mut Listing {
-        &mut self.tabs[self.current].listing
+        &mut self.tab_mut().listing
     }
 
     /// Whether `path` is cut: its row is faint until it is pasted.
@@ -351,6 +370,10 @@ impl Files {
             forward: Vec::new(),
             usage: None,
             find: None,
+            other: None,
+            right: false,
+            across: 1,
+            width: 0,
         }
     }
 
@@ -389,7 +412,7 @@ impl Files {
         (tab.folder, tab.listing) = (Files::read(ui, path, &look), listing);
         // the bar goes with the results, but takes no more keys
         if tab.find.take().is_some() && ui.focused() == Some(self.bar.field.raw()) {
-            ui.focus(self.panes.folder);
+            ui.focus(self.pane());
         }
         self.titles(ui);
     }
@@ -477,10 +500,13 @@ impl Files {
     }
 
     fn new_tab(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
-        let tab = self.tab_on(ui, path);
-        self.leave();
+        self.leave_all();
+        let tab = self.tab_on(ui, path.clone());
         self.tabs.insert(self.current + 1, tab);
         self.current += 1;
+        if self.settings.split {
+            self.add_half(ui, path);
+        }
         self.titles(ui);
     }
 
@@ -525,11 +551,11 @@ impl Files {
 
     /// Has every tab show by the settings as they are now.
     fn look_again(&mut self) {
-        self.leave();
-        for at in 0..self.tabs.len() {
-            let before = self.tabs[at].folder_listing().look.clone();
-            let (view, look) = self.look_at(self.tabs[at].folder.path(), before);
-            let tab = &mut self.tabs[at];
+        self.leave_all();
+        self.each_half(|app, at| {
+            let before = app.tabs[at].folder_listing().look.clone();
+            let (view, look) = app.look_at(app.tabs[at].folder.path(), before);
+            let tab = &mut app.tabs[at];
             if tab.view.view != view.view {
                 (tab.listing.offset, tab.listing.reveal) = (0, true);
             }
@@ -547,34 +573,25 @@ impl Files {
                 tab.listing.update(find.shown(&tab.listing.look));
             }
             tab.folder.set_look(look);
-        }
+        });
     }
 
     fn is_grid(&self) -> bool {
         self.tab().view.view == ViewKind::Grid
     }
 
-    /// The rows from one line of the list to the next.
-    fn step(&self) -> i32 {
+    /// The rows from one line of a half's list to the next.
+    fn step_of(&self, tab: &Tab) -> i32 {
         // a hit in a file's contents has its line under its name
-        let lines = self.tab().find.as_ref().is_some_and(|f| f.within == Within::Contents);
+        let lines = tab.find.as_ref().is_some_and(|f| f.within == Within::Contents);
         if lines || self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 
     /// A line up or down, over a section's heading.
     fn step_line(&mut self, down: bool, extend: bool) {
-        let across = self.across.unsigned_abs();
+        let across = self.tab().across.unsigned_abs();
         let by = views::beside(self.listing(), across, down);
         self.moving().step(by, extend);
-    }
-
-    /// How a folder looked at this way is drawn in a pane this wide.
-    fn mode(&self, view: FolderView, width: i32) -> Mode {
-        self.width.set(width);
-        match view.view {
-            ViewKind::Grid => Mode::Grid(views::fitting(view.grid_size, width)),
-            _ => Mode::Details,
-        }
     }
 
     fn set_view(&mut self, view: ViewKind) {
@@ -596,7 +613,7 @@ impl Files {
     /// One size up or down from the one that shows.
     fn resize_grid(&mut self, by: isize) {
         let kept = self.tab().view.grid_size;
-        let Some(size) = views::resized(kept, by, self.width.get()) else {
+        let Some(size) = views::resized(kept, by, self.tab().width) else {
             return;
         };
         self.leave();
@@ -619,13 +636,15 @@ impl Files {
     }
 
     fn toggle_hidden(&mut self, ui: &Ui<Self>) {
-        self.leave();
+        self.leave_all();
         self.hidden = !self.hidden;
-        for tab in &mut self.tabs {
-            tab.folder_listing().look.hidden = self.hidden;
+        self.each_half(|app, at| {
+            let hidden = app.hidden;
+            let tab = &mut app.tabs[at];
+            tab.folder_listing().look.hidden = hidden;
             let look = tab.folder_listing().look.clone();
             tab.folder.set_look(look);
-        }
+        });
         self.settings.hidden = self.hidden;
         self.save();
         // a search reads with or without the hidden ones
@@ -706,9 +725,13 @@ impl Files {
             return;
         }
         if at == self.current {
-            self.leave();
+            self.leave_all();
         }
         self.drop_usage(ui, at);
+        if self.swap_halves(at) {
+            self.drop_usage(ui, at);
+            self.swap_halves(at);
+        }
         self.tabs.remove(at);
         if self.current > at || self.current == self.tabs.len() {
             self.current -= 1;
@@ -718,7 +741,7 @@ impl Files {
 
     fn titles(&mut self, ui: &mut Ui<Self>) {
         // with the folder, when that shows
-        if self.before.is_some() {
+        if self.stays() {
             return;
         }
         if let Some(strip) = ui.get_mut(self.strip) {
@@ -786,7 +809,14 @@ impl Files {
                     item("Delete for good", "Shift+Del", Msg::DeleteAsk),
                 ];
                 if let Some((path, true)) = self.here() {
-                    items.insert(4, item("Disk use", "", Msg::ShowUsage(path)));
+                    items.insert(4, item("Open beside", "", Msg::Beside(path.clone())));
+                    items.insert(5, item("Disk use", "", Msg::ShowUsage(path)));
+                }
+                if self.tab().other.is_some() {
+                    let at = items.iter().position(|item| item.label == "Rename").unwrap_or(0);
+                    for (said, key, msg) in halves::to_other_items().into_iter().rev() {
+                        items.insert(at, item(said, key, msg));
+                    }
                 }
                 if self.tab().find.is_some() {
                     items.insert(1, item("Open its folder", "L", Msg::Reveal));
@@ -804,6 +834,13 @@ impl Files {
                 MenuItem::separator(),
                 item("Search below…", "s", Msg::Search),
                 item("Group by…", "", Msg::GroupMenu(at)),
+                {
+                    let mut two = item("Two folders side by side", "F3", Msg::Two);
+                    if self.tab().other.is_some() {
+                        two.label = "✓ Two folders side by side".to_owned();
+                    }
+                    two
+                },
                 item("Disk use", "", Msg::ShowUsage(self.tab().folder.path().to_owned())),
                 item("Back", "b", Msg::Back),
                 item("Settings…", ",", Msg::OpenSettings),
@@ -834,15 +871,15 @@ impl Files {
         } else if was.big || hidden {
             match self.viewing {
                 Some(view) => ui.focus(view),
-                None => ui.focus(panes.folder),
+                None => ui.focus(self.pane()),
             }
         }
     }
 
     /// Makes the preview `by` cells larger, or smaller.
     fn resize_preview(&mut self, ui: &mut Ui<Self>, by: i32) {
-        let Panes { content, folder, side, .. } = self.panes;
-        let (folder, side) = (ui.rect(folder), ui.rect(side));
+        let Panes { content, halves, side, .. } = self.panes;
+        let (folder, side) = (ui.rect(halves), ui.rect(side));
         let below = self.beside == settings::Preview::Below;
         let (now, other, least) =
             if below { (side.h, folder.h, LEAST_UNDER) } else { (side.w, folder.w, LEAST_BESIDE) };
@@ -883,7 +920,7 @@ impl Files {
         let panes = self.panes;
         let (pane, at) = match () {
             // of the folder that shows it shows the right one still
-            () if self.before.is_some() => return,
+            () if self.stays() => return,
             () if self.shows.big => (panes.big, 1),
             () if self.shows.side => (panes.side, 0),
             () => return,
@@ -910,7 +947,7 @@ impl Files {
             PreviewEvent::Close | PreviewEvent::Quit if self.shows.big => {
                 self.set_shows(ui, Shows { big: false, ..self.shows });
             }
-            PreviewEvent::Close => ui.focus(self.panes.folder),
+            PreviewEvent::Close => ui.focus(self.pane()),
             PreviewEvent::Quit => self.quit(ui),
             PreviewEvent::Shown(_) => {}
         }
@@ -930,15 +967,26 @@ impl Files {
         }
     }
 
+    /// How large the tile of a file is, by the half that shows its folder.
+    fn tile_of(&self, path: &Path) -> Option<settings::GridSize> {
+        let used = self.tabs[self.current].right;
+        let halves = [used, !used].into_iter().map(|right| self.half(right));
+        let tiles = halves.filter_map(|half| match half.mode() {
+            Mode::Grid(tile) => Some((tile, path.parent() == Some(half.folder.path()))),
+            Mode::Details => None,
+        });
+        // one that was found below it is in neither
+        tiles.min_by_key(|&(_, own)| !own).map(|(tile, _)| tile)
+    }
+
     /// Shows the small picture of a file; where there is none any more, the one from before the
     /// file changed stays a moment, for it may only be half written.
     fn pictured(&mut self, ui: &mut Ui<Self>, of: thumbs::Of, thumb: Option<Thumb>) {
         if let Some(thumb) = thumb {
             let size = thumb.size;
-            let cells = match self.mode(self.tab().view, self.width.get()) {
-                Mode::Grid(tile) => views::file_covers(size, tile, ui.cell_pixels()),
-                Mode::Details => Size::new(0, 0),
-            };
+            let cells = self
+                .tile_of(&of.0)
+                .map_or(Size::new(0, 0), |tile| views::file_covers(size, tile, ui.cell_pixels()));
             let then = move |picture| Msg::Pictured(of, picture, size);
             ui.picture_then(thumb.still(), cells, then);
         } else if self.pictures.failed(of.clone()) {
@@ -957,7 +1005,13 @@ impl Files {
     /// Paints what the listing or the path changed.
     fn changed(&mut self, ui: &mut Ui<Self>) {
         self.settle(ui);
+        self.fit_halves(ui);
         self.sync_usage(ui);
+        // a tab of one side may follow one of the other
+        let other = self.panes.folder[usize::from(!self.sides().right)];
+        if ui.focused() == Some(other.raw()) {
+            ui.focus(self.pane());
+        }
         // the cursor of a list nobody sees has nothing to preview
         if self.tab().usage.is_none() {
             self.follow(ui);
@@ -968,7 +1022,7 @@ impl Files {
 
     fn status(&mut self, ui: &mut Ui<Self>) {
         // with the folder, when that shows
-        if self.before.is_some() {
+        if self.stays() {
             return;
         }
         let listing = self.listing();
@@ -1023,7 +1077,7 @@ impl Files {
         let pending = self.pending.take();
         // the arrow down leaves the words for what they found
         if key.key == Key::Down && ui.focused() == Some(self.bar.field.raw()) {
-            ui.focus(self.panes.folder);
+            ui.focus(self.pane());
             let at = self.listing().cursor;
             if at < self.listing().len() {
                 self.listing_mut().point(at);
@@ -1033,6 +1087,10 @@ impl Files {
         let page = 20;
         let grid = self.is_grid();
         let shows = self.shows;
+        if key.key == Key::F3 {
+            self.toggle_two(ui);
+            return true;
+        }
         if self.tab().usage.is_some() {
             return self.disk_key(ui, key);
         }
@@ -1152,6 +1210,8 @@ impl Files {
                         self.open(ui, home);
                     }
                     'q' => self.quit(ui),
+                    'C' => self.send_across(ui, false),
+                    'M' => self.send_across(ui, true),
                     ':' => self.ask_path(ui),
                     _ => return false,
                 },
@@ -1168,7 +1228,7 @@ impl Files {
 
     fn go_to_tab(&mut self, at: usize) {
         if at != self.current {
-            self.leave();
+            self.leave_all();
             self.current = at;
         }
     }
@@ -1193,14 +1253,19 @@ impl App for Files {
                     self.titles(ui);
                 }
             }
+            Msg::Two => self.toggle_two(ui),
+            Msg::Beside(path) => self.open_beside(ui, path),
+            Msg::ToOther(moving) => self.send_across(ui, moving),
+            Msg::HalvesSized => self.keep_halves_size(ui),
             Msg::Rows(shown) => {
-                // two tabs on one folder each have their own reading of it
-                for tab in &mut self.tabs {
-                    if tab.folder.sent(&shown) {
+                // two halves on one folder each have their own reading of it
+                let mut shown = Some(shown);
+                self.each_half(|app, at| {
+                    let tab = &mut app.tabs[at];
+                    if let Some(shown) = shown.take_if(|shown| tab.folder.sent(shown)) {
                         tab.folder_listing().update(shown);
-                        break;
                     }
-                }
+                });
             }
             Msg::Enter => self.enter(ui),
             Msg::OpenInTab => {
@@ -1232,7 +1297,7 @@ impl App for Files {
             Msg::Found(number, found) => self.found(number, found),
             Msg::FindText(text) => self.find_text(text),
             Msg::FindEnter => {
-                ui.focus(self.panes.folder);
+                ui.focus(self.pane());
                 if self.tab().find.as_ref().is_some_and(|find| find.done(self.listing())) {
                     self.enter(ui);
                 }
@@ -1276,7 +1341,7 @@ impl App for Files {
                     self.set(ui, at, &word);
                 }
                 let columns = &self.settings.columns;
-                if column.is_in(columns) && !column.is_shown(columns, self.width.get()) {
+                if column.is_in(columns) && !column.is_shown(columns, self.tab().width) {
                     ui.toast(format!("No room for the {} column here", column.title()));
                 }
             }
@@ -1342,11 +1407,27 @@ impl App for Files {
         self.changed(ui);
     }
 
+    fn mouse_preview(&mut self, ui: &mut Ui<Self>, event: &MouseEvent) -> bool {
+        if event.kind == MouseKind::Press {
+            self.pressed_at(ui, event.x, event.y);
+        }
+        false
+    }
+
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
         // a window made small folds the preview away, and what is not to be seen keeps no keys
         let side = ui.rect(self.panes.side);
         if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
-            ui.focus(self.panes.folder);
+            ui.focus(self.pane());
+        }
+        // Tab goes over to the other half from the list or the rings, before it moves the keys
+        // on as it does elsewhere
+        let in_half =
+            [Some(self.pane().into()), self.viewing.map(Into::into)].contains(&ui.focused());
+        if matches!(key.key, Key::Tab | Key::BackTab) && self.tab().other.is_some() && in_half {
+            self.turn_half(ui);
+            self.changed(ui);
+            return true;
         }
         self.rename_key(ui, key)
     }
@@ -1497,7 +1578,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
     let strip = ui.add(page, tabs.height(1));
     // its second row keeps the folder's own head off the path
-    ui.add(page, PathBar::default().height(2));
+    let page_path = ui.add(page, PathBar::default().height(2));
     let bar = find::Bar::new(ui, page);
     let split = ui.add(page, Split::new(0.2).grow(1.0));
     let (_, content) = Split::panes(ui, split, Sidebar::default(), Split::new(0.5));
@@ -1510,15 +1591,34 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         preview.detail = Some(detail);
         preview
     };
-    let (holder, side) = Split::panes(ui, content, Container::column(), preview());
-    let folder = ui.add(holder, Pane::default());
+    let (halves, side) = Split::panes(ui, content, Split::new(0.5), preview());
+    let (left, right) = Split::panes(ui, halves, Container::column(), Container::column());
+    let column = [left, right];
+    let path = column.map(|column| {
+        let right = column == right;
+        ui.add(column, PathBar::of(right).height(2))
+    });
+    let holder = column.map(|column| ui.add(column, Container::column()));
+    let folder = [false, true].map(|right| ui.add(holder[usize::from(right)], Pane::on(right)));
     let big = ui.add(page, preview());
-    let panes = Panes { split, content, folder, holder, side, big };
-    for id in [folder.raw(), big.raw()] {
+    let panes =
+        Panes { split, content, folder, holder, column, path, page_path, halves, side, big };
+    for id in [folder[0].raw(), folder[1].raw(), big.raw(), holder[0].raw(), holder[1].raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.grow = 1.0;
         }
     }
+    for id in holder {
+        if let Some(style) = ui.style_mut(id) {
+            style.basis = Some(0.0);
+        }
+    }
+    if let Some(split) = ui.get_mut(halves) {
+        (split.min_first, split.min_second) = (LEAST_BESIDE.0, LEAST_BESIDE.0);
+    }
+    let kept = i32::try_from(said.split_width).ok().filter(|&cells| cells > 0);
+    Split::hold_second(ui, halves, i32::MAX, kept);
+    ui.on(halves, |SplitEvent::Moved(_)| Some(Msg::HalvesSized));
     // the sidebar's split sizes it, whatever its two panes would like
     if let Some(style) = ui.style_mut(content) {
         style.basis = Some(0.0);
@@ -1585,7 +1685,6 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         cut: false,
         hidden: said.hidden,
         settings: said,
-        width: std::cell::Cell::new(0),
         panes,
         shows,
         pictures,
@@ -1595,7 +1694,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         permissions: Default::default(),
         mode_changes: VecDeque::new(),
         renaming: None,
-        across: 1,
+        aside: Default::default(),
         counts: disk::Counts::default(),
         cache,
         viewing: None,
@@ -1604,6 +1703,11 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     };
     let tab = files.tab_on(ui, start);
     files.tabs.push(tab);
+    if files.settings.split {
+        let path = files.tab().folder.path().to_owned();
+        files.add_half(ui, path);
+    }
+    files.fit_halves(ui);
     files.titles(ui);
     files.status(ui);
     let (desktop, ops, sender) = (files.env.desktop.clone(), files.env.ops.clone(), ui.sender());
@@ -1905,6 +2009,23 @@ mod tests {
     }
 
     #[test]
+    fn narrow_halves_still_name_their_folders() {
+        let (mut ui, mut app, home) = window("app-two-narrow");
+        std::fs::create_dir_all(home.join("box/quite-a-folder")).unwrap();
+        app.go(&mut ui, "box/quite-a-folder");
+        until(&mut ui, &mut app, |app| app.tab().folder.path().ends_with("quite-a-folder"));
+        press(&mut ui, &mut app, 'v', false);
+        app.toggle_two(&mut ui);
+        app.changed(&mut ui);
+        ui.resize(72, 30);
+        frames(&mut ui, &mut app);
+        ui.invalidate_all();
+        ui.frame(&mut app, &mut Vec::new());
+        let top = ui.screen().row_text(1);
+        assert_eq!(top.matches("quite-a-folder").count(), 2, "{top}");
+    }
+
+    #[test]
     fn a_file_is_cut_pasted_and_put_back() {
         let (mut ui, mut app, home) = window("app-cut");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
@@ -1953,7 +2074,7 @@ mod tests {
         let (mut ui, mut app, home) = window("app-grid");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         press(&mut ui, &mut app, 'v', false);
-        until(&mut ui, &mut app, |app| app.across > 1);
+        until(&mut ui, &mut app, |app| app.tab().across > 1);
         press(&mut ui, &mut app, '+', false);
         assert_eq!(app.tab().view.grid_size, GridSize::Large);
         press(&mut ui, &mut app, 'l', false);
@@ -1999,7 +2120,7 @@ mod tests {
         let at = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
         app.update(&mut ui, Msg::Set(at, "grid".to_owned()));
         app.changed(&mut ui);
-        until(&mut ui, &mut app, |app| app.across > 1);
+        until(&mut ui, &mut app, |app| app.tab().across > 1);
         press(&mut ui, &mut app, ',', false);
         ui.frame(&mut app, &mut Vec::new());
     }
@@ -2225,7 +2346,7 @@ mod tests {
         app.update(&mut ui, Msg::Set(at, "below".to_owned()));
         for _ in 0..2 {
             ui.frame(&mut app, &mut Vec::new());
-            let (folder, side) = (ui.rect(app.panes.folder), ui.rect(app.panes.side));
+            let (folder, side) = (ui.rect(app.pane()), ui.rect(app.panes.side));
             assert!(side.y >= folder.y + folder.h && side.w == folder.w, "{folder:?} {side:?}");
             press(&mut ui, &mut app, 'i', false);
             ui.frame(&mut app, &mut Vec::new());
@@ -2259,7 +2380,7 @@ mod tests {
         app.set_view(ViewKind::Details);
         // an empty row of each
         click(&mut ui, &mut app, 2, 18);
-        assert_ne!(ui.focused(), Some(app.panes.folder.into()));
+        assert_ne!(ui.focused(), Some(app.pane().into()));
         q(&mut ui, &mut app, "the sidebar");
         click(&mut ui, &mut app, 49, 1);
         q(&mut ui, &mut app, "the path");
@@ -2276,11 +2397,11 @@ mod tests {
             q(&mut ui, &mut app, place);
             assert!(app.shows.side, "q leaves it standing");
             key(&mut ui, &mut app, Key::Escape);
-            assert!(app.shows.side && ui.focused() == Some(app.panes.folder.into()), "{place}");
+            assert!(app.shows.side && ui.focused() == Some(app.pane().into()), "{place}");
             ui.focus(app.panes.side);
             press(&mut ui, &mut app, 'i', false);
             ui.frame(&mut app, &mut Vec::new());
-            assert!(!app.shows.side && ui.focused() == Some(app.panes.folder.into()), "{place}");
+            assert!(!app.shows.side && ui.focused() == Some(app.pane().into()), "{place}");
         }
         for close in [Key::Char, Key::Escape] {
             key(&mut ui, &mut app, Key::Space);
@@ -2305,7 +2426,7 @@ mod tests {
         assert_eq!(app.asked_to_quit, before, "a letter where one types");
         key(&mut ui, &mut app, Key::Backspace);
         until(&mut ui, &mut app, |app| app.listing().len() == 1);
-        ui.focus(app.panes.folder);
+        ui.focus(app.pane());
         q(&mut ui, &mut app, "the hits");
         let here = app.tab().folder.path().to_owned();
         app.update(&mut ui, Msg::ShowUsage(here));
@@ -2330,12 +2451,149 @@ mod tests {
         assert!(app.shows.big, "the folder's Space, at the first press");
     }
 
+    /// Until what was asked for shows and is laid out.
+    fn frames(ui: &mut Ui<Files>, app: &mut Files) {
+        until(ui, app, |app| app.before.is_none());
+        for _ in 0..3 {
+            ui.frame(app, &mut Vec::new());
+        }
+    }
+
+    fn click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(app, &event);
+        }
+        frames(ui, app);
+    }
+
+    /// Two halves, the right one in `box`, which holds `inner`, and in use.
+    fn two_halves(test: &str) -> (Ui<Files>, Files, PathBuf) {
+        let (mut ui, mut app, home) = window(test);
+        std::fs::write(home.join("box/inner"), "y").unwrap();
+        app.settings.ask_trash = false;
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        key(&mut ui, &mut app, Key::F3);
+        key(&mut ui, &mut app, Key::Tab);
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.open(&mut ui, home.join("box"));
+        until(&mut ui, &mut app, |app| app.listing().len() == 1);
+        frames(&mut ui, &mut app);
+        app.listing_mut().pick_all();
+        (ui, app, home)
+    }
+
+    fn other(app: &Files) -> &Tab {
+        app.tabs[app.current].other.as_deref().unwrap()
+    }
+
+    #[test]
+    fn no_key_acts_on_the_half_not_in_use() {
+        let (mut ui, mut app, home) = two_halves("app-two-keys");
+        // the other half has `note` chosen
+        key(&mut ui, &mut app, Key::Tab);
+        app.listing_mut().pick_all();
+        key(&mut ui, &mut app, Key::Tab);
+        assert_eq!(app.tab().folder.path(), home.join("box"));
+        let inner = home.join("box/inner");
+        press(&mut ui, &mut app, 'x', true);
+        assert_eq!(app.held, HashSet::from([inner.clone()]), "cut");
+        press(&mut ui, &mut app, 'r', false);
+        frames(&mut ui, &mut app);
+        typed(&mut ui, &mut app, "2");
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && !inner.exists());
+        assert!(home.join("note").exists() && home.join("box").is_dir(), "rename");
+        // the list is read anew, and then Del is for the new name
+        let renamed = [home.join("box/inner2")];
+        until(&mut ui, &mut app, |app| app.listing().targets() == renamed);
+        key(&mut ui, &mut app, Key::Delete);
+        for _ in 0..200 {
+            frames(&mut ui, &mut app);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && app.listing().len() == 0);
+        assert!(home.join("note").exists() && home.join("box").is_dir(), "Del");
+    }
+
+    #[test]
+    fn what_is_chosen_is_copied_and_moved_to_the_other_side() {
+        let (mut ui, mut app, home) = two_halves("app-two-copy");
+        press(&mut ui, &mut app, 'C', false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+        assert!(home.join("box/inner").exists());
+        // what lands shows in the half that was not asked
+        until(&mut ui, &mut app, |app| other(app).listing.len() == 3);
+        std::fs::remove_file(home.join("inner")).unwrap();
+        press(&mut ui, &mut app, 'M', false);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("inner").exists());
+        assert!(!home.join("box/inner").exists());
+    }
+
+    #[test]
+    fn a_click_takes_a_half_into_use_and_each_keeps_its_own() {
+        let (mut ui, mut app, home) = two_halves("app-two-click");
+        let [left, right] = app.panes.folder;
+        let (l, r) = (ui.rect(left), ui.rect(right));
+        assert!(l.w > 20 && r.w > 20 && l.right() < r.x, "{l:?} {r:?}");
+        // a search stays where it was made
+        press(&mut ui, &mut app, 's', false);
+        frames(&mut ui, &mut app);
+        typed(&mut ui, &mut app, "inner");
+        until(&mut ui, &mut app, found);
+        // on the empty ground of the left
+        click(&mut ui, &mut app, l.x + 3, l.bottom() - 2);
+        assert!(app.tab().find.is_none() && app.tab().folder.path() == home);
+        assert_eq!(ui.focused(), Some(left.into()));
+        assert!(other(&app).find.is_some());
+        // disk use is a view of one half
+        let here = app.tab().folder.path().to_owned();
+        app.update(&mut ui, Msg::ShowUsage(here));
+        frames(&mut ui, &mut app);
+        key(&mut ui, &mut app, Key::Tab);
+        assert!(app.tab().usage.is_none() && app.tab().find.is_some());
+        assert!(other(&app).usage.is_some());
+        assert!(ui.rect(right).w > 20 && ui.rect(left).w == 0, "rings in the left");
+        key(&mut ui, &mut app, Key::Tab);
+        assert!(app.tab().usage.is_some());
+        key(&mut ui, &mut app, Key::Tab);
+        // closing keeps the half in use, here the right one, and F3 gives it a partner again
+        key(&mut ui, &mut app, Key::F3);
+        frames(&mut ui, &mut app);
+        assert!(app.tab().other.is_none() && app.tab().find.is_some());
+        assert!(ui.rect(right).w > 70, "{:?}", ui.rect(right));
+        key(&mut ui, &mut app, Key::F3);
+        frames(&mut ui, &mut app);
+        assert!(ui.rect(left).w > 20 && ui.rect(right).w > 20);
+        // too narrow for two: the half in use alone, and the other comes back with the room
+        ui.resize(60, 30);
+        frames(&mut ui, &mut app);
+        assert!(ui.rect(right).w > 30 && ui.rect(left).w == 0, "{:?}", ui.rect(left));
+        ui.resize(100, 30);
+        frames(&mut ui, &mut app);
+        assert!(ui.rect(left).w > 20 && ui.rect(right).w > 20);
+    }
+
+    #[test]
+    fn new_tabs_start_with_two_when_set() {
+        let (mut ui, mut app, _) = window("app-two-set");
+        let split = settings::OPTIONS.iter().position(|option| option.name == "split").unwrap();
+        app.set(&mut ui, split, "on");
+        assert!(app.tab().other.is_some());
+        press(&mut ui, &mut app, 't', true);
+        frames(&mut ui, &mut app);
+        assert!(app.tabs.len() == 2 && app.tab().other.is_some());
+        app.set(&mut ui, split, "off");
+        assert!(app.tab().other.is_none());
+    }
+
     /// The folder's and the preview's rects once all is laid out.
     fn pair(ui: &mut Ui<Files>, app: &mut Files) -> (qxtui::Rect, qxtui::Rect) {
         for _ in 0..3 {
             ui.frame(app, &mut Vec::new());
         }
-        (ui.rect(app.panes.folder), ui.rect(app.panes.side))
+        (ui.rect(app.pane()), ui.rect(app.panes.side))
     }
 
     fn drag(ui: &mut Ui<Files>, app: &mut Files, from: (i32, i32), to: (i32, i32)) {
@@ -2409,7 +2667,7 @@ mod tests {
         let (mut ui, mut app, home) = window("app-clicks");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         ui.frame(&mut app, &mut Vec::new());
-        let pane = ui.rect(app.panes.folder);
+        let pane = ui.rect(app.pane());
         // the folder "box" is the first row under the head
         let row = (pane.y..pane.y + pane.h)
             .find(|&y| Pane::index(&app, pane.w, 4, y - pane.y) == Some(0))
@@ -2442,14 +2700,14 @@ mod tests {
         let (mut ui, mut app, _) = window("app-roomy");
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
         ui.frame(&mut app, &mut Vec::new());
-        let pane = ui.rect(app.panes.folder);
+        let pane = ui.rect(app.pane());
         let rows = |app: &Files, at| {
             (0..pane.h).filter(|&y| Pane::index(app, pane.w, 4, y) == Some(at)).count()
         };
         assert_eq!((rows(&app, 0), rows(&app, 1)), (1, 1));
         let at = settings::OPTIONS.iter().position(|option| option.name == "rows").unwrap();
         app.update(&mut ui, Msg::Set(at, "roomy".to_owned()));
-        ui.frame(&mut app, &mut Vec::new());
+        frames(&mut ui, &mut app);
         assert_eq!((rows(&app, 0), rows(&app, 1)), (2, 2));
     }
 
