@@ -916,11 +916,11 @@ impl Files {
     }
 
     fn titles(&mut self, ui: &mut Ui<Self>) {
+        self.keep_tabs();
         // with the folder, when that shows
         if self.stays() {
             return;
         }
-        self.keep_tabs();
         if let Some(strip) = ui.get_mut(self.strip) {
             let home = &self.env.desktop.home;
             strip.set_titles(self.tabs.iter().map(|tab| tab.title(home)));

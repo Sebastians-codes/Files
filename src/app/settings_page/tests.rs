@@ -356,3 +356,133 @@ fn every_setting_does_something_and_something_else_for_each_value() {
         }
     });
 }
+
+fn at_of(room: &Room) -> PathBuf {
+    room.home.parent().unwrap().to_owned()
+}
+
+#[test]
+fn the_last_tabs_are_not_those_of_a_window_opened_for_a_folder_nor_ones_that_are_gone() {
+    let mut room = Room::new("start-last", "view = details\nstart = last\n");
+    for below in ["shots", "box/deep", "box"] {
+        room.app.new_tab(&mut room.ui, room.home.join(below));
+    }
+    room.app.changed(&mut room.ui);
+    let (at, home) = (at_of(&room), room.home.clone());
+    drop(room);
+
+    let mut ui = Ui::new(100, 30);
+    let mut asked = build(&mut ui, env_at(&at), Begin::Asked(home.join("shots")));
+    frames(&mut ui, &mut asked);
+    assert_eq!(asked.tabs.len(), 1);
+    drop(asked);
+    std::fs::remove_dir_all(home.join("shots")).unwrap();
+    let Begin::Tabs(kept) = begin(&env_at(&at), None) else { panic!("no tabs were kept") };
+    let left: Vec<PathBuf> = kept.tabs.iter().map(|tab| tab.path.clone()).collect();
+    assert_eq!(left, [home.clone(), home.join("box/deep"), home.join("box")]);
+    assert_eq!(kept.current, 2);
+
+    let mut ui = Ui::new(100, 30);
+    let app = build(&mut ui, env_at(&at), Begin::Tabs(kept));
+    assert_eq!((app.tabs.len(), app.current), (3, 2));
+}
+
+#[test]
+fn a_folder_to_start_in_and_starting_in_a_folder_go_together() {
+    let mut room = Room::new("start-in", LIST);
+    room.open("box", 2);
+    let said = |room: &Room| (room.app.settings.start, room.app.settings.start_folder.clone());
+    set(&mut room, "start", "folder");
+    assert_eq!(said(&room), (Start::Folder, "~/box".to_owned()));
+    set(&mut room, "start-folder", "");
+    assert_eq!(said(&room), (Start::Here, String::new()));
+    set(&mut room, "start-folder", "~/shots");
+    assert_eq!(said(&room), (Start::Folder, "~/shots".to_owned()));
+    // another start leaves the name for later
+    set(&mut room, "start", "home");
+    assert_eq!(said(&room), (Start::Home, "~/shots".to_owned()));
+}
+
+#[test]
+fn the_page_says_a_new_text_and_stays_where_it_was() {
+    let mut room = Room::new("page-anew", LIST);
+    room.app.open_settings(&mut room.ui);
+    let title = OPTIONS[position("start-folder")].title;
+    let view = room.ui.get_mut(room.app.page.unwrap()).unwrap();
+    view.set_filter("start");
+    assert!(view.select(title));
+    set(&mut room, "start-folder", "~/shots");
+    frames(&mut room.ui, &mut room.app);
+    let page = room.ui.get(room.app.page.unwrap()).unwrap();
+    assert_eq!(page.filter(), "start");
+    assert_eq!(page.selected().map(|row| row.title.as_str()), Some(title));
+    assert!(room.screen().contains("~/shots"), "{}", room.screen());
+    // one page, not one over the other
+    key(&mut room.ui, &mut room.app, Key::Escape);
+    key(&mut room.ui, &mut room.app, Key::Escape);
+    frames(&mut room.ui, &mut room.app);
+    assert!(room.ui.get(room.app.page.unwrap()).is_none(), "{}", room.screen());
+}
+
+#[test]
+fn a_view_chosen_for_a_folder_of_pictures_stays_and_is_nobody_elses() {
+    use crate::settings::View;
+    // where all folders share one view, there is none of its own to keep
+    for (own, again) in [("on", View::Details), ("off", View::Grid)] {
+        let settings =
+            format!("{LIST}grid-for-pictures = on\nthumbnails = off\nfolder-views = {own}\n");
+        let mut room = Room::new("pictures-by-hand", &settings);
+        let view = |room: &Room| room.app.tab().view.view;
+        assert_eq!(view(&room), View::Details);
+        room.open("shots", 5);
+        assert_eq!(view(&room), View::Grid);
+        // sorted another way it is a grid still, and the others are lists still
+        room.app.sort_by(crate::read::Sort::Size);
+        room.app.changed(&mut room.ui);
+        room.rest();
+        assert_eq!(view(&room), View::Grid);
+        room.open("box", 2);
+        assert_eq!(view(&room), View::Details);
+        room.open("shots", 5);
+        room.app.toggle_grid();
+        room.app.changed(&mut room.ui);
+        assert_eq!(view(&room), View::Details);
+        room.open("box", 2);
+        room.open("shots", 5);
+        assert_eq!(view(&room), again, "folder-views = {own}");
+    }
+}
+
+#[test]
+fn an_ending_is_left_out_only_where_the_sign_says_it_too() {
+    use super::super::kind::Kind;
+    use super::super::without_ending;
+    for (name, kind, said) in [
+        ("a.b.png", Kind::Picture, "a.b"),
+        ("old.tar.gz", Kind::Archive, "old"),
+        (".tar.gz", Kind::Archive, ".tar"),
+        (".png", Kind::Picture, ".png"),
+        ("notes.v2", Kind::File, "notes.v2"),
+        ("photos.png", Kind::Folder, "photos.png"),
+        ("lost.png", Kind::Broken, "lost.png"),
+        ("README", Kind::Text, "README"),
+    ] {
+        assert_eq!(without_ending(name.into(), kind), said, "{name}");
+    }
+}
+
+#[test]
+fn what_is_known_of_a_file_gives_way_to_what_the_folder_says() {
+    let mut room = Room::new("status-line", LIST);
+    room.click("note");
+    let mut line = |w| {
+        room.ui.resize(w, 30);
+        frames(&mut room.ui, &mut room.app);
+        room.ui.screen().row_text(29)
+    };
+    let (wide, narrow, least) = (line(100), line(40), line(14));
+    assert!(wide.contains("8 items") && wide.contains("3.0 kB") && wide.contains("rw-------"));
+    assert!(narrow.contains("8 items") && narrow.contains("3.0 kB"), "{narrow}");
+    assert!(!narrow.contains("rw-------"), "{narrow}");
+    assert!(least.contains("8 items") && !least.contains("3.0"), "{least}");
+}
