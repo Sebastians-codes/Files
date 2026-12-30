@@ -124,6 +124,10 @@ impl Files {
             return false;
         }
         let paths = self.listing().targets();
+        // what is taken out of the trash by hand would leave its record behind
+        if paths.iter().any(|path| self.is_trash(path)) {
+            return false;
+        }
         let label = match &paths[..] {
             [] => return false,
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
@@ -165,7 +169,7 @@ impl Files {
             false => How::Copy,
         };
         Some(match () {
-            () if sources.is_empty() => return None,
+            () if sources.is_empty() || into == self.recent_file() => return None,
             () if self.is_trash(into) => How::Move,
             // a held key says it for this one drag
             () if drag.ctrl() => How::Copy,

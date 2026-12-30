@@ -5,14 +5,15 @@
 use std::path::{Path, PathBuf};
 
 use qxtui::Size;
-use qxtui::core::canvas::Canvas;
+use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, Id, Styled, Ui, View, Widget, WidgetId};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
-use qxtui::widgets::{Container, Label, TextEvent, TextField};
+use qxtui::widgets::{
+    Container, Label, Segments, SegmentsEvent, TextEvent, TextField, button_width, paint_button,
+};
 
 use super::model::Listing;
-use super::paint::ink;
 use super::views::excerpt;
 use super::{Files, Msg, Spot, Tab};
 use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
@@ -66,6 +67,7 @@ pub struct Bar {
     row: Id<Container>,
     label: Id<Label>,
     pub field: Id<TextField>,
+    pub(super) within: Id<Segments>,
 }
 
 impl Bar {
@@ -77,40 +79,51 @@ impl Bar {
         let field =
             ui.add(row, TextField::new().placeholder("name, part of it or *.jpg").grow(1.0));
         if let Some(style) = ui.style_mut(field) {
-            style.min_width = Some(FIELD);
+            // it starts from its least width and takes what is over: only the label gives way
+            (style.width, style.shrink) = (Some(FIELD), 0.0);
         }
         ui.on(field, |event| match event {
             TextEvent::Changed(text) => Some(Msg::FindText(text.clone())),
             TextEvent::Submitted(_) => Some(Msg::FindEnter),
         });
-        ui.add(row, Modes::default());
+        ui.add(row, Label::new("").width(1));
+        let within = ui.add(row, Segments::new(["Names", "Contents"]));
+        ui.on(within, |event| match event {
+            SegmentsEvent::Chosen(0) => Some(Msg::FindWithin(Within::Names)),
+            SegmentsEvent::Chosen(_) => Some(Msg::FindWithin(Within::Contents)),
+        });
+        let best = ui.add(row, BestFirst::default());
+        for id in [within.raw(), best.raw()] {
+            if let Some(style) = ui.style_mut(id) {
+                style.shrink = 0.0;
+            }
+        }
         ui.set_collapsed(under, true);
-        Bar { row: under, label, field }
+        Bar { row: under, label, field, within }
     }
 }
 
-/// The choice between names and contents, and the way back to the best first.
+/// The way back to the best hits first, there once they are sorted by something else.
 #[derive(Default)]
-struct Modes {
-    /// Where each word begins and ends.
-    spots: Vec<(i32, i32, Choice)>,
+struct BestFirst {
+    hover: bool,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Choice {
-    Within(Within),
-    BestFirst,
+const BEST: &str = "Best first";
+
+impl Styled for BestFirst {}
+
+impl BestFirst {
+    /// Its columns: unsorted, no more than the one the row ends with.
+    fn wide(app: &Files) -> i32 {
+        match app.listing().look.sort {
+            Sort::Found => 1,
+            _ => button_width(BEST) + 2,
+        }
+    }
 }
 
-const WORDS: [(&str, Choice); 3] = [
-    (" Names ", Choice::Within(Within::Names)),
-    (" Contents ", Choice::Within(Within::Contents)),
-    (" Best first ", Choice::BestFirst),
-];
-
-impl Styled for Modes {}
-
-impl Widget<Files> for Modes {
+impl Widget<Files> for BestFirst {
     type Event = ();
 
     fn flags(&self) -> Flags {
@@ -118,53 +131,52 @@ impl Widget<Files> for Modes {
     }
 
     fn measure(&mut self, cx: &View<'_, Files>, _: Size) -> Size {
-        let sorted = cx.app.listing().look.sort != Sort::Found;
-        let shown = WORDS.iter().filter(|(_, choice)| sorted || *choice != Choice::BestFirst);
-        let wide = shown.map(|(word, _)| word.len() as i32 + 1).sum();
-        Size::new(wide, 1)
+        Size::new(Self::wide(cx.app), 1)
+    }
+
+    fn watch(&self, cx: &View<'_, Files>) -> u64 {
+        Self::wide(cx.app) as u64
+    }
+
+    // what `measure` says is only asked again with a layout, and sorting brings none
+    fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
+        let wide = Some(Self::wide(cx.app));
+        let me = cx.ui.me();
+        if cx.ui.style(me).is_some_and(|s| s.width != wide)
+            && let Some(style) = cx.ui.style_mut(me)
+        {
+            style.width = wide;
+        }
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
-        let theme = canvas.theme();
-        canvas.fill(theme.panel_bg);
-        self.spots.clear();
-        let Some(find) = &cx.app.tab().find else { return };
-        let sorted = cx.app.listing().look.sort != Sort::Found;
-        let mut x = 1;
-        for (word, choice) in WORDS {
-            let on = match choice {
-                Choice::Within(within) => within == find.within,
-                Choice::BestFirst if !sorted => continue,
-                Choice::BestFirst => false,
-            };
-            let style = match on {
-                true => ink(theme.panel_bg, theme.accent),
-                false => ink(theme.dim, theme.panel_bg),
-            };
-            let end = x + canvas.text(x, 0, word, style);
-            self.spots.push((x, end, choice));
-            x = end + 1;
+        let under = canvas.theme().panel_bg;
+        canvas.fill(under);
+        if cx.app.listing().look.sort == Sort::Found {
+            return;
         }
+        let area = qxtui::Rect::new(1, 0, button_width(BEST), 1);
+        let state = PartState { hover: self.hover, pressed: cx.pressed(), ..PartState::default() };
+        paint_button(canvas, area, BEST, state, under);
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
-        if event.kind != MouseKind::Press || event.button != 0 {
-            return false;
+        if event.kind == MouseKind::Motion && !self.hover {
+            self.hover = true;
+            cx.ui.repaint();
         }
-        let x = event.x - cx.ui.rect().x;
-        let Some(&(.., choice)) = self.spots.iter().find(|&&(from, to, _)| (from..to).contains(&x))
-        else {
-            return false;
-        };
-        match choice {
-            Choice::Within(within) => cx.app.open_find(&mut cx.ui, within),
-            Choice::BestFirst => cx.app.best_first(),
-        }
-        cx.app.changed(&mut cx.ui);
-        true
+        false
     }
 
-    fn pointer_left(&mut self, _: &mut Cx<'_, Files, ()>, _: WidgetId) {}
+    fn click(&mut self, cx: &mut Cx<'_, Files, ()>, _: qxtui::Point) {
+        cx.app.best_first();
+        cx.app.changed(&mut cx.ui);
+    }
+
+    fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _: WidgetId) {
+        self.hover = false;
+        cx.ui.repaint();
+    }
 }
 
 /// The widest a hint over a hit gets.
@@ -202,6 +214,9 @@ pub(super) fn end_of(text: &str, room: i32) -> String {
 impl Files {
     /// Searches below the open folder, or goes back to what is typed, looking in `within`.
     pub fn open_find(&mut self, ui: &mut Ui<Self>, within: Within) {
+        if self.tab().shelf.is_some() {
+            return ui.toast("Search in a folder");
+        }
         // results are shown as rows, in the folder's place
         if self.tab().usage.is_some() {
             self.leave_usage(ui);
@@ -346,11 +361,14 @@ impl Files {
             return;
         };
         let text = find.text.clone();
+        Segments::set_current(ui, bar.within, usize::from(find.within == Within::Contents));
         let said = format!(" Search below {}: ", self.tabs[self.current].title(self.home()));
         ui.set_collapsed(bar.row, false);
         if let Some(label) = ui.get_mut(bar.label) {
             label.set_text(&said);
         }
+        // new words are another width, which only a layout gives them
+        let _ = ui.style_mut(bar.label);
         if let Some(field) = ui.get_mut(bar.field)
             && field.text() != text
         {

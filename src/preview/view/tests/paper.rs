@@ -170,6 +170,21 @@ fn the_row_under_the_pages_and_the_chapters_beside_them_take_clicks() {
 }
 
 #[test]
+fn two_clicks_select_a_word_of_a_paper_once_its_words_are_read() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-word");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.click(20, 4);
+    assert!(rig.pages().words().is_none());
+    rig.click(20, 4);
+    assert!(rig.pages().words().is_none() && rig.pages().selected_text().is_none());
+    rig.settle();
+    let words = rig.pages().selected_text();
+    assert!(words.as_deref().is_some_and(|word| "The first page".contains(word)), "{words:?}");
+}
+
+#[test]
 fn words_are_found_in_a_paper_and_copied_from_it() {
     let (mut rig, _terminal) = Rig::with_pictures("paper-find");
     let book = rig.book("book.pdf");

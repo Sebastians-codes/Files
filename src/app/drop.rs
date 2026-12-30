@@ -38,6 +38,11 @@ impl Files {
         into: PathBuf,
         pasted: bool,
     ) {
+        // the list of recent files is a place with no folder behind it
+        if into == self.recent_file() {
+            ui.toast(if pasted { "Paste into a folder" } else { "Drop into a folder" });
+            return;
+        }
         // dropped where it already is
         sources.retain(|source| source.parent() != Some(&into));
         let all = sources.len();

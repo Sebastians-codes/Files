@@ -26,6 +26,7 @@ use super::carry;
 use super::model::Listing;
 use super::paint::ink;
 use super::peek::Wish;
+use super::places::ShelfKind;
 use super::{Files, rows};
 use crate::preview::Edge;
 use crate::read::{Entry, State};
@@ -253,7 +254,12 @@ impl Widget<Files> for Pane {
             Some((_, folder)) => folder.clone(),
             None => cx.app.tab().folder.path().to_owned(),
         };
-        let effect = cx.app.drop_effect(drag, &into);
+        // beside search results lies no folder of theirs
+        let beside_results = under.is_none() && cx.app.tab().find.is_some();
+        let effect = match beside_results && drag.offer().is_none() {
+            true => DropEffect::None,
+            false => cx.app.drop_effect(drag, &into),
+        };
         let takes = effect != DropEffect::None;
         let over = under.as_ref().filter(|_| takes).map(|under| under.0);
         let whole = placed && takes && under.is_none();
@@ -356,7 +362,14 @@ impl Pane {
             State::Ready if shown.is_empty() && shown.filtered > 0 => {
                 Some("Nothing here has that name".to_owned())
             }
-            State::Ready if shown.is_empty() => Some("Empty folder".to_owned()),
+            State::Ready if shown.is_empty() => Some(
+                match cx.app.shelf_kind() {
+                    Some(ShelfKind::Trash) => "The trash is empty",
+                    Some(ShelfKind::Recent) => "No recent files",
+                    None => "Empty folder",
+                }
+                .to_owned(),
+            ),
             _ => None,
         });
         if let Some(said) = said {

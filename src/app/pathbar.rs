@@ -107,7 +107,12 @@ impl Widget<Files> for PathBar {
         }
         self.calm = cx.app.aside.get();
         let tab = cx.app.tab();
-        let parts = parts(tab.folder.path(), cx.app.home());
+        // where a shelf's list is kept is nobody's business: it has its name and no way up
+        let shelf = tab.shelf.is_some();
+        let parts = match shelf {
+            true => vec![(tab.title(cx.app.home()), tab.folder.path().to_owned())],
+            false => parts(tab.folder.path(), cx.app.home()),
+        };
         let cells = |part: &(String, PathBuf)| width::of_text(&part.0) + 4;
         let grid = tab.usage.is_none() && cx.app.is_grid();
         let usage = tab.usage.is_some();
@@ -139,7 +144,7 @@ impl Widget<Files> for PathBar {
             x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
             x = self.chip(canvas, x, "›", Act::Forward, !tab.forward.is_empty());
         }
-        x = self.chip(canvas, x, "↑", Act::Up, tab.folder.path().parent().is_some());
+        x = self.chip(canvas, x, "↑", Act::Up, !shelf && tab.folder.path().parent().is_some());
         x += 2;
         // how the folder shows, at the right
         let mut right = canvas.width();

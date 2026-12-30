@@ -68,11 +68,14 @@ impl Category {
             _ => return Category::File,
         };
         match ending.as_slice() {
-            b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"svg" | b"avif" | b"bmp" | b"heic" => {
-                Category::Picture
+            b"png" | b"jpg" | b"jpeg" | b"gif" | b"webp" | b"svg" | b"avif" | b"bmp" | b"heic"
+            | b"heif" | b"jxl" | b"tif" | b"tiff" | b"ico" | b"psd" => Category::Picture,
+            b"mp4" | b"mkv" | b"webm" | b"mov" | b"avi" | b"m4v" | b"ogv" | b"m2ts" => {
+                Category::Video
             }
-            b"mp4" | b"mkv" | b"webm" | b"mov" | b"avi" | b"m4v" => Category::Video,
-            b"mp3" | b"flac" | b"ogg" | b"opus" | b"wav" | b"m4a" => Category::Sound,
+            b"mp3" | b"flac" | b"ogg" | b"opus" | b"wav" | b"m4a" | b"oga" | b"aac" => {
+                Category::Sound
+            }
             b"zip" | b"tar" | b"gz" | b"xz" | b"zst" | b"bz2" | b"7z" | b"rar" => Category::Archive,
             b"pdf" => Category::Pdf,
             b"md" | b"txt" | b"log" => Category::Text,
