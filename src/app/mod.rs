@@ -15,7 +15,7 @@ mod sidebar;
 mod thumbs;
 mod views;
 
-use std::collections::HashSet;
+use std::collections::{HashSet, VecDeque};
 use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
@@ -186,6 +186,8 @@ pub struct Files {
     shows: Shows,
     pictures: Pictures,
     permissions: actions::Permissions,
+    /// Changes of permissions asked for while one was still being made, of whatever files.
+    mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
     /// The file each preview, beside and large, was last given, as it was then.
     previewing: [Previewed; 2],
@@ -394,12 +396,12 @@ impl Files {
         self.tab().view.view == ViewKind::Grid
     }
 
-    /// How the folder is drawn in a pane this wide.
     /// The rows from one line of the list to the next.
     fn step(&self) -> i32 {
         if self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 
+    /// How the folder is drawn in a pane this wide.
     fn mode(&self, width: i32) -> Mode {
         self.width.set(width);
         match self.tab().view.view {
@@ -914,6 +916,10 @@ impl App for Files {
                 if let Some(at) = at {
                     self.set(ui, at, &word);
                 }
+                let columns = &self.settings.columns;
+                if column.is_in(columns) && !column.is_shown(columns, self.width.get()) {
+                    ui.toast(format!("No room for the {} column here", column.title()));
+                }
             }
             Msg::OpenWith(always) => self.open_with(ui, always),
             Msg::Programs(found) => self.pick_program(ui, found),
@@ -1032,7 +1038,6 @@ fn types(dirs: &desktop::Dirs) -> Types {
     Arc::new(move |path: &Path| db.get_or_init(|| desktop::mime::MimeDb::load(&dirs)).of(path))
 }
 
-/// The window on `home`, without a terminal yet.
 /// Puts the preview under the folder or beside it. They get half each, so that a small window
 /// keeps its names; a large one gives the folder the rest.
 fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
@@ -1047,6 +1052,7 @@ fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
     }
 }
 
+/// The window on `home`, without a terminal yet.
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let loaded = Settings::load(&env.settings);
     let said = loaded.settings;
@@ -1133,6 +1139,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         pictures,
         previewing: [None, None],
         permissions: Default::default(),
+        mode_changes: VecDeque::new(),
         renaming: None,
         across: 1,
     };
@@ -1475,6 +1482,15 @@ mod tests {
         app.extract(&mut ui, home.join("enc.zip"), home.join("box"), None);
         until(&mut ui, &mut app, |app| app.jobs.is_empty());
         ui.frame(&mut app, &mut Vec::new());
+        for ch in "guess".chars() {
+            press(&mut ui, &mut app, ch, false);
+        }
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        ui.frame(&mut app, &mut Vec::new());
+        let rows = (0..30)
+            .map(|y| (0..100).map(|x| ui.screen().get(x, y).unwrap().ch()).collect::<String>());
+        assert!(rows.collect::<String>().contains("Wrong passphrase for"));
         for ch in "secret".chars() {
             press(&mut ui, &mut app, ch, false);
         }
@@ -1498,6 +1514,31 @@ mod tests {
             |name: &str| std::fs::metadata(home.join(name)).unwrap().permissions().mode() & 0o540;
         assert_eq!((mode("note"), mode("box")), (0o400, 0o400));
         std::fs::set_permissions(home.join("box"), PermissionsExt::from_mode(0o755)).unwrap();
+    }
+
+    #[test]
+    fn changes_still_waiting_outlive_the_dialog_that_asked_for_them() {
+        let (mut ui, mut app, home) = window("app-waiting");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let mode = |name: &str| std::fs::metadata(home.join(name)).unwrap().permissions().mode();
+        for name in ["note", "box"] {
+            std::fs::set_permissions(home.join(name), PermissionsExt::from_mode(0o700)).unwrap();
+        }
+        until(&mut ui, &mut app, |app| {
+            let shown = app.listing().shown.as_ref();
+            shown.is_some_and(|shown| {
+                shown.iter().all(|entry| entry.facts.is_some_and(|f| f.mode & 0o777 == 0o700))
+            })
+        });
+        press(&mut ui, &mut app, 'j', false);
+        app.open_permissions(&mut ui);
+        app.permit(&mut ui, 0o004, true);
+        app.permit(&mut ui, 0o040, true);
+        press(&mut ui, &mut app, 'k', false);
+        app.open_permissions(&mut ui);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        assert_eq!(mode("note") & 0o044, 0o044);
+        assert_eq!(mode("box") & 0o044, 0);
     }
 
     #[test]

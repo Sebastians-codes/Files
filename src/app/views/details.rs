@@ -100,6 +100,11 @@ impl Column {
         })
     }
 
+    /// Whether a list this wide has room for it.
+    pub fn is_shown(self, setting: &str, width: i32) -> bool {
+        columns(setting, width).shown.iter().any(|shown| shown.column == self)
+    }
+
     pub fn is_in(self, setting: &str) -> bool {
         Column::listed(setting).any(|(column, _)| column == self)
     }

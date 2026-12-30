@@ -27,6 +27,14 @@ impl Viewer {
         let path = self.paths[self.at].clone();
         ui.with(self, self.preview, |preview, cx| preview.show(cx, &path));
     }
+
+    /// The neighbours are made ready, so that the next arrow has one at once.
+    fn prepare(&mut self, ui: &mut Ui<Self>) {
+        let near = [Some(self.at + 1), self.at.checked_sub(1), Some(self.at + 2)];
+        let near = near.into_iter().flatten().filter_map(|at| self.paths.get(at).cloned());
+        let near: Vec<PathBuf> = near.collect();
+        ui.with(self, self.preview, |preview, cx| preview.ahead(cx, &near));
+    }
 }
 
 impl App for Viewer {
@@ -36,7 +44,7 @@ impl App for Viewer {
         match said {
             PreviewEvent::Step(by) => self.step(ui, by),
             PreviewEvent::Close => ui.quit(),
-            PreviewEvent::Shown(_) => {}
+            PreviewEvent::Shown(_) => self.prepare(ui),
         }
     }
 

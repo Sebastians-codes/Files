@@ -25,6 +25,8 @@ pub struct Job {
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
     sealed: Option<(PathBuf, PathBuf)>,
+    /// It was given a passphrase.
+    tried: bool,
     /// It was stopped to ask for the passphrase.
     locked: bool,
     /// It changes permissions: the next such change waits for it.
@@ -89,6 +91,7 @@ impl Files {
             Op::Extract { archive, into, .. } => Some((archive.clone(), into.clone())),
             _ => None,
         };
+        let tried = matches!(&op, Op::Extract { passphrase: Some(_), .. });
         self.last_job += 1;
         let id = self.last_job;
         let control = Control::default();
@@ -102,6 +105,7 @@ impl Files {
             for_all: false,
             into,
             sealed,
+            tried,
             locked: false,
             permitting,
             since: model::tick(),
@@ -215,7 +219,7 @@ impl Files {
         }
         let locked = job.locked || summary.failed.iter().any(|(_, error)| is_locked(error));
         if let Some((archive, into)) = job.sealed.filter(|_| locked) {
-            self.ask_passphrase(ui, archive, into);
+            self.ask_passphrase(ui, archive, into, job.tried);
         } else if let Some((path, error)) = summary.failed.first() {
             let more = summary.failed.len() - 1;
             let others = if more > 0 { format!(" (and {more} more)") } else { String::new() };

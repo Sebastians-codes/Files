@@ -85,7 +85,6 @@ pub enum Op {
     /// Out of an archive into `into`. All of it: one thing as it is, several in a folder named
     /// after the archive. `only` these [`Member::name`]s: each as it is, without the folders
     /// they are all in.
-    ///
     Extract {
         archive: PathBuf,
         into: PathBuf,

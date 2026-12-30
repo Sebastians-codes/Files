@@ -1,7 +1,6 @@
 //! What the right-click menu does beyond the clipboard: a chosen program, archives and
 //! permissions.
 
-use std::collections::VecDeque;
 use std::ffi::OsString;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
@@ -24,8 +23,6 @@ pub struct Permissions {
     files: Vec<(PathBuf, u16)>,
     /// What is in the folders among them too.
     deep: bool,
-    /// Changes asked for while one was still being made.
-    waiting: VecDeque<Op>,
 }
 
 /// The programs that open the first of some files.
@@ -121,8 +118,19 @@ impl Files {
         self.start(ui, Op::Extract { archive, into, only: Vec::new(), passphrase });
     }
 
-    pub fn ask_passphrase(&mut self, ui: &mut Ui<Self>, archive: PathBuf, into: PathBuf) {
-        let title = format!("Passphrase of “{}”", shown(&archive));
+    /// `wrong`: the one given did not open it.
+    pub fn ask_passphrase(
+        &mut self,
+        ui: &mut Ui<Self>,
+        archive: PathBuf,
+        into: PathBuf,
+        wrong: bool,
+    ) {
+        let name = shown(&archive);
+        let title = match wrong {
+            true => format!("Wrong passphrase for “{name}”"),
+            false => format!("Passphrase of “{name}”"),
+        };
         let prompt = ui.open(Prompt::new(title, "passphrase").secret());
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(word) => {
@@ -228,7 +236,7 @@ impl Files {
         let op = Op::SetMode { paths, set, clear, recursive: self.permissions.deep };
         // two at once would read a mode before the other has written it
         if self.jobs.iter().any(|job| job.permitting) {
-            self.permissions.waiting.push_back(op);
+            self.mode_changes.push_back(op);
         } else {
             self.start(ui, op);
         }
@@ -236,10 +244,11 @@ impl Files {
 
     /// A change of permissions is over: the next one, or a look at what the files now have.
     pub fn permitted(&mut self, ui: &mut Ui<Self>, stopped: bool) {
-        if stopped {
-            self.permissions.waiting.clear();
+        if stopped && !self.mode_changes.is_empty() {
+            self.mode_changes.clear();
+            ui.toast("The changes waiting after it were dropped");
         }
-        if let Some(next) = self.permissions.waiting.pop_front() {
+        if let Some(next) = self.mode_changes.pop_front() {
             self.start(ui, next);
             return;
         }
