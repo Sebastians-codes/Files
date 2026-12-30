@@ -23,10 +23,10 @@ impl Files {
     pub(super) fn tab_mut(&mut self) -> &mut Tab {
         let aside = self.aside.get();
         let tab = &mut self.tabs[self.current];
-        if aside && tab.other.is_some() {
-            return tab.other.as_mut().expect("just seen");
+        match tab.other {
+            Some(_) if aside => tab.other.as_deref_mut().expect("just seen"),
+            _ => tab,
         }
-        tab
     }
 
     /// Has `tab` and `listing` speak of the half on this side until it is set back.
@@ -166,7 +166,7 @@ impl Files {
     }
 
     /// Copies or moves what is chosen into the other half's folder.
-    pub(super) fn to_other(&mut self, ui: &mut Ui<Self>, moving: bool) {
+    pub(super) fn send_across(&mut self, ui: &mut Ui<Self>, moving: bool) {
         let Some(other) = &self.tabs[self.current].other else {
             ui.toast("Open a second folder with F3 first");
             return;

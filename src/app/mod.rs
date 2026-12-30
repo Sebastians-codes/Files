@@ -1036,12 +1036,9 @@ impl Files {
         let page = 20;
         let grid = self.is_grid();
         let shows = self.shows;
-        match key.key {
-            Key::F3 => {
-                self.toggle_two(ui);
-                return true;
-            }
-            _ => {}
+        if key.key == Key::F3 {
+            self.toggle_two(ui);
+            return true;
         }
         if self.tab().usage.is_some() {
             return self.disk_key(ui, key);
@@ -1162,8 +1159,8 @@ impl Files {
                         self.open(ui, home);
                     }
                     'q' => self.quit(ui),
-                    'C' => self.to_other(ui, false),
-                    'M' => self.to_other(ui, true),
+                    'C' => self.send_across(ui, false),
+                    'M' => self.send_across(ui, true),
                     ':' => self.ask_path(ui),
                     _ => return false,
                 },
@@ -1200,7 +1197,7 @@ impl App for Files {
             }
             Msg::Two => self.toggle_two(ui),
             Msg::Beside(path) => self.open_beside(ui, path),
-            Msg::ToOther(moving) => self.to_other(ui, moving),
+            Msg::ToOther(moving) => self.send_across(ui, moving),
             Msg::HalvesSized => self.keep_halves_size(ui),
             Msg::Rows(shown) => {
                 // two halves on one folder each have their own reading of it
