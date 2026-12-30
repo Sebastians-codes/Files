@@ -167,7 +167,7 @@ impl Widget<Files> for Pane {
             State::Ready if shown.is_empty() && shown.filtered > 0 => {
                 Some("Nothing here has that name".to_owned())
             }
-            State::Ready if shown.is_empty() => Some("This folder is empty".to_owned()),
+            State::Ready if shown.is_empty() => Some("Empty folder".to_owned()),
             _ => None,
         });
         if let Some(said) = said {
