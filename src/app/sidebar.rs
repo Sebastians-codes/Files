@@ -8,7 +8,7 @@ use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
 use qxtui::render::width;
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::paint::{ink, row_colors};
 use super::places::Act;
@@ -154,6 +154,11 @@ impl Widget<Files> for Sidebar {
         }
         let at = item_at(&cx.app.places, event.y - rect.y + self.top);
         std::mem::replace(&mut self.hover, at) != at || step != 0
+    }
+
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        let at = item_at(&cx.app.places, at.y - cx.rect().y + self.top)?;
+        matches!(cx.app.places[at], Item::Place { .. }).then_some(PointerShape::Hand)
     }
 
     fn menu(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {

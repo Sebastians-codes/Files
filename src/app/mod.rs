@@ -2112,6 +2112,8 @@ pub(super) mod tests {
         assert_eq!(shape_at(&mut ui, &mut app, up), "pointer");
         // between it and the path
         assert_eq!(shape_at(&mut ui, &mut app, (up.0 + 2, up.1)), "");
+        let place = cell_of(&mut ui, &mut app, "Trash");
+        assert_eq!(shape_at(&mut ui, &mut app, place), "pointer", "a place of the sidebar");
 
         app.open_find(&mut ui, Within::Names);
         app.changed(&mut ui);
