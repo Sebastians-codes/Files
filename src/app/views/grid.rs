@@ -163,7 +163,8 @@ pub fn paint(
             };
             bg = base.mix(theme.accent, if lit { 0.22 } else { 0.1 });
         }
-        let marked = lit || cursor || hovered;
+        // the cursor alone is a line under the name: a ground would read as selected
+        let marked = lit || hovered;
         if marked {
             // the ground says it: a row's bar at the left would cut into the picture
             let state = PartState { focus: true, hover: !lit, ..PartState::default() };
@@ -177,12 +178,12 @@ pub fn paint(
         let room = tile.w - 2;
         // the cursor's name is drawn whole, over its neighbours, so after all of them
         if cursor {
-            whole = Some((tile, wrapped(&name, room), text, ground));
+            whole = Some((tile, wrapped(&name, room), text, ground, lit));
         } else {
             line(canvas, tile, tile.y + art.h, &middle(&name, room), ink(text, ground));
         }
     }
-    if let Some((tile, lines, text, ground)) = whole {
+    if let Some((tile, lines, text, ground, lit)) = whole {
         let high = lines.len() as i32;
         // upwards where there is no room below
         let top = (tile.y + art.h).min(canvas.bounds().bottom() - high).max(tile.y);
@@ -191,7 +192,8 @@ pub fn paint(
         }
         for (y, said) in (top..).zip(&lines) {
             let (left, wide) = line(canvas, tile, y, said, ink(text, ground));
-            canvas.style(left, y, wide, Style::BOLD);
+            let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
+            canvas.style(left, y, wide, mark);
         }
     }
 }

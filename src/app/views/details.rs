@@ -206,7 +206,7 @@ fn row(
 ) {
     let theme = canvas.theme();
     let (fg, bg) = row_colors(canvas, lit);
-    let ground = match lit || cursor || hover {
+    let ground = match lit || hover {
         true => bg,
         false => theme.panel_bg,
     };
@@ -230,8 +230,10 @@ fn row(
     if entry.link {
         canvas.text(5 + wrote + 1, y, "↗", ink(theme.dim, ground));
     }
+    // where the cursor's row is not selected, a line under its name and no ground
     if cursor {
-        canvas.style(5, y, wrote, Style::BOLD);
+        let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
+        canvas.style(5, y, wrote, mark);
     }
     let Some(facts) = entry.facts else { return };
     let date = |nanos: i64| {
@@ -293,7 +295,7 @@ pub fn paint(
             at += rows;
             continue;
         }
-        if listing.cursor_row() == Some(at) || hover == Some(at) {
+        if hover == Some(at) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
             band(canvas, y(at), 1, false, state);
         }

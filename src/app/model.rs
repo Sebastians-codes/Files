@@ -43,7 +43,9 @@ pub struct Listing {
     sticky: bool,
     /// Moving extends the range: `V`.
     visual: bool,
-    /// Nothing is selected, the cursor's row neither: a click beside the entries leaves it so.
+    /// The cursor's row is selected where nothing is picked: not so in a folder just opened.
+    held: bool,
+    /// The cursor is not shown and nothing is selected: a click beside the entries leaves it so.
     bare: bool,
     /// The first row shown.
     pub offset: i32,
@@ -76,11 +78,15 @@ impl Listing {
         (!self.bare).then_some(self.cursor)
     }
 
-    /// Whether the row `at` is shown as selected: picked, or under the cursor where nothing
-    /// is picked.
+    /// The cursor's row where it is selected by itself.
+    fn lone_row(&self) -> Option<usize> {
+        self.cursor_row().filter(|_| self.held && self.picked.is_empty())
+    }
+
+    /// Whether the row `at` is shown as selected.
     pub fn is_selected(&self, at: usize) -> bool {
         match self.picked.is_empty() {
-            true => self.cursor_row() == Some(at),
+            true => self.lone_row() == Some(at),
             false => self.id_at(at).is_some_and(|id| self.picked.contains(&id)),
         }
     }
@@ -100,8 +106,8 @@ impl Listing {
     pub fn targets(&self) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };
         if self.picked.is_empty() {
-            let at = self.cursor_row();
-            return at
+            return self
+                .lone_row()
                 .and_then(|at| shown.get(at))
                 .map(|e| shown.path_of(&e))
                 .into_iter()
@@ -136,7 +142,7 @@ impl Listing {
         (self.cursor, self.on, self.reveal) = (first, self.id_at(first), true);
         self.anchor = self.on;
         self.picked.clear();
-        self.bare = false;
+        (self.held, self.bare) = (true, false);
         if ids.len() > 1 {
             self.picked.extend(ids);
             self.sticky = true;
@@ -183,18 +189,28 @@ impl Listing {
 
     fn put(&mut self, at: usize) {
         (self.cursor, self.on, self.reveal) = (at, self.id_at(at), true);
-        self.bare = false;
+        (self.held, self.bare) = (true, false);
         self.seek.clear();
         self.touched = tick();
+    }
+
+    /// Brings the cursor back where it was, which selects nothing, if it is gone: what a key
+    /// does first, so that nothing out of sight is moved from or marked.
+    fn show_cursor(&mut self) -> bool {
+        if !self.bare {
+            return false;
+        }
+        (self.bare, self.reveal, self.touched) = (false, true, tick());
+        true
     }
 
     /// Puts the cursor on `at`, taking it as `how` says.
     pub fn take(&mut self, at: usize, how: Take) {
         let Some(id) = self.id_at(at) else { return };
         // what is shown as selected before the click is what the click adds to
-        let before = self.cursor_row().and_then(|row| self.id_at(row));
+        let selected = self.lone_row().and_then(|row| self.id_at(row));
         if self.anchor.and_then(|id| self.shown.as_ref()?.row_of(id)).is_none() {
-            self.anchor = before;
+            self.anchor = self.cursor_row().and_then(|row| self.id_at(row));
         }
         self.put(at);
         match how {
@@ -204,14 +220,18 @@ impl Listing {
             }
             Take::Toggle => {
                 if self.picked.is_empty() {
-                    self.picked.extend(before);
+                    self.picked.extend(selected);
                 }
-                if !self.picked.remove(&id) {
+                let out = self.picked.remove(&id);
+                if !out {
                     self.picked.insert(id);
                 }
                 self.anchor = Some(id);
                 self.sticky = true;
                 self.bare = self.picked.is_empty();
+                if out {
+                    self.settle_cursor();
+                }
             }
             Take::Range => {
                 self.picked.clear();
@@ -220,12 +240,23 @@ impl Listing {
             }
             Take::AddRange => {
                 if self.picked.is_empty() {
-                    self.picked.extend(before);
+                    self.picked.extend(selected);
                 }
                 self.sticky = true;
                 self.pick_range();
             }
         }
+    }
+
+    /// Moves the cursor off a row that has just left the selection, to the selected row
+    /// nearest to it, so that Enter and the preview are about what is selected.
+    fn settle_cursor(&mut self) {
+        let from = self.cursor;
+        let rows = (0..self.len()).filter(|&at| self.is_selected(at));
+        let Some(near) = rows.min_by_key(|&at| at.abs_diff(from)) else { return };
+        (self.cursor, self.on) = (near, self.id_at(near));
+        // the click is where the eye is: nothing scrolls away from it
+        self.reveal = false;
     }
 
     /// Puts the cursor on `at` and leaves what is picked: a right click on it.
@@ -236,7 +267,7 @@ impl Listing {
     /// Moves the cursor by key.
     pub fn step(&mut self, by: isize, extend: bool) {
         let last = self.len().saturating_sub(1);
-        if self.len() == 0 {
+        if self.len() == 0 || self.show_cursor() {
             return;
         }
         if (extend || self.visual) && self.anchor.is_none() {
@@ -256,6 +287,9 @@ impl Listing {
 
     /// `m`: marks or unmarks the cursor's row and goes on to the next.
     pub fn mark(&mut self) {
+        if self.show_cursor() {
+            return;
+        }
         self.touched = tick();
         let Some(id) = self.id_at(self.cursor) else { return };
         if !self.picked.remove(&id) {
@@ -266,9 +300,11 @@ impl Listing {
     }
 
     pub fn toggle_visual(&mut self) {
+        if self.show_cursor() {
+            return;
+        }
         self.touched = tick();
         self.visual = !self.visual;
-        self.bare = false;
         if self.visual {
             self.anchor = self.id_at(self.cursor);
             self.picked.clear();
@@ -287,7 +323,7 @@ impl Listing {
     /// Selects nothing at all, the cursor's row neither.
     pub fn deselect(&mut self) {
         self.clear();
-        (self.bare, self.touched) = (true, tick());
+        (self.held, self.bare, self.touched) = (false, true, tick());
     }
 
     pub fn clear(&mut self) {
@@ -396,7 +432,8 @@ mod tests {
         while listing.len() < 3 {
             listing.update(got.recv_timeout(Duration::from_secs(5)).unwrap());
         }
-        assert_eq!(listing.targets(), [at.join("c")]);
+        assert_eq!(listing.entry(listing.cursor).unwrap().name, "c");
+        assert!(listing.targets().is_empty());
     }
 
     #[test]
@@ -432,9 +469,44 @@ mod tests {
         assert_eq!((names(&listing), shown(&listing)), (String::new(), String::new()));
         listing.take(2, Take::Toggle);
         assert_eq!(names(&listing), "c");
-        listing.deselect();
+    }
+
+    #[test]
+    fn a_folder_just_opened_has_a_cursor_and_nothing_selected() {
+        let at = made("app-fresh", &["a", "b", "c"]);
+        let mut listing = listing(&at);
+        assert_eq!(listing.cursor_row(), Some(0));
+        assert!(!listing.is_selected(0) && listing.targets().is_empty());
+        listing.take(2, Take::Toggle);
+        assert_eq!(listing.targets(), [at.join("c")]);
+    }
+
+    #[test]
+    fn after_a_click_beside_the_entries_a_key_first_only_shows_the_cursor() {
+        let at = made("app-bare", &["a", "b", "c"]);
+        let mut listing = listing(&at);
+        let keys: [fn(&mut Listing); 4] =
+            [|l| l.step(1, false), |l| l.step(1, true), |l| l.mark(), |l| l.toggle_visual()];
+        for key in keys {
+            listing.take(1, Take::One);
+            listing.deselect();
+            assert_eq!(listing.cursor_row(), None);
+            key(&mut listing);
+            assert_eq!(listing.cursor_row(), Some(1));
+            assert!(listing.targets().is_empty());
+        }
         listing.step(1, false);
-        assert_eq!(names(&listing), "d");
+        assert_eq!(listing.targets(), [at.join("c")]);
+    }
+
+    #[test]
+    fn the_cursor_leaves_a_row_that_is_taken_out_of_the_selection() {
+        let at = made("app-taken-out", &["a", "b", "c", "d"]);
+        let mut listing = listing(&at);
+        listing.take(1, Take::One);
+        listing.take(3, Take::Toggle);
+        listing.take(3, Take::Toggle);
+        assert_eq!((listing.cursor_row(), listing.targets()), (Some(1), vec![at.join("b")]));
     }
 
     #[test]
