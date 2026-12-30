@@ -2,18 +2,22 @@
 
 mod details;
 mod format;
+mod grid;
 mod jobs;
 mod kind;
 mod model;
 mod open;
 mod paint;
 mod pathbar;
+mod rows;
 mod sidebar;
+mod thumbs;
 
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::{Arc, OnceLock};
 
 use qxtui::Color;
 use qxtui::Point;
@@ -25,14 +29,36 @@ use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStr
 
 use crate::desktop::{self, drives, places::PlaceKind};
 use crate::ops;
+use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types};
 use crate::read::{Folder, Look, Shown, Sort, State};
 use details::Details;
+use grid::Grid;
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
 use sidebar::{Item, Sidebar};
+use thumbs::Pictures;
 
 const SIDEBAR: i32 = 24;
+const PREVIEW: i32 = 38;
+
+/// The widgets that show or hide.
+#[derive(Clone, Copy)]
+struct Panes {
+    split: Id<Split>,
+    details: Id<Details>,
+    grid: Id<Grid>,
+    /// The preview beside the folder, and the one that takes the whole window.
+    side: Id<Preview>,
+    big: Id<Preview>,
+}
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+struct Shows {
+    grid: bool,
+    side: bool,
+    big: bool,
+}
 
 struct Tab {
     folder: Folder,
@@ -79,6 +105,8 @@ pub enum Msg {
     Done(u64, ops::Summary),
     Answer(u64, Option<usize>),
     Drives(Vec<(drives::Volume, Option<drives::Usage>)>),
+    Preview(PreviewEvent),
+    Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
 }
 
@@ -86,6 +114,8 @@ pub enum Msg {
 pub struct Env {
     pub desktop: desktop::Dirs,
     pub ops: ops::Dirs,
+    /// Where small pictures are kept.
+    pub cache: PathBuf,
 }
 
 pub struct Files {
@@ -105,6 +135,11 @@ pub struct Files {
     cut: bool,
     /// Names starting with a dot are shown.
     hidden: bool,
+    panes: Panes,
+    shows: Shows,
+    pictures: Pictures,
+    /// Entries beside each other in the view: one in the list, more in the grid.
+    across: isize,
 }
 
 impl Files {
@@ -155,6 +190,8 @@ impl Files {
             listing.seek(vec![first.to_owned()]);
         }
         (tab.folder, tab.listing) = (Files::read(ui, path, &look), listing);
+        // what was waited for in the folder left is not wanted now
+        self.pictures.forget();
         self.titles(ui);
     }
 
@@ -328,8 +365,64 @@ impl Files {
         ui.open(ContextMenu::new(items, at));
     }
 
+    fn set_shows(&mut self, ui: &mut Ui<Self>, shows: Shows) {
+        let was = std::mem::replace(&mut self.shows, shows);
+        let panes = self.panes;
+        ui.set_collapsed(panes.split, shows.big);
+        ui.set_collapsed(panes.big, !shows.big);
+        ui.set_collapsed(panes.details, shows.grid);
+        ui.set_collapsed(panes.grid, !shows.grid);
+        ui.set_collapsed(panes.side, !shows.side);
+        if was.grid != shows.grid {
+            // the offset counts other rows now
+            for tab in &mut self.tabs {
+                (tab.listing.offset, tab.listing.reveal) = (0, true);
+            }
+        }
+        // what is put away must not play or read on
+        for (pane, shown, before) in
+            [(panes.side, shows.side, was.side), (panes.big, shows.big, was.big)]
+        {
+            if before && !shown {
+                ui.with(self, pane, |preview, cx| preview.clear(cx));
+            }
+        }
+        if shows.big {
+            ui.focus(panes.big);
+        }
+    }
+
+    /// Has the previews that show follow the cursor.
+    fn follow(&mut self, ui: &mut Ui<Self>) {
+        let panes = self.panes;
+        let pane = match () {
+            () if self.shows.big => panes.big,
+            () if self.shows.side => panes.side,
+            () => return,
+        };
+        match self.here() {
+            Some((path, _)) => ui.with(self, pane, |preview, cx| preview.show(cx, &path)),
+            None => ui.with(self, pane, |preview, cx| preview.clear(cx)),
+        };
+    }
+
+    fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
+        match event {
+            PreviewEvent::Step(by) => self.listing_mut().step(by as isize, false),
+            PreviewEvent::Close => {
+                let shows = match self.shows.big {
+                    true => Shows { big: false, ..self.shows },
+                    false => Shows { side: false, ..self.shows },
+                };
+                self.set_shows(ui, shows);
+            }
+            PreviewEvent::Shown(_) => {}
+        }
+    }
+
     /// Paints what the listing or the path changed.
     fn changed(&mut self, ui: &mut Ui<Self>) {
+        self.follow(ui);
         self.status(ui);
         ui.invalidate_all();
     }
@@ -371,7 +464,15 @@ impl Files {
         let ch = if key.key == Key::Char { key.ch } else { '\0' };
         let pending = self.pending.take();
         let page = 20;
-        if key.is_ctrl('t') {
+        let (across, grid) = (self.across, self.shows.grid);
+        let shows = self.shows;
+        if key.ctrl && matches!(ch, '1' | '2') {
+            self.set_shows(ui, Shows { grid: ch == '2', ..shows });
+        } else if key.key == Key::Space {
+            self.set_shows(ui, Shows { big: !shows.big, ..shows });
+        } else if shows.big && key.key == Key::Escape {
+            self.set_shows(ui, Shows { big: false, ..shows });
+        } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
             self.new_tab(ui, path);
         } else if key.is_ctrl('w') {
@@ -406,8 +507,10 @@ impl Files {
             self.up(ui);
         } else {
             match key.key {
-                Key::Up => self.listing_mut().step(-1, key.shift),
-                Key::Down => self.listing_mut().step(1, key.shift),
+                Key::Up => self.listing_mut().step(-across, key.shift),
+                Key::Down => self.listing_mut().step(across, key.shift),
+                Key::Left if grid => self.listing_mut().step(-1, key.shift),
+                Key::Right if grid => self.listing_mut().step(1, key.shift),
                 Key::Home => self.listing_mut().step(isize::MIN, key.shift),
                 Key::End => self.listing_mut().step(isize::MAX, key.shift),
                 Key::Left | Key::Backspace => self.up(ui),
@@ -425,8 +528,10 @@ impl Files {
                 Key::Tab => self.turn_tab(ui, 1),
                 Key::BackTab => self.turn_tab(ui, self.tabs.len() - 1),
                 Key::Char if !key.ctrl && !key.alt => match ch {
-                    'j' => self.listing_mut().step(1, false),
-                    'k' => self.listing_mut().step(-1, false),
+                    'j' => self.listing_mut().step(across, false),
+                    'k' => self.listing_mut().step(-across, false),
+                    'v' => self.set_shows(ui, Shows { grid: !grid, ..shows }),
+                    'i' => self.set_shows(ui, Shows { side: !shows.side, ..shows }),
                     'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),
@@ -530,6 +635,11 @@ impl App for Files {
             Msg::Answer(id, chip) => self.answer(ui, id, chip),
             Msg::Drives(drives) => sidebar::set_drives(&mut self.places, drives),
             Msg::Say(said) => ui.toast(said),
+            Msg::Preview(event) => self.previewed(ui, event),
+            Msg::Thumb(of, thumb) => {
+                let made = thumb.map(|thumb| (ui.picture(thumb.still()), thumb.size));
+                self.pictures.made(of, made);
+            }
         }
         self.changed(ui);
     }
@@ -580,6 +690,12 @@ fn places(env: &Env) -> Vec<Item> {
     items
 }
 
+/// Tells a file's type; the database is read by whoever asks first, off the window's thread.
+fn types(dirs: &desktop::Dirs) -> Types {
+    let (dirs, db) = (dirs.clone(), OnceLock::new());
+    Arc::new(move |path: &Path| db.get_or_init(|| desktop::mime::MimeDb::load(&dirs)).of(path))
+}
+
 /// The window on `home`, without a terminal yet.
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let page = ui.root(Container::column());
@@ -588,7 +704,31 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let strip = ui.add(page, tabs.height(1));
     ui.add(page, PathBar::default().height(1));
     let split = ui.add(page, Split::new(0.2).grow(1.0));
-    let (_side, _details) = Split::panes(ui, split, Sidebar::default(), Details::default());
+    let (_, content) = Split::panes(ui, split, Sidebar::default(), Container::row());
+    let types = types(&env.desktop);
+    let preview = || Preview::new(Arc::clone(&types), Thumbs::new(&env.cache));
+    let details = ui.add(content, Details::default());
+    let grid = ui.add(content, Grid::default());
+    let side = ui.add(content, preview());
+    let big = ui.add(page, preview());
+    let panes = Panes { split, details, grid, side, big };
+    for id in [details.raw(), grid.raw(), big.raw()] {
+        if let Some(style) = ui.style_mut(id) {
+            style.grow = 1.0;
+        }
+    }
+    if let Some(style) = ui.style_mut(side) {
+        style.width = Some(PREVIEW);
+    }
+    for id in [side, big] {
+        ui.on(id, |event| Some(Msg::Preview(event)));
+    }
+    for id in [grid.raw(), side.raw(), big.raw()] {
+        ui.set_collapsed(id, true);
+    }
+    let pictures = Pictures::default();
+    let sender = ui.sender();
+    pictures.start(&env.cache, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
     let status = ui.add(page, Label::new("").height(1));
     ui.on(strip, |event| match event {
         TabsEvent::Selected(at) => Some(Msg::Tab(at)),
@@ -612,6 +752,10 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         held: HashSet::new(),
         cut: false,
         hidden: false,
+        panes,
+        shows: Shows::default(),
+        pictures,
+        across: 1,
     };
     let tab = files.tab_on(ui, start, Look::default());
     files.tabs.push(tab);
@@ -632,10 +776,11 @@ pub struct Start {
 pub fn run(start: Start) -> io::Result<()> {
     let mut ui = Ui::<Files>::new(80, 24);
     ui.connect(PosixTerminal::new()?)?;
-    let env = Env {
-        desktop: desktop::Dirs::from_env(|n| std::env::var_os(n)),
-        ops: ops::Dirs::from_env(),
-    };
+    let desktop = desktop::Dirs::from_env(|n| std::env::var_os(n));
+    let cache = std::env::var_os("XDG_CACHE_HOME")
+        .filter(|at| !at.is_empty())
+        .map_or_else(|| desktop.home.join(".cache"), PathBuf::from);
+    let env = Env { desktop, ops: ops::Dirs::from_env(), cache };
     let folder = start
         .folder
         .or_else(|| std::env::current_dir().ok())
@@ -677,6 +822,7 @@ mod tests {
                 ..desktop::Dirs::default()
             },
             ops: ops::Dirs { data: at.join("data"), mounts: Vec::new() },
+            cache: at.join("cache"),
         };
         let mut ui = Ui::new(100, 30);
         let app = build(&mut ui, env, at.join("home"));

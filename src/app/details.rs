@@ -9,11 +9,10 @@ use qxtui::render::Style;
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Scroll, Track};
 
-use super::Files;
 use super::format;
 use super::kind::Kind;
-use super::model::Take;
-use super::paint::ink;
+use super::paint::{ink, row_colors};
+use super::{Files, rows};
 use crate::read::{Entry, Sort, State};
 
 /// The row of the column heads and the rule under them.
@@ -51,7 +50,7 @@ fn columns(width: i32) -> Columns {
     };
     let kind = fit(KIND, 72);
     let modified = fit(MODIFIED, 56);
-    let size = fit(SIZE, 40);
+    let size = fit(SIZE, 32);
     Columns { size, modified, kind, name_end: end }
 }
 
@@ -102,12 +101,11 @@ impl Details {
 
     /// One run of rows that lie together: the selection reads as one block.
     fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartState) {
-        let theme = canvas.theme();
-        let colors = canvas.row_colors(lit, theme.text);
+        let (_, bg) = row_colors(canvas, lit);
         let area = Rect::new(0, top, canvas.width() - 1, rows);
         let marked = PartState { current: lit, ..state };
-        canvas.part(Part::Row(colors.bg), area, marked);
-        canvas.fill_rect(area, colors.bg);
+        canvas.part(Part::Row(bg), area, marked);
+        canvas.fill_rect(area, bg);
     }
 
     /// `lit`: the row lies on the selection's band. `cursor`: it is the one keys act on.
@@ -120,12 +118,12 @@ impl Details {
         c: &Columns,
     ) {
         let theme = canvas.theme();
-        let colors = canvas.row_colors(lit, theme.text);
+        let (fg, bg) = row_colors(canvas, lit);
         let ground = match lit || cursor || hover {
-            true => colors.bg,
+            true => bg,
             false => theme.panel_bg,
         };
-        let text = if cut { theme.dim } else { colors.fg };
+        let text = if cut { theme.dim } else { fg };
         let strong = ink(text, ground);
         let quiet = match lit && !cut {
             true => strong,
@@ -197,6 +195,10 @@ impl Widget<Files> for Details {
 
     fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
         let height = cx.ui.rect().h;
+        if height <= HEAD {
+            return;
+        }
+        cx.app.across = 1;
         let view = Details::scroll(cx.app, height);
         let listing = cx.app.listing_mut();
         let mut offset = view.offset;
@@ -308,33 +310,8 @@ impl Widget<Files> for Details {
             }
             MouseKind::Press => {
                 let at = Details::index(cx.app, y);
-                match (event.button, at) {
-                    (0, Some(at)) => {
-                        let how = match () {
-                            () if event.ctrl => Take::Toggle,
-                            () if event.shift => Take::Range,
-                            () => Take::One,
-                        };
-                        cx.app.listing_mut().take(at, how);
-                    }
-                    (0, None) => cx.app.listing_mut().clear(),
-                    (2, at) => {
-                        let listing = cx.app.listing_mut();
-                        match at {
-                            // a click on what is picked is about all of it
-                            Some(at)
-                                if listing.entry(at).is_some_and(|e| listing.is_picked(e.id)) =>
-                            {
-                                listing.point(at);
-                            }
-                            Some(at) => listing.take(at, Take::One),
-                            None => listing.clear(),
-                        }
-                        cx.app.menu(&mut cx.ui, qxtui::Point::new(event.x, event.y), at.is_some());
-                    }
-                    (8, _) => cx.app.back(&mut cx.ui),
-                    (9, _) => cx.app.forward(&mut cx.ui),
-                    _ => return false,
+                if !rows::press(cx, event, at) {
+                    return false;
                 }
             }
             _ => return false,

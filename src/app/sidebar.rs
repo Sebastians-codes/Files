@@ -4,10 +4,11 @@ use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Flags, View, Widget};
+use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
 
-use super::Files;
-use super::paint::ink;
+use super::paint::{ink, row_colors};
+use super::{Files, format};
 use crate::desktop::drives::{DriveKind, Usage, Volume};
 
 pub enum Item {
@@ -19,8 +20,8 @@ pub enum Item {
         /// Shown where the cell is too small for the sign.
         letter: &'static str,
         tint: Color,
-        /// How full the drive is, of 100.
-        full: Option<u8>,
+        /// How full the drive is, of 100, and the bytes that are free.
+        full: Option<(u8, u64)>,
     },
     Gap,
 }
@@ -51,23 +52,37 @@ impl Widget<Files> for Sidebar {
                 Item::Place { name, path, sign, letter, tint, full } => {
                     let current = *path == cx.app.tab().folder.path();
                     let hover = cx.hovered() && self.hover == Some(at);
-                    let colors = canvas.row_colors(current, theme.text);
+                    let (fg, lit) = row_colors(canvas, current);
+                    let bg = if current || hover { lit } else { theme.panel_bg };
                     let band = Rect::new(0, y, width, 1);
                     if current || hover {
                         let state =
                             PartState { current, hover, focus: true, ..PartState::default() };
-                        canvas.part(Part::Row(colors.bg), band, state);
-                        canvas.fill_rect(band, colors.bg);
+                        canvas.part(Part::Row(bg), band, state);
+                        canvas.fill_rect(band, bg);
                     }
-                    let tint = if current { colors.fg } else { *tint };
-                    let mark = Part::Mark { sign: *sign, ink: tint, ground: colors.bg };
+                    let tint = if current { fg } else { *tint };
+                    let mark = Part::Mark { sign: *sign, ink: tint, ground: bg };
                     canvas.part(mark, Rect::new(2, y, 2, 1), PartState::default());
-                    canvas.text(2, y, letter, ink(tint, colors.bg));
-                    canvas.text_fit(5, y, width - 6, name, ink(colors.fg, colors.bg));
-                    if let Some(full) = *full {
+                    canvas.text(2, y, letter, ink(tint, bg));
+                    let free = full.map(|(_, free)| format!("{} free", format::size(free)));
+                    let free = free.unwrap_or_default();
+                    // only where it leaves the name its room
+                    let said = width::of_text(&free);
+                    let fits = said > 0 && 5 + width::of_text(name) + 2 + said < width;
+                    let room = if fits { width - 8 - said } else { width - 6 };
+                    canvas.text_fit(5, y, room, name, ink(fg, bg));
+                    if fits {
+                        canvas.text(width - 1 - said, y, &free, ink(theme.dim, bg));
+                    }
+                    if let Some((full, _)) = *full {
                         y += 1;
                         let columns = (width - 7).max(0);
-                        let filled = columns * 16 * i32::from(full.min(100)) / 100;
+                        let mut filled = columns * 16 * i32::from(full.min(100)) / 100;
+                        // a drive with room left must not look full
+                        if full < 100 {
+                            filled = filled.min((columns - 1).max(0) * 16);
+                        }
                         let fill = if full >= 90 { theme.danger } else { theme.accent };
                         let meter = Part::Meter {
                             ground: theme.panel_bg,
@@ -78,7 +93,9 @@ impl Widget<Files> for Sidebar {
                         canvas.part(meter, Rect::new(5, y, columns, 1), PartState::default());
                         for x in 0..columns {
                             let tint = if x * 16 < filled { fill } else { theme.faint };
-                            canvas.text(5 + x, y, "▁", ink(tint, theme.panel_bg));
+                            // a half block, where no shape is drawn over it
+                            let bar = if canvas.has_shapes() { "▁" } else { "▄" };
+                            canvas.text(5 + x, y, bar, ink(tint, theme.panel_bg));
                         }
                     }
                 }
@@ -123,7 +140,7 @@ pub fn set_drives(items: &mut Vec<Item>, drives: Vec<(Volume, Option<Usage>)>) {
         }
         let full = usage.filter(|u| u.total > 0).map(|u| {
             let used = u.total.saturating_sub(u.available);
-            (used.saturating_mul(100) / u.total) as u8
+            ((used.saturating_mul(100) / u.total) as u8, u.available)
         });
         let name = if path.as_os_str() == "/" { "System".to_owned() } else { volume.name };
         let (sign, letter) = match volume.kind {
