@@ -3,11 +3,12 @@
 //! The chart knows names and sizes, not files: [`Piece`] is all it is given.
 
 mod arcs;
+mod glide;
 mod paint;
 mod treemap;
 mod view;
 
 pub use arcs::{Arc, LEVELS, Piece, lay, under};
-pub use paint::{Dial, paint};
+pub use paint::{Dial, Window, paint};
 pub use treemap::squarify;
 pub use view::UsageView;

@@ -10,7 +10,8 @@ use qxtui::text::syntax::TokenKind;
 use qxtui::{Color, Point, Rect, Size};
 
 use super::arcs::{Arc, Piece, lay, under};
-use super::paint::{Dial, paint};
+use super::glide::{self, Way};
+use super::paint::{Dial, Window, paint};
 use super::treemap::squarify;
 
 pub struct UsageView {
@@ -18,8 +19,8 @@ pub struct UsageView {
     /// The way from the root to the folder in the middle.
     at: Vec<u32>,
     arcs: Vec<Arc>,
-    /// The list's row the keyboard is on.
-    chosen: usize,
+    /// The list's row the keyboard is on, once it was used.
+    chosen: Option<usize>,
     /// The way from the middle to what the pointer is on.
     pointed: Option<Vec<u32>>,
     places: Places,
@@ -28,7 +29,13 @@ pub struct UsageView {
     /// Whether pictures can be drawn, and so there is a choice.
     pictures: bool,
     rings: Option<Rings>,
+    /// A glide that the next frame starts, and the one that runs.
+    wanted: Option<Way>,
+    gliding: Option<Picture>,
 }
+
+/// The timer that ends a glide.
+const ARRIVED: u32 = 1;
 
 /// Where the parts are, in cells of the view.
 #[derive(Clone, Copy, Debug, Default)]
@@ -41,17 +48,43 @@ struct Places {
 }
 
 struct Rings {
-    picture: Picture,
+    /// None while only a glide was painted.
+    picture: Option<Picture>,
     dial: Dial,
-    /// What it was painted from.
+    /// What it was painted from: the folder, what stands out, where and in what colours.
     of: (Vec<u32>, Vec<u32>, Dial, Vec<Color>),
+    ground: Color,
+    dull: Color,
+}
+
+impl Rings {
+    /// A colour for each arc, with the pieces below `lit` standing out from the rest.
+    fn colours(&self, arcs: &[Arc], lit: &[u32]) -> Vec<[u8; 3]> {
+        arcs.iter()
+            .map(|arc| {
+                let mut colour = hue(&self.of.3, arc.path[0] as usize, self.dull);
+                if arc.smaller > 0 {
+                    colour = self.dull.mix(self.ground, 0.35);
+                }
+                colour = colour.mix(self.ground, 0.13 * arc.ring as f32);
+                if arc.path.last().is_some_and(|n| n % 2 == 1) && arc.ring > 0 {
+                    colour = colour.mix(self.ground, 0.18);
+                }
+                if !lit.is_empty() && !arc.path.starts_with(lit) {
+                    colour = colour.mix(self.ground, 0.22);
+                }
+                [colour.r(), colour.g(), colour.b()]
+            })
+            .collect()
+    }
 }
 
 impl UsageView {
     pub fn new(root: Piece) -> Self {
         let arcs = lay(&root);
         let (at, chosen, pointed, places, blocks, pictures, rings) = Default::default();
-        Self { root, at, arcs, chosen, pointed, places, blocks, pictures, rings }
+        let (wanted, gliding) = Default::default();
+        Self { root, at, arcs, chosen, pointed, places, blocks, pictures, rings, wanted, gliding }
     }
 
     /// Looks at the piece `path` leads to from the folder in the middle, if it has pieces.
@@ -59,30 +92,46 @@ impl UsageView {
         let mut at = self.at.clone();
         at.extend_from_slice(path);
         if self.root.get(&at).is_some_and(|p| !p.below.is_empty()) {
-            self.go(at, 0);
+            // the glide follows the arc that was taken, if it is one
+            let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == path).cloned();
+            let (arcs, colours) = self.glide_from();
+            let chosen = self.chosen.map(|_| 0);
+            self.go(at, chosen);
+            self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: true });
         }
     }
 
     fn leave(&mut self) {
         let mut at = self.at.clone();
         if let Some(from) = at.pop() {
-            self.go(at, from as usize);
+            self.go(at, Some(from as usize));
+            let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == [from]).cloned();
+            let (arcs, colours) = self.glide_from();
+            self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: false });
         }
     }
 
-    fn go(&mut self, at: Vec<u32>, chosen: usize) {
+    /// The layout as it is painted now, for a glide to move.
+    fn glide_from(&self) -> (Vec<Arc>, Vec<[u8; 3]>) {
+        let colours = self.rings.as_ref().map(|r| r.colours(&self.arcs, &[]));
+        (self.arcs.clone(), colours.unwrap_or_default())
+    }
+
+    fn go(&mut self, at: Vec<u32>, chosen: Option<usize>) {
         self.arcs = self.root.get(&at).map(lay).unwrap_or_default();
         (self.at, self.chosen, self.pointed) = (at, chosen, None);
+        (self.wanted, self.gliding) = (None, None);
     }
 
     fn switch(&mut self) {
         self.blocks = !self.blocks;
     }
 
-    /// The way to what stands out: what is pointed at, or the list's chosen row.
+    /// The way to what stands out: what is pointed at, or the row the keys are on. Empty
+    /// where nothing does.
     fn lit(&self) -> Vec<u32> {
         let pointed = self.pointed.clone().filter(|p| !p.is_empty());
-        pointed.unwrap_or_else(|| vec![self.chosen as u32])
+        pointed.or_else(|| self.chosen.map(|n| vec![n as u32])).unwrap_or_default()
     }
 
     fn middle(&self) -> &Piece {
@@ -148,7 +197,8 @@ impl UsageView {
         let left = if chart.w > 0 { chart.w + 3 } else { 0 };
         let list = Rect::new(body.x + left, body.y, body.w - left, body.h);
         let rows = list.h.max(1) as usize;
-        let first = self.places.first.min(self.chosen).max((self.chosen + 1).saturating_sub(rows));
+        let chosen = self.chosen.unwrap_or(0);
+        let first = self.places.first.min(chosen).max((chosen + 1).saturating_sub(rows));
         Places { chart, list, first, cell }
     }
 }
@@ -278,34 +328,36 @@ impl<A: App> Widget<A> for UsageView {
         let (hues, ground, dull) = (palette(theme), ground(theme.panel_bg), theme.dim.to_rgb());
         let lit = self.lit();
         let of = (self.at.clone(), lit.clone(), dial, hues);
-        if self.rings.as_ref().is_some_and(|r| r.of == of) {
+        if let Some(mut way) = self.wanted.take() {
+            let rings = Rings { picture: None, dial, of, ground, dull };
+            let small = glide::half(dial);
+            let (video, frames) = cx.ui.video(Size::new(small.width, small.height), Format::Rgba);
+            if way.colours.len() != way.arcs.len() {
+                way.colours = rings.colours(&way.arcs, &[]);
+            }
+            glide::run(frames, way, small);
+            cx.ui.after(ARRIVED, glide::LASTS);
+            self.gliding = Some(video);
+            self.rings = Some(rings);
             return;
         }
-        let colours: Vec<[u8; 3]> = self
-            .arcs
-            .iter()
-            .map(|arc| {
-                let top = arc.path[0] as usize;
-                let mut colour = hue(&of.3, top, dull);
-                if arc.smaller > 0 {
-                    colour = dull.mix(ground, 0.35);
-                }
-                colour = colour.mix(ground, 0.13 * arc.ring as f32);
-                if arc.path.last().is_some_and(|n| n % 2 == 1) && arc.ring > 0 {
-                    colour = colour.mix(ground, 0.18);
-                }
-                colour = if arc.path.starts_with(&lit) {
-                    colour.mix(Color::rgb(255, 255, 255), 0.35)
-                } else {
-                    colour.mix(ground, 0.3)
-                };
-                [colour.r(), colour.g(), colour.b()]
-            })
-            .collect();
-        let pixels = paint(&self.arcs, &colours, dial);
+        if self.gliding.is_some() {
+            return;
+        }
+        if self.rings.as_ref().is_some_and(|r| r.of == of && r.picture.is_some()) {
+            return;
+        }
+        let mut rings = Rings { picture: None, dial, of, ground, dull };
+        let pixels = paint(&self.arcs, &rings.colours(&self.arcs, &lit), dial, Window::WHOLE);
         let size = Size::new(dial.width, dial.height);
-        let picture = cx.ui.picture(Still::pixels(size, Format::Rgba, pixels));
-        self.rings = Some(Rings { picture, dial, of });
+        rings.picture = Some(cx.ui.picture(Still::pixels(size, Format::Rgba, pixels)));
+        self.rings = Some(rings);
+    }
+
+    fn tick(&mut self, cx: &mut Cx<'_, A, ()>, key: u32, _cycle: i64) {
+        if key == ARRIVED && self.gliding.take().is_some() {
+            cx.ui.repaint();
+        }
     }
 
     fn paint(&mut self, _cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
@@ -354,7 +406,10 @@ impl<A: App> Widget<A> for UsageView {
                     Rect::new(chart.x, hole.y, hole.x - chart.x, hole.h),
                     Rect::new(after, hole.y, chart.x + chart.w - after, hole.h),
                 ] {
-                    canvas.picture(chart, rings.picture.id(), clip, panel);
+                    let shown = self.gliding.as_ref().or(rings.picture.as_ref());
+                    if let Some(picture) = shown {
+                        canvas.picture(chart, picture.id(), clip, panel);
+                    }
                 }
                 label(canvas, chart, -1.0, &middle.name, wide, plain(dim));
                 label(canvas, chart, 0.0, &size_text(middle.size), wide, strong(text));
@@ -363,9 +418,10 @@ impl<A: App> Widget<A> for UsageView {
                 let sizes: Vec<u64> = middle.below.iter().map(|p| p.size).collect();
                 for (n, tile) in squarify(&sizes, chart).into_iter().enumerate() {
                     let piece = &middle.below[n];
-                    let lit = pointed_top == Some(n) || n == self.chosen;
+                    let lit = self.lit();
+                    let dim = !lit.is_empty() && lit.first() != Some(&(n as u32));
                     let hue = hue(&hues, n, dull);
-                    let fill = if lit { hue } else { hue.mix(ground, 0.45) };
+                    let fill = if dim { hue.mix(ground, 0.22) } else { hue };
                     // a column of the ground between two tiles
                     let tile = Rect::new(tile.x, tile.y, tile.w - 1, tile.h);
                     if tile.w <= 0 || tile.h <= 0 {
@@ -423,7 +479,7 @@ impl<A: App> Widget<A> for UsageView {
             middle.below.iter().enumerate().skip(first).take(list.h.max(0) as usize).enumerate()
         {
             let y = list.y + row as i32;
-            let here = n == self.chosen || pointed_top == Some(n);
+            let here = self.chosen == Some(n) || pointed_top == Some(n);
             let back = if here { ground.mix(Color::rgb(255, 255, 255), 0.09) } else { panel };
             let on = |fg, bold| TextStyle { fg, bg: back, bold };
             if here {
@@ -447,10 +503,11 @@ impl<A: App> Widget<A> for UsageView {
             canvas.text(x + 9, y, &format!("{:>5.1} %", share * 100.0), on(dim, false));
         }
 
-        let path = self.pointed.clone().unwrap_or_else(|| vec![self.chosen as u32]);
+        let path = self.lit();
         let smaller = self.arcs.iter().find(|a| a.smaller > 0 && a.path == path);
         let line = match smaller {
             Some(a) => Some((format!("{} smaller", a.smaller), a.size, a.files)),
+            None if path.is_empty() => None,
             None => middle.get(&path).map(|p| (p.name.clone(), p.size, p.files)),
         };
         if let Some((name, bytes, files)) = line {
@@ -474,9 +531,12 @@ impl<A: App> Widget<A> for UsageView {
     fn key(&mut self, _cx: &mut Cx<'_, A, ()>, key: &KeyEvent) -> bool {
         let rows = self.middle().below.len();
         match key.key {
-            Key::Up => self.chosen = self.chosen.saturating_sub(1),
-            Key::Down => self.chosen = (self.chosen + 1).min(rows.saturating_sub(1)),
-            Key::Enter | Key::Right => self.enter(&[self.chosen as u32]),
+            Key::Up => self.chosen = Some(self.chosen.map_or(0, |n| n.saturating_sub(1))),
+            Key::Down => {
+                let next = self.chosen.map_or(0, |n| n + 1);
+                self.chosen = Some(next.min(rows.saturating_sub(1)));
+            }
+            Key::Enter | Key::Right => self.enter(&[self.chosen.unwrap_or(0) as u32]),
             Key::Backspace | Key::Left => self.leave(),
             Key::Char if key.ch == 't' && self.pictures => self.switch(),
             _ => return false,
