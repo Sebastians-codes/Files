@@ -2,6 +2,7 @@
 //! scrolling are the same in all of them; a view only places its entries and draws them.
 
 mod details;
+pub use details::Column;
 mod grid;
 
 use qxtui::core::canvas::{Canvas, PartState};
@@ -219,12 +220,14 @@ impl Widget<Files> for Pane {
                     return std::mem::replace(&mut self.hover, at) != at;
                 }
             },
-            MouseKind::Press if y < flow.head => {
-                if event.button != 0 {
-                    return false;
+            MouseKind::Press if y < flow.head => match event.button {
+                0 => {
+                    let sort = details::column(&cx.app.settings.columns, rect.w, x);
+                    cx.app.sort_by(sort);
                 }
-                cx.app.sort_by(details::column(rect.w, x));
-            }
+                2 => cx.app.column_menu(&mut cx.ui, qxtui::Point::new(event.x, event.y)),
+                _ => return false,
+            },
             MouseKind::Press if x == rect.w - 1 && view.total > view.visible => {
                 let cell = cx.ui.cell_pixels().h;
                 self.grab = Some(track.grab(point, cell, view));

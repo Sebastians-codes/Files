@@ -40,7 +40,7 @@ use model::Listing;
 use pathbar::PathBar;
 use sidebar::{Item, Sidebar};
 use thumbs::Pictures;
-use views::{Mode, Pane};
+use views::{Column, Mode, Pane};
 
 const SIDEBAR: i32 = 24;
 /// The most a preview takes beside the folder, in cells, and under it, in rows.
@@ -124,6 +124,8 @@ pub enum Msg {
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
     OpenSettings,
+    /// Shows the column in the list, or no longer.
+    Column(Column),
     /// An option, by its place in the table, and its new word.
     Set(usize, String),
     EditSetting(usize),
@@ -526,6 +528,16 @@ impl Files {
         }
     }
 
+    /// Which columns the list shows, from its head.
+    fn column_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
+        let items = Column::ALL.map(|column| {
+            let mut item = MenuItem::new(column.title(), Msg::Column(column));
+            item.hint = column.is_in(&self.settings.columns).then(|| "✓".to_owned());
+            item
+        });
+        ui.open(ContextMenu::new(items.into(), at));
+    }
+
     fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
         let item = |label: &str, key: &str, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
@@ -887,6 +899,13 @@ impl App for Files {
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::OpenSettings => self.open_settings(ui),
+            Msg::Column(column) => {
+                let at = settings::OPTIONS.iter().position(|option| option.name == "columns");
+                let word = column.toggled(&self.settings.columns);
+                if let Some(at) = at {
+                    self.set(ui, at, &word);
+                }
+            }
             Msg::OpenWith(always) => self.open_with(ui, always),
             Msg::Programs(found) => self.pick_program(ui, found),
             Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
