@@ -1499,6 +1499,8 @@ pub fn run(start: Start) -> io::Result<()> {
     });
     let mut files = build(&mut ui, env, folder);
     files.listing_mut().seek(start.select);
+    // Shift+click takes a range; a terminal that keeps Shift leaves v and Shift+arrows
+    ui.shift_mouse(true);
     ui.run(&mut files);
     Ok(())
 }
