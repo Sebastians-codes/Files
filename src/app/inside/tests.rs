@@ -1,0 +1,152 @@
+use std::path::{Path, PathBuf};
+use std::process::Command;
+
+use qxtui::core::Ui;
+use qxtui::terminal::Key;
+
+use super::super::Files;
+use super::super::tests::{key, press, until, window};
+use super::*;
+
+/// A home with `box/pack.zip`, which holds `top`, `d/f` and `d/g`, and no entry for `d` itself.
+fn packed(test: &str) -> (Ui<Files>, Files, PathBuf) {
+    let (ui, app, home) = window(test);
+    let from = home.parent().unwrap().join("from");
+    std::fs::create_dir_all(from.join("d")).unwrap();
+    for (name, text) in [("top", "one"), ("d/f", "two"), ("d/g", "three")] {
+        std::fs::write(from.join(name), text).unwrap();
+    }
+    let done = Command::new("bsdtar")
+        .arg("-acf")
+        .arg(home.join("box/pack.zip"))
+        .arg("-C")
+        .arg(&from)
+        .args(["top", "d/f", "d/g"])
+        .status()
+        .unwrap();
+    assert!(done.success());
+    (ui, app, home)
+}
+
+fn names(app: &Files) -> Vec<String> {
+    let listing = app.listing();
+    let entry = |at| listing.entry(at).map(|e| e.name.to_string_lossy().into_owned());
+    (0..listing.len()).filter_map(entry).collect()
+}
+
+fn lists(ui: &mut Ui<Files>, app: &mut Files, expected: &[&str]) {
+    until(ui, app, |app| names(app) == expected);
+}
+
+fn go_to(ui: &mut Ui<Files>, app: &mut Files, path: &Path) {
+    for at in 0..app.listing().len() {
+        app.listing_mut().point(at);
+        if app.listing().targets() == [path] {
+            break;
+        }
+    }
+    assert_eq!(app.listing().targets(), [path]);
+    ui.frame(app, &mut Vec::new());
+}
+
+/// Goes into the zip from the home folder.
+fn inside(ui: &mut Ui<Files>, app: &mut Files, home: &Path) {
+    app.open(ui, home.join("box"));
+    lists(ui, app, &["pack.zip"]);
+    go_to(ui, app, &home.join("box/pack.zip"));
+    key(ui, app, Key::Enter);
+    lists(ui, app, &["d", "top"]);
+}
+
+#[test]
+fn an_archive_is_gone_into_and_out_of_like_a_folder() {
+    let (mut ui, mut app, home) = packed("app-inside-walk");
+    inside(&mut ui, &mut app, &home);
+    go_to(&mut ui, &mut app, &home.join("box/pack.zip/d"));
+    key(&mut ui, &mut app, Key::Enter);
+    lists(&mut ui, &mut app, &["f", "g"]);
+    key(&mut ui, &mut app, Key::Backspace);
+    lists(&mut ui, &mut app, &["d", "top"]);
+    key(&mut ui, &mut app, Key::Backspace);
+    lists(&mut ui, &mut app, &["pack.zip"]);
+    assert!(!app.in_archive());
+}
+
+#[test]
+fn what_is_copied_in_an_archive_is_unpacked_where_it_is_pasted() {
+    let (mut ui, mut app, home) = packed("app-inside-copy");
+    inside(&mut ui, &mut app, &home);
+    go_to(&mut ui, &mut app, &home.join("box/pack.zip/d"));
+    press(&mut ui, &mut app, 'c', true);
+    app.open(&mut ui, home.clone());
+    until(&mut ui, &mut app, |app| !app.in_archive() && app.listing().len() == 2);
+    press(&mut ui, &mut app, 'v', true);
+    until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("d/g").exists());
+    assert_eq!(std::fs::read_to_string(home.join("d/f")).unwrap(), "two");
+
+    // one file comes without the folders it lay in
+    inside(&mut ui, &mut app, &home);
+    go_to(&mut ui, &mut app, &home.join("box/pack.zip/d"));
+    key(&mut ui, &mut app, Key::Enter);
+    lists(&mut ui, &mut app, &["f", "g"]);
+    go_to(&mut ui, &mut app, &home.join("box/pack.zip/d/g"));
+    press(&mut ui, &mut app, 'c', true);
+    app.open(&mut ui, home.clone());
+    until(&mut ui, &mut app, |app| !app.in_archive());
+    press(&mut ui, &mut app, 'v', true);
+    until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("g").exists());
+    assert_eq!(std::fs::read_to_string(home.join("g")).unwrap(), "three");
+}
+
+#[test]
+fn nothing_in_an_archive_can_be_changed() {
+    let (mut ui, mut app, home) = packed("app-inside-kept");
+    let before = std::fs::read(home.join("box/pack.zip")).unwrap();
+    inside(&mut ui, &mut app, &home);
+    go_to(&mut ui, &mut app, &home.join("box/pack.zip/top"));
+    for letter in ['r', 'a', 'A', 'D', 'X', 'I'] {
+        press(&mut ui, &mut app, letter, false);
+        ui.frame(&mut app, &mut Vec::new());
+    }
+    press(&mut ui, &mut app, 'x', true);
+    assert!(app.held.is_empty() && app.held_inside.is_none() && app.jobs.is_empty());
+    assert!(app.properties.is_none());
+    // a window asking for a name would take these keys
+    key(&mut ui, &mut app, Key::Backspace);
+    lists(&mut ui, &mut app, &["pack.zip"]);
+    assert_eq!(std::fs::read(home.join("box/pack.zip")).unwrap(), before);
+}
+
+#[test]
+fn a_file_of_an_archive_is_taken_out_to_be_looked_at() {
+    let (mut ui, mut app, home) = packed("app-inside-view");
+    inside(&mut ui, &mut app, &home);
+    go_to(&mut ui, &mut app, &home.join("box/pack.zip/top"));
+    key(&mut ui, &mut app, Key::Space);
+    until(&mut ui, &mut app, |app| app.open.is_some());
+    let taken = home.parent().unwrap().join("cache/inside/1/top");
+    assert_eq!(std::fs::read_to_string(taken).unwrap(), "one");
+}
+
+#[test]
+fn a_broken_archive_says_why_it_shows_nothing() {
+    let (mut ui, mut app, home) = window("app-inside-broken");
+    std::fs::write(home.join("box/bad.zip"), "no zip at all").unwrap();
+    app.open(&mut ui, home.join("box/bad.zip"));
+    until(&mut ui, &mut app, |app| {
+        app.tab().shelf.as_ref().is_some_and(|shelf| shelf.failed.is_some())
+    });
+    ui.frame(&mut app, &mut Vec::new());
+    let said: String = (0..30).map(|y| ui.screen().row_text(y) + "\n").collect();
+    assert!(said.contains("This archive cannot be read"), "{said}");
+}
+
+#[test]
+fn only_what_holds_files_is_looked_into() {
+    for name in ["a.zip", "a.TAR.GZ", "a.7z"] {
+        assert!(browsable(Path::new(name)), "{name}");
+    }
+    for name in ["a.gz", "a.txt", "zip"] {
+        assert!(!browsable(Path::new(name)), "{name}");
+    }
+}

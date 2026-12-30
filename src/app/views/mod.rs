@@ -318,24 +318,29 @@ impl Pane {
             };
             canvas.text_centered(canvas.height() / 2, said, ink(theme.dim, theme.panel_bg));
         }
-        let said = listing.shown.as_ref().filter(|_| find.is_none()).and_then(|shown| match &shown
-            .state
-        {
-            State::Failed(error) => Some(format!("This folder cannot be read: {error}")),
-            State::Gone => Some("This folder is gone".to_owned()),
-            State::Ready if shown.is_empty() && shown.filtered > 0 => {
-                Some("Nothing here has that name".to_owned())
-            }
-            State::Ready if shown.is_empty() => Some(
-                match cx.app.shelf_kind() {
-                    Some(ShelfKind::Trash) => "The trash is empty",
-                    Some(ShelfKind::Recent) => "No recent files",
-                    None => "Empty folder",
+        let failed = cx.app.tab().shelf.as_ref().and_then(|shelf| shelf.failed.as_ref());
+        if let Some(error) = failed {
+            let said = format!("This archive cannot be read: {error}");
+            canvas.text_centered(canvas.height() / 2, &said, ink(theme.dim, theme.panel_bg));
+        }
+        let said = listing.shown.as_ref().filter(|_| find.is_none() && failed.is_none()).and_then(
+            |shown| match &shown.state {
+                State::Failed(error) => Some(format!("This folder cannot be read: {error}")),
+                State::Gone => Some("This folder is gone".to_owned()),
+                State::Ready if shown.is_empty() && shown.filtered > 0 => {
+                    Some("Nothing here has that name".to_owned())
                 }
-                .to_owned(),
-            ),
-            _ => None,
-        });
+                State::Ready if shown.is_empty() => Some(
+                    match cx.app.shelf_kind() {
+                        Some(ShelfKind::Trash) => "The trash is empty",
+                        Some(ShelfKind::Recent) => "No recent files",
+                        Some(ShelfKind::Archive) | None => "Empty folder",
+                    }
+                    .to_owned(),
+                ),
+                _ => None,
+            },
+        );
         if let Some(said) = said {
             canvas.text_centered(canvas.height() / 2, &said, ink(theme.dim, theme.panel_bg));
         }

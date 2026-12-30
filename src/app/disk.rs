@@ -103,6 +103,11 @@ impl Files {
     }
 
     pub(super) fn show_usage(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        // what is in an archive takes no room of its own on the disk
+        if super::inside::split(&path).is_some() {
+            ui.toast("Disk use is counted in a folder");
+            return;
+        }
         self.go_to(ui, Spot { path, usage: true });
     }
 

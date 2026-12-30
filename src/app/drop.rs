@@ -24,6 +24,10 @@ impl Files {
             ui.toast(if pasted { "Paste into a folder" } else { "Drop into a folder" });
             return;
         }
+        if super::inside::split(&into).is_some() {
+            ui.toast("An archive is only looked into");
+            return;
+        }
         let mut sources = drag.offer().map(Offer::paths).unwrap_or_default();
         // dropped where it already is
         sources.retain(|source| source.parent() != Some(&into));

@@ -184,6 +184,12 @@ impl Files {
         // what is moved out of the trash would leave its note behind
         if moving && self.shelf_kind() == Some(ShelfKind::Trash) {
             ui.toast("Put it back, or copy it out");
+        } else if self.in_archive() {
+            if moving {
+                self.only_looked_into(ui);
+            } else {
+                self.unpack_chosen(ui, into);
+            }
         } else if !moving {
             self.start(ui, Op::Copy { sources, into });
         } else if sources.iter().all(|path| path.parent() == Some(&into)) {

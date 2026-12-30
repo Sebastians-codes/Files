@@ -13,6 +13,7 @@ use qxtui::Point;
 use qxtui::core::{ContextMenu, MenuItem, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
+use super::inside;
 use super::jobs::shown;
 use super::sidebar::Role;
 use super::{Files, Msg, format};
@@ -24,6 +25,8 @@ use crate::read::{Facts, Hit, Kind, Line, Look, Results, Sort};
 pub enum ShelfKind {
     Trash,
     Recent,
+    /// The rows of an archive, at a path that goes on into it.
+    Archive,
 }
 
 /// What a tab shows in place of its folder's rows.
@@ -37,13 +40,26 @@ pub struct Shelf {
     /// Tells the news of the latest reading from that of an earlier one.
     serial: u64,
     pub loaded: bool,
+    /// What an archive calls each of its rows.
+    members: HashMap<PathBuf, PathBuf>,
+    /// Why it could not be read.
+    pub failed: Option<String>,
+}
+
+impl Shelf {
+    pub fn members(&self) -> &HashMap<PathBuf, PathBuf> {
+        &self.members
+    }
 }
 
 /// A shelf as read from the disk.
+#[derive(Default)]
 pub struct Loaded {
-    hits: Vec<Hit>,
+    pub hits: Vec<Hit>,
     trashed: Vec<Trashed>,
     recent: Vec<(PathBuf, String)>,
+    pub members: HashMap<PathBuf, PathBuf>,
+    pub failed: Option<String>,
 }
 
 /// Something the sidebar or a shelf is asked to do, or has news of.
@@ -121,7 +137,7 @@ fn said(path: &Path, home: &Path) -> String {
 }
 
 fn read_trash(dirs: &ops::Dirs, home: &Path) -> Loaded {
-    let mut loaded = Loaded { hits: Vec::new(), trashed: Vec::new(), recent: Vec::new() };
+    let mut loaded = Loaded::default();
     for item in ops::trash_list(dirs) {
         let from = item.original.parent().map(|at| said(at, home)).unwrap_or_default();
         let when = item.deleted.get(..16).unwrap_or(&item.deleted).replace('T', " ");
@@ -139,7 +155,7 @@ fn read_trash(dirs: &ops::Dirs, home: &Path) -> Loaded {
 }
 
 fn read_recent(dirs: &crate::desktop::Dirs) -> Loaded {
-    let mut loaded = Loaded { hits: Vec::new(), trashed: Vec::new(), recent: Vec::new() };
+    let mut loaded = Loaded::default();
     let mut had = HashSet::new();
     for entry in recent::load(dirs).unwrap_or_default() {
         let Some(path) = entry.path else { continue };
@@ -173,7 +189,7 @@ impl Files {
         } else if path == self.recent_file() {
             Some(ShelfKind::Recent)
         } else {
-            None
+            inside::split(path).map(|_| ShelfKind::Archive)
         }
     }
 
@@ -190,6 +206,8 @@ impl Files {
             recent: HashMap::new(),
             serial: 0,
             loaded: false,
+            members: HashMap::new(),
+            failed: None,
         })
     }
 
@@ -205,10 +223,13 @@ impl Files {
         let Some(shelf) = &mut self.tabs[at].shelf else { return };
         shelf.serial = serial;
         let (kind, sender) = (shelf.kind, ui.sender());
+        let path = self.tabs[at].folder.path().to_owned();
+        let listed = self.listed.clone();
         std::thread::spawn(move || {
             let loaded = match kind {
                 ShelfKind::Trash => read_trash(&dirs, &desktop.home),
                 ShelfKind::Recent => read_recent(&desktop),
+                ShelfKind::Archive => inside::read(&path, &listed),
             };
             sender.post(act(Act::Loaded(serial, loaded)));
         });
@@ -242,6 +263,8 @@ impl Files {
             shelf.results.take(&loaded.hits, true);
             shelf.trashed = loaded.trashed.into_iter().map(|t| (t.file.clone(), t)).collect();
             shelf.recent = loaded.recent.into_iter().collect();
+            shelf.members = loaded.members;
+            shelf.failed = loaded.failed;
             shelf.loaded = true;
             tab.listing.update(shelf.results.shown(&tab.listing.look));
         });
@@ -296,6 +319,9 @@ impl Files {
                 self.ask_purge(ui, items, false);
             }
             Some(ShelfKind::Recent) => self.forget(ui),
+            Some(ShelfKind::Archive) => {
+                self.only_looked_into(ui);
+            }
             None => {}
         }
     }
@@ -341,6 +367,13 @@ impl Files {
                 hinted("Remove from this list", "Del", Msg::Trash),
                 hinted("Properties…", "I", Msg::AskProperties(None)),
             ]),
+            (ShelfKind::Archive, true) => items.extend([
+                hinted("Open", "Enter", Msg::Enter),
+                MenuItem::separator(),
+                hinted("Copy", "Ctrl+C", Msg::Copy),
+                hinted("Copy path", "yp", Msg::CopyPath),
+            ]),
+            (ShelfKind::Archive, false) => {}
             (ShelfKind::Trash, false) => {
                 let mut empty = item("Empty the trash", Act::AskEmpty);
                 empty.enabled = !shelf.trashed.is_empty();

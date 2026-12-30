@@ -306,6 +306,9 @@ fn count(paths: &[PathBuf], stop: &AtomicBool, mut news: impl FnMut(Tally, bool)
 impl Files {
     /// Shows what is marked, or `folder` itself where one is given.
     pub fn open_properties(&mut self, ui: &mut Ui<Self>, folder: Option<PathBuf>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let marked = folder.is_none();
         let paths = folder.map_or_else(|| self.listing().targets(), |folder| vec![folder]);
         if paths.is_empty() {

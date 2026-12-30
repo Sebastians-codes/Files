@@ -7,6 +7,7 @@ mod find;
 mod folder_art;
 mod format;
 mod halves;
+mod inside;
 mod jobs;
 mod kind;
 mod lanes;
@@ -130,7 +131,7 @@ impl Tab {
         match self.shelf.as_ref().map(|shelf| shelf.kind) {
             Some(places::ShelfKind::Trash) => return "Trash".to_owned(),
             Some(places::ShelfKind::Recent) => return "Recent".to_owned(),
-            None => {}
+            Some(places::ShelfKind::Archive) | None => {}
         }
         if path == home {
             return "Home".to_owned();
@@ -234,6 +235,8 @@ pub enum Msg {
     /// One of that window's buttons.
     PropertiesDone(Id<Modal<Files>>, usize),
     PropertiesGone,
+    /// A file of an archive, taken out to be opened.
+    TakenOut(Result<PathBuf, String>, bool),
     /// The permissions files have after a change.
     Modes(Vec<(PathBuf, u16)>),
     RenameRule(rename_many::Field, String),
@@ -304,6 +307,12 @@ pub struct Files {
     properties: Option<props::Properties>,
     /// Counts the windows, so news of one is not shown in the next.
     properties_opened: u64,
+    /// The last archive listed.
+    listed: inside::Listed,
+    /// What was copied in an archive: the archive, and what it calls them.
+    held_inside: Option<(PathBuf, Vec<PathBuf>)>,
+    /// Counts the files taken out of archives, each into a folder of its own.
+    taken_out: u64,
     /// Changes of permissions asked for while one was still being made, of whatever files.
     mode_changes: VecDeque<ops::Op>,
     renaming: Option<rename_many::RenameMany>,
@@ -358,7 +367,11 @@ impl Files {
 
     /// The order and filter `path` is read in, from `look` and how that folder is looked at.
     fn look_at(&self, path: &Path, look: Look) -> (FolderView, Look) {
-        let shelf = self.shelf_at(path).is_some();
+        // the trash and the recent files are lists of their own; an archive is a folder to look at
+        let shelf = matches!(
+            self.shelf_at(path),
+            Some(places::ShelfKind::Trash | places::ShelfKind::Recent)
+        );
         let mut view = self.folders.view(path, &self.settings);
         if shelf {
             (view.view, view.sort, view.descending) = (ViewKind::Details, Sort::Found, false);
@@ -479,8 +492,8 @@ impl Files {
         if self.tab().find.is_some() {
             return self.close_find(ui);
         }
-        // a shelf lies in no folder
-        if self.tab().shelf.is_some() {
+        // the trash and the recent files lie in no folder
+        if self.tab().shelf.is_some() && !self.in_archive() {
             return;
         }
         if let Some(above) = self.tab().folder.path().parent() {
@@ -510,6 +523,8 @@ impl Files {
                 self.new_tab(ui, path);
             }
             Some((path, true)) => self.open(ui, path),
+            Some((path, false)) if self.in_archive() => self.open_member(ui, path, true),
+            Some((path, false)) if inside::browsable(&path) => self.open(ui, path),
             Some((path, false)) => self.open_file(ui, path),
             None => {}
         }
@@ -614,7 +629,7 @@ impl Files {
         // a hit in a file's contents has its line under its name, and so has what a shelf says
         // of a file
         let lines = self.tab().find.as_ref().is_some_and(|f| f.within == Within::Contents)
-            || self.tab().shelf.is_some();
+            || self.tab().shelf.is_some() && !self.in_archive();
         if lines || self.settings.rows == settings::Rows::Roomy { 2 } else { 1 }
     }
 
@@ -737,6 +752,9 @@ impl Files {
     }
 
     fn terminal_here(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let dirs = &self.env.desktop;
         let done = desktop::terminal::here(dirs, self.tab().folder.path())
             .ok_or_else(|| "No terminal found".to_owned())
@@ -956,7 +974,8 @@ impl Files {
         if !self.side && self.open.is_none() {
             return;
         }
-        let now = self.here().map(|(path, _)| (path, self.stamp()));
+        // what is in an archive is not on the disk to be shown
+        let now = self.here().map(|(path, _)| (path, self.stamp())).filter(|_| !self.in_archive());
         let changed = matches!((&self.previewing, &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
         self.previewing = now.clone();
@@ -1121,8 +1140,12 @@ impl Files {
         } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
             self.listing_mut().mark();
         } else if key.key == Key::Space {
-            if let Some((path, _)) = self.here() {
-                self.view_file(ui, path);
+            if let Some((path, folder)) = self.here() {
+                if !self.in_archive() {
+                    self.view_file(ui, path);
+                } else if !folder {
+                    self.open_member(ui, path, false);
+                }
             }
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
@@ -1385,6 +1408,11 @@ impl App for Files {
             Msg::Properties(number, news) => self.properties_news(ui, number, news),
             Msg::PropertiesDone(window, chip) => self.properties_done(ui, window, chip),
             Msg::PropertiesGone => self.properties = None,
+            Msg::TakenOut(Ok(path), true) => self.open_file(ui, path),
+            Msg::TakenOut(Ok(path), false) => self.view_file(ui, path),
+            Msg::TakenOut(Err(error), _) => {
+                ui.toast(error);
+            }
             Msg::Permit(bit, on) => self.permit(ui, bit, on),
             Msg::Deep(deep) => self.set_deep(deep),
             Msg::Modes(modes) => self.modes_are(modes),
@@ -1718,6 +1746,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         permissions: Default::default(),
         properties: None,
         properties_opened: 0,
+        listed: Default::default(),
+        held_inside: None,
+        taken_out: 0,
         mode_changes: VecDeque::new(),
         renaming: None,
         aside: Default::default(),

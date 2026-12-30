@@ -91,7 +91,10 @@ impl Files {
             _ => ("Working", None),
         };
         let sealed = match &op {
-            Op::Extract { archive, into, .. } => Some((archive.clone(), into.clone())),
+            // only the whole can be tried again with a passphrase
+            Op::Extract { archive, into, only, .. } if only.is_empty() => {
+                Some((archive.clone(), into.clone()))
+            }
             _ => None,
         };
         let tried = matches!(&op, Op::Extract { passphrase: Some(_), .. });
@@ -362,6 +365,14 @@ impl Files {
             ui.toast("Put it back, or copy it out");
             return;
         }
+        if self.in_archive() {
+            if cut {
+                self.only_looked_into(ui);
+            } else {
+                self.hold_inside(ui);
+            }
+            return;
+        }
         let paths = self.listing().targets();
         if paths.is_empty() {
             return;
@@ -372,6 +383,7 @@ impl Files {
         };
         ui.toast(format!("{} {what}: paste with Ctrl+V", if cut { "Cut" } else { "Copied" }));
         self.held = paths.into_iter().collect();
+        self.held_inside = None;
         self.cut = cut;
     }
 
@@ -383,6 +395,10 @@ impl Files {
         if self.tab().find.is_some() {
             ui.toast("Paste into a folder, not among search results");
             return;
+        }
+        if self.held_inside.is_some() {
+            let into = self.tab().folder.path().to_owned();
+            return self.paste_inside(ui, into);
         }
         if self.held.is_empty() {
             ui.toast("Nothing to paste");
@@ -458,6 +474,9 @@ impl Files {
     }
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         if self.shelf_kind() == Some(ShelfKind::Trash) {
             ui.toast("Put it back first");
             return;

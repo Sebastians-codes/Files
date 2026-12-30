@@ -10,6 +10,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
 use super::paint::ink;
+use super::places::ShelfKind;
 use crate::read::Within;
 
 #[derive(Clone, PartialEq, Eq)]
@@ -107,7 +108,7 @@ impl Widget<Files> for PathBar {
         self.calm = cx.app.aside.get();
         let tab = cx.app.tab();
         // where a shelf's list is kept is nobody's business: it has its name and no way up
-        let shelf = tab.shelf.is_some();
+        let shelf = tab.shelf.as_ref().is_some_and(|shelf| shelf.kind != ShelfKind::Archive);
         let parts = match shelf {
             true => vec![(tab.title(cx.app.home()), tab.folder.path().to_owned())],
             false => parts(tab.folder.path(), cx.app.home()),

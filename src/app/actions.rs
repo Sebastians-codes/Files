@@ -41,6 +41,9 @@ const WHAT: [(&str, u16); 3] = [("May read", 4), ("May change", 2), ("May run or
 impl Files {
     /// Asks which programs there are for the files, off the frame thread.
     pub fn open_with(&mut self, ui: &mut Ui<Self>, always: bool) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let paths = self.listing().targets();
         let Some(first) = paths.first().cloned() else { return };
         let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
@@ -143,6 +146,9 @@ impl Files {
     }
 
     pub fn ask_compress(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let sources = self.listing().targets();
         let folder = match sources.first().and_then(|first| first.parent()) {
             Some(folder) if self.tab().find.is_some() => folder.to_owned(),
@@ -184,6 +190,9 @@ impl Files {
     }
 
     pub fn open_permissions(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let listing = self.listing();
         let Some(shown) = &listing.shown else { return };
         let targets = listing.targets();
@@ -294,7 +303,8 @@ impl Files {
     /// Those of the marked files that are archives.
     pub fn archives(&self) -> Vec<PathBuf> {
         let mut paths = self.listing().targets();
-        paths.retain(|path| !self.is_folder(path));
+        // what lies in an archive is not on the disk to be unpacked
+        paths.retain(|path| !self.is_folder(path) && !self.in_archive());
         paths.retain(|path| {
             path.file_name().is_some_and(|name| {
                 super::kind::Kind::of(crate::read::Kind::File, name) == super::kind::Kind::Archive
