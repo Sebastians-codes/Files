@@ -83,9 +83,9 @@ fn a_mistyped_line_is_left_for_its_writer_to_mend() {
     let mut settings = Settings::load(&at).settings;
     settings.save(&at).unwrap();
     assert_eq!(read(&at), "rows = rmy\nview = gird\n");
-    settings.view = View::Grid;
+    settings.view = View::Details;
     settings.save(&at).unwrap();
-    assert_eq!(read(&at), "rows = rmy\nview = gird\nview = grid\n");
+    assert_eq!(read(&at), "rows = rmy\nview = gird\nview = details\n");
     assert_eq!(Settings::load(&at).settings, settings);
 }
 
