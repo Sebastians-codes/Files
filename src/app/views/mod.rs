@@ -7,6 +7,8 @@ mod flow;
 pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
 
+pub use grid::STEPS;
+
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, View, Widget};
@@ -124,9 +126,10 @@ impl Widget<Files> for Pane {
         Pane::scroll_to(cx.app, &flow, rect.h, offset);
         let shown = flow.shown(cx.app.listing().offset, rect.h);
         cx.app.tab().folder.in_view(shown.clone());
+        let cell = cx.ui.cell_pixels();
         if let Mode::Grid(size) = mode {
-            let cell = cx.ui.cell_pixels();
-            grid::want(cx.app, size, cell, shown);
+            grid::want(cx.app, size, cell, shown.clone());
+            grid::draw_folders(cx.app, &mut cx.ui, size, cell, shown);
         }
     }
 

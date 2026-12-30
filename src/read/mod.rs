@@ -12,17 +12,38 @@
 //! folder.set_look(Look { filter: "zip".into(), ..Look::default() });
 //! ```
 //!
+//! [`Search`] finds files below a folder by name or content while somebody types, and [`Count`]
+//! says how much each folder below one holds.
+//!
 //! With QxTui, `send` is `let sender = ui.sender(); move |s| sender.post(Msg::Shown(pane, s))`.
 
+mod count;
 mod entry;
 mod folder;
 mod group;
 mod key;
+mod lines;
 mod look;
+mod search;
 mod stat;
+mod tree;
 mod watch;
 
+pub use count::{At, Count, Counted, CountedFile, CountedFolder, FolderState, Progress, Size};
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
 pub use group::{Category, Group};
+pub use lines::Line;
 pub use look::{Filter, Look, Sort};
+pub use search::{Found, Hit, Query, Search, Within};
+pub(crate) use watch::{Watch, watch as watch_folder};
+
+/// A new empty folder for one test, beside the test program in the build folder.
+#[cfg(test)]
+fn place(name: &str) -> std::path::PathBuf {
+    let program = std::env::current_exe().unwrap();
+    let place = program.parent().unwrap().join(format!("read-{name}"));
+    let _ = std::fs::remove_dir_all(&place);
+    std::fs::create_dir_all(&place).unwrap();
+    place
+}

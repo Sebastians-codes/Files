@@ -170,7 +170,8 @@ pub(super) fn section(group: Group, entry: &Entry<'_>, days: &Days) -> u32 {
         Group::None => 0,
         Group::Kind => Category::of(entry.kind, entry.name) as u32,
         Group::Date => match entry.facts {
-            Some(facts) => days.section(facts.modified),
+            // the disk's times are nanoseconds, the days seconds
+            Some(facts) => days.section(facts.modified.div_euclid(1_000_000_000)),
             None => return UNKNOWN,
         },
         // a folder's own size says nothing

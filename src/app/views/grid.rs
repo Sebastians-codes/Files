@@ -1,19 +1,26 @@
 //! The folder as tiles with small pictures, in the sizes of [`GridSize`].
 
+use std::collections::HashSet;
 use std::ops::Range;
+use std::path::{Path, PathBuf};
 
-use qxtui::core::View;
 use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::{Ui, View};
 use qxtui::render::{Style, TextStyle, width};
-use qxtui::terminal::pictures::Colors;
-use qxtui::{Rect, Size};
+use qxtui::terminal::pictures::{Colors, Format, Still};
+use qxtui::{Color, Rect, Size};
 
+use super::super::folder_art::{self, Tones};
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
+use super::super::peek::{Look, Wish};
 use super::{Files, Flow, Shape, cut};
 use crate::preview::Edge;
 use crate::read::Entry;
-use crate::settings::{Choice, GridSize};
+use crate::settings::{Choice, FolderPictures, GridSize};
+
+/// The steps a folder's pictures come up in.
+pub const STEPS: f32 = 8.0;
 
 /// Fewer tiles beside each other than this are no grid to speak of.
 const FEWEST: i32 = 3;
@@ -124,7 +131,7 @@ pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
     let art = art(size);
     let edge = Edge::filling((art.w * cell.w).max(art.h * cell.h));
     let listing = app.listing();
-    let wanted = shown.filter_map(|at| {
+    let wanted = shown.clone().filter_map(|at| {
         let entry = listing.entry(at)?;
         let pictured =
             matches!(Kind::of(entry.kind, entry.name), Kind::Picture | Kind::Video | Kind::Pdf);
@@ -134,6 +141,103 @@ pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
     });
     let wanted = wanted.collect();
     app.pictures.want(wanted, edge);
+    want_peeks(app, size, cell, shown);
+}
+
+/// A tile's picture in pixels.
+fn pixels(size: GridSize, cell: Size) -> Size {
+    let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
+    let art = art(size);
+    Size::new(art.w * cell.w, art.h * cell.h)
+}
+
+/// The folder at `at`, with where it is and when it last changed, once that is known.
+fn folder_at(app: &Files, at: usize) -> Option<(PathBuf, Option<i64>)> {
+    let listing = app.listing();
+    let entry = listing.entry(at)?;
+    if Kind::of(entry.kind, entry.name) != Kind::Folder {
+        return None;
+    }
+    let path = listing.shown.as_ref()?.path_of(&entry);
+    Some((path, entry.facts.map(|facts| facts.modified)))
+}
+
+/// Asks what is inside the folders that show, and keeps what those a screen away showed.
+fn want_peeks(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>) {
+    let pixels = pixels(size, cell);
+    let wish = Wish {
+        size: folder_art::photo_size(pixels.w, pixels.h),
+        hidden: app.hidden,
+        limit: u64::from(app.settings.thumbnail_limit).saturating_mul(1_000_000),
+        shown: app.settings.folder_pictures,
+    };
+    if wish.shown == FolderPictures::Never {
+        app.peeks.forget();
+        return;
+    }
+    let page = shown.len();
+    let around = shown.start.saturating_sub(page)..shown.end + page;
+    let near: HashSet<PathBuf> =
+        around.filter_map(|at| folder_at(app, at)).map(|folder| folder.0).collect();
+    let folders = shown
+        .filter_map(|at| folder_at(app, at))
+        .filter_map(|(path, time)| Some((path, time?)))
+        .collect();
+    app.peeks.want(folders, &near, wish);
+}
+
+/// Has the pictures of the folders that show painted, those there are none of yet. A folder
+/// with nothing inside is painted here, once for all of its kind.
+pub fn draw_folders(
+    app: &mut Files,
+    ui: &mut Ui<Files>,
+    size: GridSize,
+    cell: Size,
+    shown: Range<usize>,
+) {
+    let pixels = pixels(size, cell);
+    let tones = Tones::of(ui.theme());
+    for at in shown {
+        let Some((path, _)) = folder_at(app, at) else { continue };
+        let known = app.known.get(&path).copied();
+        let plain = Look { known, size: pixels, tones, step: 0 };
+        // it also stands in until a folder's own has been painted
+        app.peeks.plain.entry(plain).or_insert_with(|| {
+            let (w, h) = (plain.size.w as usize, plain.size.h as usize);
+            let image = folder_art::folder(known, &[], 0.0, w, h, tones);
+            ui.picture(Still::pixels(plain.size, Format::Rgba, image.rgba))
+        });
+        app.peeks.paint(&path, |rise| {
+            let step = (rise * STEPS).round() as u8;
+            Look { step, ..plain }
+        });
+    }
+}
+
+/// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
+fn folder(
+    cx: &View<'_, Files>,
+    canvas: &mut Canvas<'_>,
+    size: GridSize,
+    area: Rect,
+    path: &Path,
+    ground: Color,
+) {
+    let known = cx.app.known.get(path).copied();
+    let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
+    if canvas.has_shapes() && cx.graphics().colors != Colors::None {
+        let pixels = pixels(size, cx.graphics().cell);
+        let look = Look { known, size: pixels, tones: Tones::of(canvas.theme()), step: 0 };
+        let own = held.and_then(|held| held.made.as_ref()).map(|made| &made.1);
+        let made = own.or_else(|| cx.app.peeks.plain.get(&look));
+        if let Some(picture) = made {
+            canvas.picture(area, picture.id(), canvas.bounds(), ground);
+            return;
+        }
+    }
+    let photos = held.map_or(&[][..], |held| &held.photos[..]);
+    let rise = held.map_or(1.0, |held| held.rise);
+    folder_art::blocks(canvas, area, known, photos, rise, ground);
 }
 
 pub fn paint(
@@ -171,8 +275,12 @@ pub fn paint(
             canvas.part(Part::Row(bg), tile, state);
             canvas.fill_rect(tile, bg);
         }
-        picture(cx, canvas, Rect::new(tile.x + 1, tile.y, art.w, art.h), &entry);
         let ground = if marked { bg } else { theme.panel_bg };
+        let area = Rect::new(tile.x + 1, tile.y, art.w, art.h);
+        match listing.shown.as_ref().filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder) {
+            Some(shown) => folder(cx, canvas, size, area, &shown.path_of(&entry), ground),
+            None => picture(cx, canvas, area, &entry),
+        }
         let text = if cut(cx.app, &entry) { theme.dim } else { fg };
         let name = entry.name.to_string_lossy();
         let room = tile.w - 2;
@@ -226,7 +334,7 @@ fn picture(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, area: Rect, entry: &En
     card(canvas, area, Kind::of(entry.kind, entry.name), entry);
 }
 
-/// What stands where there is no picture: a folder's shape, or a page that says what it is.
+/// The page that stands where there is no picture, and says what the file is.
 fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
     let theme = canvas.theme();
     let tint = kind.colour(theme);
@@ -234,32 +342,32 @@ fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>) {
         canvas.part(Part::Control(colour), part, PartState::default());
         canvas.fill_rect(part, colour);
     };
-    if kind == Kind::Folder {
-        let (wide, high) = ((area.w * 9 / 13).max(5), (area.h * 4 / 5).max(2));
-        let (x, y) = (area.x + (area.w - wide) / 2, area.y + area.h - high);
-        fill(canvas, Rect::new(x, y, wide * 4 / 9, 1), tint);
-        fill(canvas, Rect::new(x, y + 1, wide, high - 1), tint);
-        return;
-    }
     let wide = (area.w * 7 / 13).max(5);
     let x = area.x + (area.w - wide) / 2;
     fill(canvas, Rect::new(x, area.y, wide, area.h), theme.faint);
-    let ending = entry.extension();
-    let said = match ending.len() {
-        1..=4 => String::from_utf8_lossy(ending).to_uppercase(),
-        _ => kind.letter().to_owned(),
-    };
-    let left = x + (wide - width::of_text(&said)) / 2;
+    // an ending the card has no room for isn't said: the sign alone tells the kind
+    let ending = String::from_utf8_lossy(entry.extension()).to_uppercase();
+    let letters = width::of_text(&ending);
+    let said = (1..wide).contains(&letters).then_some(ending);
     let middle = area.y + area.h / 2;
-    // the kind's sign over the ending, where the page has a row for it
-    if area.h >= 3 {
-        let at = Rect::new(x + (wide - 2) / 2, middle - 1, 2, 1);
+    // over the ending where the card has a row to spare, else in its place
+    let sign = match &said {
+        None => Some(middle),
+        Some(_) => (area.h >= 3).then_some(middle - 1),
+    };
+    if let Some(y) = sign {
         let mark = Part::Mark { sign: kind.sign(), ink: tint, ground: theme.faint };
+        // a sign is drawn in the middle of its cells, a character can only stand in one
+        let room = 2 - wide % 2;
+        let at = Rect::new(x + (wide - room) / 2, y, room, 1);
         canvas.part(mark, at, PartState::default());
-        canvas.text(at.x, at.y, kind.letter(), ink(tint, theme.faint));
+        let under = said.as_ref().map_or(wide, |_| letters);
+        canvas.text(x + (wide - under) / 2 + under / 2, y, kind.letter(), ink(tint, theme.faint));
     }
-    canvas.text(left, middle, &said, ink(tint, theme.faint));
-    canvas.style(left, middle, width::of_text(&said), Style::BOLD);
+    if let Some(said) = said {
+        let style = TextStyle { bold: true, ..ink(tint, theme.faint) };
+        canvas.text_within(x, middle, wide, &said, style);
+    }
 }
 
 /// The cells a picture of `size` pixels takes in a room of `most` cells, no larger than it is.

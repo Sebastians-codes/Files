@@ -85,44 +85,83 @@ impl Filter {
     pub(super) fn matches_in(&self, name: &[u8], folded: &mut Vec<u8>) -> bool {
         folded.clear();
         fold(name, folded);
-        self.words.iter().all(|word| find(folded, word).is_some())
-            && (self.patterns.is_empty() || {
-                let name: Vec<char> = String::from_utf8_lossy(folded).chars().collect();
-                self.patterns.iter().all(|pattern| glob(pattern, &name))
-            })
+        self.words.iter().all(|word| find(folded, word).is_some()) && self.fits_patterns(folded)
     }
 
     /// The parts of `name` the words were found in, as byte ranges in order, to be marked.
     pub fn spots(&self, name: &str) -> Vec<Range<usize>> {
-        let (mut folded, mut from) = (Vec::new(), Vec::new());
-        for (at, c) in name.char_indices() {
-            fold_char(c, &mut folded);
-            from.resize(folded.len(), at..at + c.len_utf8());
+        let words: Vec<&[u8]> = self.words.iter().map(|word| &word[..]).collect();
+        spots(name, &words, false)
+    }
+
+    pub(super) fn words(&self) -> &[Vec<u8>] {
+        &self.words
+    }
+
+    pub(super) fn has_patterns(&self) -> bool {
+        !self.patterns.is_empty()
+    }
+
+    /// `name` is folded already.
+    pub(super) fn fits_patterns(&self, name: &[u8]) -> bool {
+        self.patterns.is_empty() || {
+            let name: Vec<char> = String::from_utf8_lossy(name).chars().collect();
+            self.patterns.iter().all(|pattern| glob(pattern, &name))
         }
-        let mut spots: Vec<Range<usize>> = self
-            .words
-            .iter()
-            .filter_map(|word| {
-                let at = find(&folded, word)?;
-                Some(from[at].start..from[at + word.len() - 1].end)
-            })
-            .collect();
-        spots.sort_by_key(|spot| spot.start);
-        spots.dedup_by(|next, spot| {
-            let touch = next.start <= spot.end;
-            if touch {
-                spot.end = spot.end.max(next.end);
-            }
-            touch
-        });
-        spots
     }
 }
 
-fn find(text: &[u8], word: &[u8]) -> Option<usize> {
-    let (&first, rest) = word.split_first()?;
-    let last = text.len().checked_sub(word.len())?;
-    (0..=last).find(|&at| text[at] == first && text[at + 1..].starts_with(rest))
+/// `text` folded, and for each byte of that the letter of `text` it comes from.
+pub(super) fn fold_with_places(text: &str) -> (Vec<u8>, Vec<Range<usize>>) {
+    let (mut folded, mut from) = (Vec::new(), Vec::new());
+    for (at, c) in text.char_indices() {
+        fold_char(c, &mut folded);
+        from.resize(folded.len(), at..at + c.len_utf8());
+    }
+    (folded, from)
+}
+
+/// Where the folded `words` stand in `text`: the first place of each, or all of them.
+pub(super) fn spots(text: &str, words: &[&[u8]], all: bool) -> Vec<Range<usize>> {
+    let (folded, from) = fold_with_places(text);
+    let mut spots = Vec::new();
+    for word in words {
+        let mut at = 0;
+        while let Some(found) = find(&folded[at..], word) {
+            let first = at + found;
+            at = first + word.len();
+            spots.push(from[first].start..from[at - 1].end);
+            if !all {
+                break;
+            }
+        }
+    }
+    join(&mut spots);
+    spots
+}
+
+/// In order, and those that touch as one.
+pub(super) fn join(spots: &mut Vec<Range<usize>>) {
+    spots.sort_by_key(|spot| spot.start);
+    spots.dedup_by(|next, spot| {
+        let touch = next.start <= spot.end;
+        if touch {
+            spot.end = spot.end.max(next.end);
+        }
+        touch
+    });
+}
+
+/// Where `word` first stands in `text`; nowhere if it is empty.
+pub(super) fn find(text: &[u8], word: &[u8]) -> Option<usize> {
+    if word.is_empty() {
+        return None;
+    }
+    // SAFETY: both are read within their lengths only, and the answer is null or inside `text`.
+    unsafe {
+        let at = libc::memmem(text.as_ptr().cast(), text.len(), word.as_ptr().cast(), word.len());
+        (!at.is_null()).then(|| at.cast::<u8>().offset_from(text.as_ptr()) as usize)
+    }
 }
 
 fn glob(pattern: &[char], name: &[char]) -> bool {
