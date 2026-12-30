@@ -3428,9 +3428,10 @@ pub(super) mod tests {
         app.open(&mut ui, home.join("box"));
         until(&mut ui, &mut app, |app| app.listing().len() == 0);
         press(&mut ui, &mut app, '1', true);
-        app.current = 0;
+        app.go_to_tab(0);
         app.titles(&mut ui);
         until(&mut ui, &mut app, |app| app.current == 0 && app.listing().len() == 3);
+        frames(&mut ui, &mut app);
         let onto = {
             let row = ui.screen().row_text(0);
             (row[..row.rfind("box").unwrap()].chars().count() as i32, 0)
