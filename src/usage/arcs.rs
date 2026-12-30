@@ -20,6 +20,8 @@ pub struct Piece {
     pub smaller: u32,
     /// It can be gone into, whether or not pieces of it are here.
     pub folder: bool,
+    /// How many folders lie in it, at any depth.
+    pub folders: u64,
     /// Why its size may not be all of it.
     pub note: Option<&'static str>,
 }
@@ -39,7 +41,8 @@ impl Piece {
         });
         let size = below.iter().map(|p| p.size).sum();
         let files = below.iter().map(|p| p.files).sum();
-        Self { name: name.into(), size, files, below, folder: true, ..Self::default() }
+        let folders = below.iter().map(|p| p.folders + u64::from(p.folder)).sum();
+        Self { name: name.into(), size, files, folders, below, folder: true, ..Self::default() }
     }
 
     /// The piece that `path` leads to, one index into [`below`](Self::below) a step.

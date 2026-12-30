@@ -16,7 +16,7 @@ const ZOOM: Duration = Duration::from_millis(220);
 /// To the sizes a count brought: as long as the view waits between two of them.
 pub(super) const GROW: Duration = Duration::from_millis(250);
 /// To what the pointer is on.
-pub(super) const LIGHT: Duration = Duration::from_millis(120);
+pub(super) const LIGHT: Duration = Duration::from_millis(150);
 
 /// A way through one layout: between all of it and what lies below one of its arcs.
 pub(super) struct Way {
@@ -202,8 +202,13 @@ fn between(from: &[Slice], to: &[Slice], part: f32) -> Option<Vec<Slice>> {
         }
         was.push(n);
     }
-    let shut =
-        |slice: &Slice, at: f64| Slice { from: at, to: at, grow: 0.0, edge: 0.0, ..slice.clone() };
+    let shut = |slice: &Slice, at: f64| Slice {
+        from: at,
+        to: at,
+        push: [0.0; 2],
+        raised: 0.0,
+        ..slice.clone()
+    };
     let mut out = Vec::with_capacity(to.len());
     for (m, new) in to.iter().enumerate() {
         let start = match was[m] {
@@ -251,7 +256,7 @@ mod tests {
     use super::*;
 
     fn slice(id: u64, from: f64, to: f64) -> Slice {
-        Slice { id, ring: 0, from, to, colour: [200, 100, 0], grow: 0.0, edge: 0.0 }
+        Slice { id, ring: 0, from, to, colour: [200, 100, 0], push: [0.0; 2], raised: 0.0 }
     }
 
     #[test]

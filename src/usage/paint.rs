@@ -4,14 +4,18 @@ use std::f64::consts::TAU;
 use std::sync::{Mutex, PoisonError};
 
 use super::arcs::{Arc, LEVELS};
+use super::ink::over;
 
 /// Pixels left open between two rings, and between two pieces of one.
 const RING_GAP: f64 = 2.0;
 const PIECE_GAP: f64 = 1.5;
-/// How far a piece that stands out reaches beyond its ring.
-pub const GROWN: f64 = 6.0;
-/// The width of the light line around it.
-const EDGE: f64 = 1.5;
+/// How far the shadow of a raised piece falls, and how far down it lies.
+const SHADOW: f64 = 12.0;
+const FALL: f64 = 4.0;
+/// What is left free around the rings for what stands out, in pixels.
+const ROOM: f64 = 16.0;
+/// The open middle's share of the radius: it has to hold five rows of text.
+const HOLLOW: f64 = 0.4;
 
 /// A piece of a ring as it is painted.
 #[derive(Clone, Debug, PartialEq)]
@@ -22,9 +26,10 @@ pub struct Slice {
     pub from: f64,
     pub to: f64,
     pub colour: [u8; 3],
-    /// How much of [`GROWN`] it reaches out, and how clear its edge is, from 0 to 1.
-    pub grow: f32,
-    pub edge: f32,
+    /// How many pixels its inner and outer edge lie beyond the ring's.
+    pub push: [f32; 2],
+    /// How far it is lifted off the rings, from 0 to 1; its shadow says so.
+    pub raised: f32,
 }
 
 impl Slice {
@@ -37,17 +42,17 @@ impl Slice {
             from: at(self.from, new.from),
             to: at(self.to, new.to),
             colour: [mix(0), mix(1), mix(2)],
-            grow: soft(self.grow, new.grow),
-            edge: soft(self.edge, new.edge),
+            push: [soft(self.push[0], new.push[0]), soft(self.push[1], new.push[1])],
+            raised: soft(self.raised, new.raised),
             ..new.clone()
         }
     }
 }
 
 /// The slice at `turn` in `ring`, of slices ordered ring by ring and clockwise.
-fn under(slices: &[Slice], ring: u32, turn: f64) -> Option<&Slice> {
-    let after = slices.partition_point(|s| (s.ring, s.from) <= (ring, turn));
-    let slice = &slices[after.checked_sub(1)?];
+fn under<S: std::borrow::Borrow<Slice>>(slices: &[S], ring: u32, turn: f64) -> Option<&Slice> {
+    let after = slices.partition_point(|s| (s.borrow().ring, s.borrow().from) <= (ring, turn));
+    let slice: &Slice = slices[after.checked_sub(1)?].borrow();
     (slice.ring == ring && turn < slice.to).then_some(slice)
 }
 
@@ -61,15 +66,22 @@ pub struct Dial {
     pub ring: f64,
     /// What the gaps between pieces are measured by: 1 but for a picture that is shown larger.
     pub scale: f64,
+    /// What is left free around the rings, for what stands out.
+    pub room: f64,
 }
 
 impl Dial {
     /// The largest dial that a picture of this size holds.
     pub fn fit(width: i32, height: i32) -> Self {
-        let outer = f64::from(width.min(height)) / 2.0 - GROWN - 1.0;
-        let middle = (outer * 0.28).max(0.0);
+        let outer = f64::from(width.min(height)) / 2.0 - ROOM - 1.0;
+        let middle = (outer * HOLLOW).max(0.0);
         let ring = (outer - middle) / f64::from(LEVELS);
-        Self { width, height, middle, ring, scale: 1.0 }
+        Self { width, height, middle, ring, scale: 1.0, room: ROOM }
+    }
+
+    /// The radius of the rings' outer edge.
+    pub fn outer(&self) -> f64 {
+        self.middle + self.ring * f64::from(LEVELS)
     }
 
     /// The ring and turn of a point of the picture; None in the middle and beyond the rings.
@@ -114,6 +126,7 @@ fn turn(dx: f64, dy: f64) -> f64 {
 pub fn paint(slices: &[Slice], dial: Dial, window: Window) -> Vec<u8> {
     let (width, height) = (dial.width.max(0) as usize, dial.height.max(0) as usize);
     let mut pixels = vec![0; width * height * 4];
+    let (raised, flat): (Vec<&Slice>, Vec<&Slice>) = slices.iter().partition(|s| s.raised > 0.01);
     let threads = std::thread::available_parallelism().map_or(1, |n| n.get().min(6));
     // many thin bands, so a thread with the empty top takes more of them
     let band = (height / (threads * 8)).max(8);
@@ -125,7 +138,7 @@ pub fn paint(slices: &[Slice], dial: Dial, window: Window) -> Vec<u8> {
                     let next = bands.lock().unwrap_or_else(PoisonError::into_inner).next();
                     let Some((n, rows)) = next else { break };
                     for (y, row) in rows.chunks_mut(width.max(1) * 4).enumerate() {
-                        paint_row(row, n * band + y, slices, dial, window);
+                        paint_row(row, n * band + y, (&flat, &raised), dial, window);
                     }
                 }
             });
@@ -134,8 +147,14 @@ pub fn paint(slices: &[Slice], dial: Dial, window: Window) -> Vec<u8> {
     pixels
 }
 
-fn paint_row(row: &mut [u8], y: usize, slices: &[Slice], dial: Dial, window: Window) {
-    let outer = dial.middle + dial.ring * f64::from(LEVELS) + GROWN * dial.scale;
+fn paint_row(
+    row: &mut [u8],
+    y: usize,
+    (flat, raised): (&[&Slice], &[&Slice]),
+    dial: Dial,
+    window: Window,
+) {
+    let outer = dial.outer() + dial.room * dial.scale;
     let open = (dial.middle - 1.0).max(0.0);
     let (cx, cy) = (f64::from(dial.width) / 2.0, f64::from(dial.height) / 2.0);
     let dy = y as f64 + 0.5 - cy;
@@ -154,39 +173,52 @@ fn paint_row(row: &mut [u8], y: usize, slices: &[Slice], dial: Dial, window: Win
             continue;
         }
         let radius = square.sqrt();
+        let at = turn(dx, dy);
+        let turned = window.from + at * wide;
         let ring =
             ((radius - dial.middle) / dial.ring + window.down).floor().max(window.down.floor());
-        let turn = window.from + turn(dx, dy) * wide;
-        // a grown piece of the ring inside lies over this one's start
-        let grown = under(slices, (ring - 1.0).max(0.0) as u32, turn)
-            .filter(|s| ring >= 1.0 && s.grow > 0.0)
-            .and_then(|s| covered(s, ring - 1.0, radius, turn, dial, window));
-        let own = under(slices, ring as u32, turn)
-            .and_then(|s| covered(s, ring, radius, turn, dial, window));
-        let Some((colour, alpha)) = grown.filter(|g| g.1 >= 128).or(own).or(grown) else {
+        if let Some((colour, solid)) =
+            under(flat, ring as u32, turned).and_then(|s| covered(s, radius, turned, dial, window))
+        {
+            over(pixel, colour, solid);
+        }
+        if raised.is_empty() {
             continue;
-        };
-        if alpha > 0 {
-            pixel[..3].copy_from_slice(&colour);
-            pixel[3] = alpha;
+        }
+        // the shadow is that of what lies a little higher up
+        let (above, up) = (dx.hypot(dy - FALL), turn(dx, dy - FALL));
+        let shade = (0..LEVELS).map(|k| shade(raised, k, above, up, dial)).fold(0.0, f64::max);
+        if shade > 0.0 {
+            over(pixel, [0, 0, 0], shade);
+        }
+        for k in 0..LEVELS {
+            if let Some((colour, solid)) =
+                under(raised, k, at).and_then(|s| covered(s, radius, at, dial, Window::WHOLE))
+            {
+                over(pixel, colour, solid);
+            }
         }
     }
 }
 
-/// The colour a slice of `ring` gives a pixel at `radius` and `turn`, and how solid.
+/// The inner and outer radius of a slice.
+fn edges(slice: &Slice, dial: Dial, down: f64) -> (f64, f64) {
+    let inner = dial.middle + (f64::from(slice.ring) - down) * dial.ring;
+    let [near, far] = slice.push.map(|p| f64::from(p) * dial.scale);
+    (inner + near, inner + dial.ring - RING_GAP * dial.scale + far)
+}
+
+/// The colour a slice gives a pixel at `radius` and `turn`, and how solid, from 0 to 1.
 fn covered(
     slice: &Slice,
-    ring: f64,
     radius: f64,
     turn: f64,
     dial: Dial,
     window: Window,
-) -> Option<([u8; 3], u8)> {
-    let inner = dial.middle + (ring - window.down) * dial.ring;
+) -> Option<([u8; 3], f64)> {
+    let (inner, ends) = edges(slice, dial, window.down);
     // a ring on its way into the middle ends at the middle's edge
     let begins = inner.max(dial.middle);
-    let ends =
-        inner + dial.ring - RING_GAP * dial.scale + f64::from(slice.grow) * GROWN * dial.scale;
     let across = (radius - begins + 0.5).clamp(0.0, 1.0) * (ends - radius + 0.5).clamp(0.0, 1.0);
     if across <= 0.0 {
         return None;
@@ -196,17 +228,24 @@ fn covered(
     let whole = (slice.to - slice.from) / wide > 0.999_999;
     let along =
         if whole { 1.0 } else { (from_edge - PIECE_GAP * dial.scale / 2.0 + 0.5).clamp(0.0, 1.0) };
-    let alpha = (across * along * 255.0).round() as u8;
-    let mut colour = slice.colour;
-    if slice.edge > 0.0 {
-        let mut near = (radius - begins).min(ends - radius);
-        if !whole {
-            near = near.min(from_edge - PIECE_GAP * dial.scale / 2.0);
-        }
-        let line = (EDGE * dial.scale - near + 0.5).clamp(0.0, 1.0) * f64::from(slice.edge) * 0.8;
-        colour = colour.map(|c| (f64::from(c) + (255.0 - f64::from(c)) * line).round() as u8);
-    }
-    Some((colour, alpha))
+    Some((slice.colour, across * along))
+}
+
+/// How dark the raised pieces of `ring` make a pixel that they don't cover.
+fn shade(raised: &[&Slice], ring: u32, radius: f64, turn: f64, dial: Dial) -> f64 {
+    let after = raised.partition_point(|s| (s.ring, s.from) <= (ring, turn));
+    let near = [after.checked_sub(1), Some(after)].into_iter().flatten();
+    near.filter_map(|n| raised.get(n))
+        .filter(|s| s.ring == ring)
+        .map(|s| {
+            let (inner, ends) = edges(s, dial, 0.0);
+            let across = (inner - radius).max(radius - ends).max(0.0);
+            let along = (s.from - turn).max(turn - s.to).max(0.0) * TAU * radius;
+            let away = across.hypot(along);
+            let fade = (1.0 - away / SHADOW).clamp(0.0, 1.0);
+            0.6 * fade * fade * f64::from(s.raised)
+        })
+        .fold(0.0, f64::max)
 }
 
 #[cfg(test)]
@@ -219,7 +258,15 @@ mod tests {
             .enumerate()
             .map(|(n, a)| {
                 let id = n as u64;
-                Slice { id, ring: a.ring, from: a.from, to: a.to, colour, grow: 0.0, edge: 0.0 }
+                Slice {
+                    id,
+                    ring: a.ring,
+                    from: a.from,
+                    to: a.to,
+                    colour,
+                    push: [0.0; 2],
+                    raised: 0.0,
+                }
             })
             .collect()
     }
@@ -258,26 +305,25 @@ mod tests {
     }
 
     #[test]
-    fn a_piece_that_stands_out_reaches_beyond_its_ring_with_a_light_edge() {
+    fn a_raised_piece_reaches_beyond_its_ring_and_casts_a_shadow() {
         let dial = Dial::fit(400, 400);
-        let slice = |grow, edge| Slice {
+        let slice = |push, raised| Slice {
             id: 0,
-            ring: 1,
+            ring: 3,
             from: 0.0,
             to: 1.0,
             colour: [10, 20, 30],
-            grow,
-            edge,
+            push: [0.0, push],
+            raised,
         };
-        let beyond = 200 - (dial.middle + 2.0 * dial.ring + 3.0) as usize;
-        let pixel = |slices: &[Slice]| {
+        let pixel = |slices: &[Slice], out: f64| {
             let pixels = paint(slices, dial, Window::WHOLE);
-            pixels[(beyond * 400 + 200) * 4..][..4].to_vec()
+            let y = 200 - (dial.outer() + out) as usize;
+            pixels[(y * 400 + 200) * 4..][..4].to_vec()
         };
-        assert_eq!(pixel(&[slice(0.0, 0.0)])[3], 0);
-        assert_eq!(pixel(&[slice(1.0, 0.0)]), [10, 20, 30, 255]);
-        let outermost = (beyond - 1) * 400 + 200;
-        let lit = paint(&[slice(1.0, 1.0)], dial, Window::WHOLE);
-        assert!(lit[outermost * 4] > 100, "the edge is where it now ends");
+        assert_eq!(pixel(&[slice(0.0, 0.0)], 4.0)[3], 0);
+        assert_eq!(pixel(&[slice(8.0, 1.0)], 3.0), [10, 20, 30, 255]);
+        let shadow = pixel(&[slice(8.0, 1.0)], 11.0);
+        assert!(shadow[3] > 0 && shadow[..3] == [0, 0, 0], "{shadow:?}");
     }
 }

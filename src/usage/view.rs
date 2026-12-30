@@ -8,13 +8,14 @@ use std::time::Instant;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Picture, View, Widget};
 use qxtui::render::{Anchor, TextStyle, width};
-use qxtui::terminal::pictures::{Colors, Format};
+use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::text::syntax::TokenKind;
 use qxtui::{Color, Point, Rect, Size};
 
 use super::arcs::{Arc, GATHERED, Piece, lay, under};
 use super::glide::{Change, GROW, LIGHT, Painter, Way};
+use super::middle::{self, around, fitted};
 use super::paint::{Dial, Slice};
 use super::treemap::squarify;
 
@@ -66,8 +67,17 @@ pub struct UsageView {
     slots: HashMap<u64, usize>,
     /// When news of the count was last taken.
     told: Option<Instant>,
-    /// The cell of the view the pointer is on.
-    pointer: Option<Point>,
+    /// The size of what is pointed at, in large figures.
+    large: Option<Large>,
+}
+
+/// The large figures as they were last made, and what from: their words, where the rings'
+/// centre was and the colour.
+struct Large {
+    of: (String, Dial, Size, [u8; 3]),
+    /// In cells from the rings' top left corner.
+    area: Rect,
+    picture: Picture,
 }
 
 /// How many of the largest have a hue of their own.
@@ -117,7 +127,8 @@ impl UsageView {
         let (way, version, left, chosen, pointed) = Default::default();
         let follow = false;
         let (places, blocks, pictures, rings, wanted) = Default::default();
-        let (rows, unfolded, slots, told, pointer) = Default::default();
+        let (rows, unfolded, slots, told) = Default::default();
+        let large = Default::default();
         Self {
             source,
             way,
@@ -138,7 +149,7 @@ impl UsageView {
             unfolded,
             slots,
             told,
-            pointer,
+            large,
         }
         .listed()
     }
@@ -318,54 +329,36 @@ impl UsageView {
 
     /// The pieces to paint, with the one `lit` leads to standing out and the way to it lit.
     fn slices(&self, colours: &Colours, lit: &[u32]) -> Vec<Slice> {
-        let white = Color::rgb(255, 255, 255);
         // what has no arc of its own lies among the smaller ones beside it
         let hidden = !self.arcs.iter().any(|a| a.path == lit);
         self.arcs
             .iter()
             .map(|arc| {
-                let mut piece = &self.middle;
-                let mut id = DefaultHasher::new();
-                let mut top = None;
-                for &n in &arc.path {
-                    let below = piece.below.get(n as usize);
-                    below.map_or(u64::MAX, |p| p.key).hash(&mut id);
-                    n.eq(&GATHERED).hash(&mut id);
-                    let Some(below) = below else { break };
-                    top.get_or_insert(below.key);
-                    piece = below;
-                }
-                let slot = top.and_then(|key| self.slots.get(&key)).copied();
-                let mut colour = match slot {
-                    Some(slot) if arc.smaller == 0 => hue(&colours.hues, slot, colours.dull),
-                    _ if arc.smaller > 0 => colours.dull.mix(colours.ground, 0.35),
-                    _ => colours.dull,
-                };
-                colour = colour.mix(colours.ground, 0.13 * arc.ring as f32);
-                if arc.path.last().is_some_and(|n| n % 2 == 1) && arc.ring > 0 {
-                    colour = colour.mix(colours.ground, 0.18);
-                }
                 let parent = arc.path.len() - 1;
                 let holds = hidden
                     && arc.smaller > 0
                     && lit.len() == arc.path.len()
                     && lit[..parent] == arc.path[..parent];
                 let chosen = !lit.is_empty() && (arc.path == lit || holds);
+                let inside = !lit.is_empty() && arc.path.starts_with(lit);
+                let way = lit.starts_with(&arc.path);
+                let mut colour = self.shade(colours, arc);
+                let (mut push, mut raised) = ([0.0, 0.0], 0.0);
                 if chosen {
-                    colour = colour.mix(white, 0.25);
-                } else if lit.starts_with(&arc.path) {
-                    colour = colour.mix(white, 0.12);
-                } else if !lit.is_empty() && !arc.path.starts_with(lit) {
-                    colour = colour.mix(colours.ground, 0.38);
+                    colour = fuller(colour, 0.22);
+                    (push, raised) = ([13.0, 13.0], 1.0);
+                } else if !lit.is_empty() && !way && !inside {
+                    // what lies in it stays clear
+                    colour = colour.mix(colours.ground, 0.3);
                 }
                 Slice {
-                    id: id.finish(),
+                    id: self.identity(&arc.path),
                     ring: arc.ring,
                     from: arc.from,
                     to: arc.to,
                     colour: [colour.r(), colour.g(), colour.b()],
-                    grow: f32::from(u8::from(chosen)),
-                    edge: f32::from(u8::from(chosen)),
+                    push,
+                    raised,
                 }
             })
             .collect()
@@ -381,6 +374,49 @@ impl UsageView {
     fn lit(&self) -> Vec<u32> {
         let pointed = self.pointed.clone().filter(|p| !p.is_empty());
         pointed.or_else(|| self.chosen.clone()).unwrap_or_default()
+    }
+
+    /// The same for the same piece, whatever its place.
+    fn identity(&self, path: &[u32]) -> u64 {
+        let mut piece = &self.middle;
+        let mut id = DefaultHasher::new();
+        for &n in path {
+            let below = piece.below.get(n as usize);
+            below.map_or(u64::MAX, |p| p.key).hash(&mut id);
+            n.eq(&GATHERED).hash(&mut id);
+            let Some(below) = below else { break };
+            piece = below;
+        }
+        id.finish()
+    }
+
+    /// The colour an arc has at rest.
+    fn shade(&self, colours: &Colours, arc: &Arc) -> Color {
+        let top = arc.path.first().and_then(|&n| self.middle.below.get(n as usize));
+        let slot = top.and_then(|p| self.slots.get(&p.key)).copied();
+        let mut colour = match slot {
+            Some(slot) if arc.smaller == 0 => hue(&colours.hues, slot, colours.dull),
+            _ if arc.smaller > 0 => colours.dull.mix(colours.ground, 0.35),
+            _ => colours.dull,
+        };
+        colour = colour.mix(colours.ground, 0.13 * arc.ring as f32);
+        if arc.path.last().is_some_and(|n| n % 2 == 1) && arc.ring > 0 {
+            colour = colour.mix(colours.ground, 0.18);
+        }
+        colour
+    }
+
+    /// The names from the root down to `lit`.
+    fn path_text(&self, lit: &[u32]) -> String {
+        let mut names = vec![self.root.clone()];
+        names.extend(self.way.iter().map(|(_, name)| name.clone()));
+        let mut piece = &self.middle;
+        for &n in lit {
+            let Some(below) = piece.below.get(n as usize) else { break };
+            names.push(below.name.clone());
+            piece = below;
+        }
+        names.join("/")
     }
 
     /// The list's row of the piece the keys are on, or of the folder it is in.
@@ -430,15 +466,16 @@ impl UsageView {
         }
         if let Some(a) = self.arcs.iter().find(|a| a.smaller > 0 && a.path == lit) {
             let name = format!("{} smaller", a.smaller);
-            return Some(About { name, size: a.size, files: a.files, note: None });
+            return Some(About { name, size: a.size, files: a.files, folders: 0, note: None });
         }
         if lit == [GATHERED] {
             let (count, size, files) = self.folded();
             let name = format!("{count} more");
-            return Some(About { name, size, files, note: None });
+            return Some(About { name, size, files, folders: 0, note: None });
         }
         let p = self.middle.get(lit)?;
-        Some(About { name: p.name.clone(), size: p.size, files: p.files, note: p.note })
+        let name = p.name.clone();
+        Some(About { name, size: p.size, files: p.files, folders: p.folders, note: p.note })
     }
 
     fn clicked<A: App>(&mut self, cx: &mut Cx<'_, A, UsageEvent>, path: &[u32]) -> bool {
@@ -471,9 +508,14 @@ impl UsageView {
             let (ring, turn) = dial.at(x, y)?;
             return under(&self.arcs, ring, turn).map(|n| self.arcs[n].path.clone());
         }
-        let sizes: Vec<u64> = self.middle.below.iter().map(|p| p.size).collect();
-        let tiles = squarify(&sizes, chart);
-        tiles.iter().position(|t| t.contains(at.x, at.y)).map(|n| vec![n as u32])
+        let inside = |&(n, tile): &(usize, Rect)| {
+            let below = inner(&self.middle.below[n], tile);
+            let small = below.iter().find(|(_, r)| r.contains(at.x, at.y));
+            let path = [Some(n), small.map(|&(m, _)| m)];
+            path.into_iter().flatten().map(|n| n as u32).collect()
+        };
+        let tiles = tiles(&self.middle, chart);
+        tiles.iter().find(|(_, t)| t.contains(at.x, at.y)).map(inside)
     }
 
     fn on_switch<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
@@ -499,14 +541,17 @@ impl UsageView {
 
     fn places(&self, size: Size, cell: Size, pictures: bool) -> Places {
         let body = Rect::new(2, 2, size.w - 4, size.h - 4);
+        // an odd number of rows puts the rings' centre half way down a row, so that the
+        // middle's lines, the large one two rows high, are whole rows
+        let high = if pictures { body.h - (body.h + 1) % 2 } else { body.h };
         let wide = if pictures {
             // as wide as it is tall, in pixels
-            (body.h * cell.h / cell.w.max(1)).min(body.w * 55 / 100)
+            (high * cell.h / cell.w.max(1)).min(body.w * 55 / 100)
         } else {
             body.w * 55 / 100
         };
         let chart = if body.w >= 60 {
-            Rect::new(body.x, body.y, wide, body.h)
+            Rect::new(body.x, body.y, wide, high)
         } else {
             Rect::new(body.x, body.y, 0, 0)
         };
@@ -526,7 +571,16 @@ struct About {
     name: String,
     size: u64,
     files: u64,
+    folders: u64,
     note: Option<&'static str>,
+}
+
+/// Lighter and richer, the hue kept.
+fn fuller(colour: Color, more: f32) -> Color {
+    let channels = [colour.r(), colour.g(), colour.b()].map(f32::from);
+    let grey = channels.iter().sum::<f32>() / 3.0;
+    let [r, g, b] = channels.map(|c| grey + (c - grey) * (1.0 + 2.5 * more) + 255.0 * more * 0.6);
+    Color::rgb(r.clamp(0.0, 255.0) as u8, g.clamp(0.0, 255.0) as u8, b.clamp(0.0, 255.0) as u8)
 }
 
 fn share_text(share: f64) -> String {
@@ -541,6 +595,16 @@ fn files_text(files: u64) -> String {
     format!("{} {}", count_text(files), if files == 1 { "file" } else { "files" })
 }
 
+/// The files, and the folders when there are any.
+fn holds_text(about: &About) -> String {
+    let files = files_text(about.files);
+    match about.folders {
+        0 => files,
+        1 => format!("{files} · 1 folder"),
+        n => format!("{files} · {} folders", count_text(n)),
+    }
+}
+
 /// Puts the pieces of `new` where `old` had them; what it did not have comes after.
 fn keep_order(new: &mut Piece, old: &Piece) {
     let was: HashMap<u64, usize> = old.below.iter().enumerate().map(|(n, p)| (p.key, n)).collect();
@@ -553,18 +617,26 @@ fn keep_order(new: &mut Piece, old: &Piece) {
     }
 }
 
+/// The blocks of what lies in `middle`, each with the room it has.
+fn tiles(middle: &Piece, chart: Rect) -> Vec<(usize, Rect)> {
+    let sizes: Vec<u64> = middle.below.iter().map(|p| p.size).collect();
+    let tiles = squarify(&sizes, chart).into_iter().enumerate();
+    // a column of the ground between two tiles
+    tiles
+        .map(|(n, t)| (n, Rect::new(t.x, t.y, t.w - 1, t.h)))
+        .filter(|(_, t)| t.w > 0 && t.h > 0)
+        .collect()
+}
+
+/// The blocks within the block of `piece`, under its name and size.
+fn inner(piece: &Piece, tile: Rect) -> Vec<(usize, Rect)> {
+    let inside = Rect::new(tile.x + 1, tile.y + 3, tile.w - 1, tile.h - 3);
+    if inside.w >= 10 && inside.h >= 3 { tiles(piece, inside) } else { Vec::new() }
+}
+
 /// Where "rings  blocks" stands in the title row.
 fn switch_at(size: Size) -> Rect {
     Rect::new(size.w - 15, 0, 13, 1)
-}
-
-/// The cells of the chart that the middle's two lines may touch: the picture is left out there.
-fn hole(chart: Rect, wide: i32) -> Rect {
-    let x = f64::from(chart.x) + f64::from(chart.w - wide) / 2.0;
-    let y = f64::from(chart.y) + f64::from(chart.h) / 2.0 - 1.0;
-    let (left, top) = (x.floor() as i32, y.floor() as i32);
-    let right = (x + f64::from(wide)).ceil() as i32;
-    Rect::new(left, top, right - left, (y + 2.0).ceil() as i32 - top)
 }
 
 /// One of the middle's lines, centred on the circle to less than a cell; `row` counts from
@@ -690,11 +762,24 @@ impl<A: App> Widget<A> for UsageView {
             self.rings = None;
             return;
         }
-        let dial = Dial::fit(chart.w * cell.w, chart.h * cell.h);
         let theme = cx.ui.theme();
         let (hues, ground, dull) = (palette(theme), ground(theme.panel_bg), theme.dim.to_rgb());
+        let strong = theme.title.to_rgb();
         let colours = Colours { hues, ground, dull };
+        let dial = Dial::fit(chart.w * cell.w, chart.h * cell.h);
         let lit = self.lit();
+        // the size of what is pointed at, in figures of its own
+        let about = self.pointed.as_ref().filter(|p| !p.is_empty()).and_then(|p| self.about(p));
+        let ink = [strong.r(), strong.g(), strong.b()];
+        let of = about.map(|a| (size_text(a.size), dial, cell, ink));
+        if self.large.as_ref().map(|l| &l.of) != of.as_ref() {
+            self.large = of.and_then(|of| {
+                let centre = (f64::from(dial.width) / 2.0, f64::from(dial.height) / 2.0);
+                let large = middle::large(&of.0, ink, centre, cell, dial.middle)?;
+                let still = Still::pixels(large.size, Format::Rgba, large.pixels);
+                Some(Large { of, area: large.area, picture: cx.ui.picture(still) })
+            });
+        }
         let way = self.wanted.take();
         let of = (self.version, lit.clone(), dial, colours.clone());
         if way.is_none() && self.rings.as_ref().is_some_and(|r| r.of == of) {
@@ -755,43 +840,75 @@ impl<A: App> Widget<A> for UsageView {
         let about = self.about(&lit);
         match &self.rings {
             Some(rings) if chart.w > 0 => {
-                let wide = ((rings.dial().middle * 1.7) as i32 / self.places.cell.w).max(4);
-                let hole = hole(chart, wide);
-                let below = hole.y + hole.h;
-                let after = hole.x + hole.w;
-                for clip in [
-                    Rect::new(chart.x, chart.y, chart.w, hole.y - chart.y),
-                    Rect::new(chart.x, below, chart.w, chart.y + chart.h - below),
-                    Rect::new(chart.x, hole.y, hole.x - chart.x, hole.h),
-                    Rect::new(after, hole.y, chart.x + chart.w - after, hole.h),
-                ] {
+                let dial = rings.dial();
+                let cell = self.places.cell;
+                let told = about.as_ref().filter(|_| self.pointed.is_some());
+                // five lines where the middle has room for them, else two as at rest
+                let all = told.filter(|_| dial.middle >= 2.5 * f64::from(cell.h));
+                let room = |row| middle::room(dial.middle, cell, row);
+                let line = |canvas: &mut Canvas<'_>, row: f64, words: &str, style| {
+                    let words = fitted(words, room(row));
+                    label(canvas, chart, row as f32, &words, room(row), style);
+                };
+                let large = self.large.as_ref().filter(|_| all.is_some());
+                let mut lines = Vec::new();
+                match all {
+                    Some(a) => {
+                        lines.push((middle::NAME, a.name.clone(), strong(title)));
+                        if large.is_none() {
+                            lines.push((middle::NAME + 1.0, size_text(a.size), strong(text)));
+                        }
+                        let share = share_text(a.size as f64 / total);
+                        lines.push((middle::SHARE, share, plain(text)));
+                        let row = middle::FILES + middle::SETTLE;
+                        lines.push((row, files_text(a.files), plain(dim)));
+                    }
+                    None => {
+                        let (name, bytes) =
+                            told.map_or((&middle.name, middle.size), |a| (&a.name, a.size));
+                        lines.push((-1.0, name.clone(), plain(dim)));
+                        lines.push((middle::SETTLE, size_text(bytes), strong(text)));
+                    }
+                }
+                // the picture is left out under each line, and under nothing more
+                let centre = |from: i32, length: i32| f64::from(from) + f64::from(length) / 2.0;
+                let (x, y) = (centre(chart.x, chart.w), centre(chart.y, chart.h));
+                let mut holes: Vec<Rect> = lines
+                    .iter()
+                    .map(|(row, words, _)| {
+                        let half = f64::from(columns(&fitted(words, room(*row)))) / 2.0;
+                        let (left, top) = ((x - half).floor() as i32, (y + row).floor() as i32);
+                        let (right, end) = ((x + half).ceil(), (y + row + 1.0).ceil());
+                        Rect::new(left, top, right as i32 - left, end as i32 - top)
+                    })
+                    .collect();
+                let figures = large.map(|large| {
+                    let area = large.area;
+                    Rect::new(chart.x + area.x, chart.y + area.y, area.w, area.h)
+                });
+                holes.extend(figures);
+                for clip in around(chart, &holes) {
                     canvas.picture(chart, rings.video.id(), clip, panel);
                 }
-                // the middle tells of what is pointed at
-                let (name, bytes) = match &about {
-                    Some(a) if self.pointed.is_some() => (&a.name, a.size),
-                    _ => (&middle.name, middle.size),
-                };
-                label(canvas, chart, -1.0, name, wide, plain(dim));
-                label(canvas, chart, 0.0, &size_text(bytes), wide, strong(text));
+                if let (Some(large), Some(area)) = (large, figures) {
+                    canvas.picture(area, large.picture.id(), area, panel);
+                }
+                for (row, words, style) in &lines {
+                    line(canvas, *row, words, *style);
+                }
             }
             _ => {
-                let sizes: Vec<u64> = middle.below.iter().map(|p| p.size).collect();
-                for (n, tile) in squarify(&sizes, chart).into_iter().enumerate() {
+                let white = Color::rgb(255, 255, 255);
+                for (n, tile) in tiles(middle, chart) {
                     let piece = &middle.below[n];
                     let here = lit.first() == Some(&(n as u32));
                     let slot = self.slots.get(&piece.key).copied();
                     let hue = slot.map_or(dull, |slot| hue(&hues, slot, dull));
                     let fill = match () {
-                        () if here => hue.mix(Color::rgb(255, 255, 255), 0.25),
-                        () if !lit.is_empty() => hue.mix(ground, 0.38),
+                        () if here && lit.len() == 1 => fuller(hue, 0.22),
+                        () if !here && !lit.is_empty() => hue.mix(ground, 0.38),
                         () => hue,
                     };
-                    // a column of the ground between two tiles
-                    let tile = Rect::new(tile.x, tile.y, tile.w - 1, tile.h);
-                    if tile.w <= 0 || tile.h <= 0 {
-                        continue;
-                    }
                     canvas.fill_rect(tile, fill);
                     let ink = canvas.ink_on(fill);
                     let on = |bold| TextStyle { fg: ink, bg: fill, bold };
@@ -807,27 +924,24 @@ impl<A: App> Widget<A> for UsageView {
                             on(false),
                         );
                     }
-                    let inside = Rect::new(tile.x + 1, tile.y + 3, tile.w - 1, tile.h - 3);
-                    if inside.w >= 10 && inside.h >= 3 {
-                        let sizes: Vec<u64> = piece.below.iter().map(|p| p.size).collect();
-                        for (m, small) in squarify(&sizes, inside).into_iter().enumerate() {
-                            let small = Rect::new(small.x, small.y, small.w - 1, small.h);
-                            if small.w <= 0 || small.h <= 0 {
-                                continue;
-                            }
-                            let shade = fill.mix(ground, if m % 2 == 0 { 0.35 } else { 0.55 });
-                            canvas.fill_rect(small, shade);
-                            if small.w >= 6 {
-                                let style =
-                                    TextStyle { fg: canvas.ink_on(shade), bg: shade, bold: false };
-                                canvas.text_fit(
-                                    small.x + 1,
-                                    small.y,
-                                    small.w - 2,
-                                    &piece.below[m].name,
-                                    style,
-                                );
-                            }
+                    for (m, small) in inner(piece, tile) {
+                        let pointed = here && lit.get(1) == Some(&(m as u32));
+                        let shade = fill.mix(ground, if m % 2 == 0 { 0.35 } else { 0.55 });
+                        let shade = match () {
+                            () if pointed => fuller(hue, 0.22).mix(white, 0.1),
+                            () => shade,
+                        };
+                        canvas.fill_rect(small, shade);
+                        if small.w >= 6 {
+                            let style =
+                                TextStyle { fg: canvas.ink_on(shade), bg: shade, bold: false };
+                            canvas.text_fit(
+                                small.x + 1,
+                                small.y,
+                                small.w - 2,
+                                &piece.below[m].name,
+                                style,
+                            );
                         }
                     }
                 }
@@ -906,28 +1020,19 @@ impl<A: App> Widget<A> for UsageView {
             used = columns(&line) + 2;
             canvas.text_fit(2, size.h - 1, size.w - 4, &line, plain(text));
         }
-        // a card at the pointer
-        if let (Some(a), Some(at)) = (&about, self.pointer)
-            && self.pointed.is_some()
-            && chart.contains(at.x, at.y)
+        // without pictures the details have a place of their own, off the blocks
+        let under = list.y + (self.rows.len() as i32).min(list.h) + 1;
+        let room = list.y + list.h - under;
+        if self.rings.is_none()
+            && room >= 4
+            && let Some(a) = &about
         {
-            let mut lines = vec![
-                a.name.clone(),
-                format!("{}  ·  {}", size_text(a.size), share_text(a.size as f64 / total)),
-                files_text(a.files),
-            ];
-            lines.extend(a.note.map(str::to_owned));
-            let wide = lines.iter().map(|l| columns(l)).max().unwrap_or(0).min(40) + 2;
-            let high = lines.len() as i32;
-            let x = if at.x + 2 + wide <= size.w { at.x + 2 } else { (at.x - wide - 1).max(0) };
-            let y = if at.y + 1 + high < size.h { at.y + 1 } else { (at.y - high).max(0) };
-            let back = ground.mix(Color::rgb(255, 255, 255), 0.14);
-            canvas.fill_rect(Rect::new(x, y, wide, high), back);
-            for (n, line) in lines.iter().enumerate() {
-                let style =
-                    TextStyle { fg: if n == 0 { title } else { text }, bg: back, bold: n == 0 };
-                canvas.text_fit(x + 1, y + n as i32, wide - 2, line, style);
-            }
+            let share = a.size as f64 / total;
+            canvas.text_fit(list.x, under, list.w, &a.name, strong(title));
+            let size = format!("{}  ·  {}", size_text(a.size), share_text(share));
+            canvas.text_fit(list.x, under + 1, list.w, &size, plain(text));
+            canvas.text_fit(list.x, under + 2, list.w, &holds_text(a), plain(text));
+            canvas.text_fit(list.x, under + 3, list.w, &self.path_text(&lit), plain(dim));
         }
         let keys = if self.pictures {
             "Enter in · Backspace out · t rings or blocks"
@@ -990,11 +1095,8 @@ impl<A: App> Widget<A> for UsageView {
         let pointed = self.pointer(cx, event);
         match event.kind {
             MouseKind::Motion => {
-                let rect = cx.ui.rect();
-                let at = Some(Point::new(event.x - rect.x, event.y - rect.y));
-                // the card goes with the pointer
-                if pointed != self.pointed || (pointed.is_some() && at != self.pointer) {
-                    (self.pointed, self.pointer) = (pointed, at);
+                if pointed != self.pointed {
+                    self.pointed = pointed;
                     cx.ui.repaint();
                 }
             }
@@ -1055,7 +1157,6 @@ impl<A: App> Widget<A> for UsageView {
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, UsageEvent>, _to: qxtui::core::WidgetId) {
         if self.pointed.take().is_some() {
-            self.pointer = None;
             cx.ui.repaint();
         }
     }
@@ -1103,9 +1204,6 @@ mod tests {
                 assert!(off(cells.x, cells.w, chart.x, chart.w) <= 0.5, "{name} {chart:?}");
                 // two lines, the upper one a row above the middle
                 assert!(off(cells.y, 2, chart.y, chart.h) <= 0.5, "{name} {chart:?}");
-                let hole = hole(chart, 12);
-                assert!(hole.x <= cells.x && cells.x + cells.w <= hole.x + hole.w);
-                assert!(hole.y <= cells.y && cells.y < hole.y + hole.h);
             }
         }
     }

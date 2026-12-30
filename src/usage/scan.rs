@@ -103,6 +103,7 @@ impl Scan {
             name: folder.name.to_string_lossy().into_owned(),
             size: if self.by_length { folder.size.bytes } else { folder.size.disk },
             files: folder.size.files,
+            folders: folder.size.folders.saturating_sub(1),
             note,
             folder: true,
             ..Piece::default()
