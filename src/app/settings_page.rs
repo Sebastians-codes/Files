@@ -5,7 +5,7 @@ use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
 use super::{Files, Msg, Shows, format};
-use crate::settings::{OPTIONS, Preview, Values};
+use crate::settings::{self, NOT_YET, OPTIONS, Preview, Values};
 
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)
@@ -20,7 +20,8 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
             move |on| Msg::Set(at, if on { "on" } else { "off" }.to_owned()),
         ),
         Values::Choice(choices) => {
-            let (words, said): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
+            let works = |one: &(&str, &str)| !NOT_YET.contains(&(option.name, Some(one.0)));
+            let (words, said): (Vec<_>, Vec<_>) = choices.into_iter().filter(works).unzip();
             let get = words.clone();
             Setting::choice(
                 option.title,
@@ -44,7 +45,9 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
 impl Files {
     pub fn open_settings(&mut self, ui: &mut Ui<Self>) {
         let mut sections: Vec<(&str, Vec<Setting<Files>>)> = Vec::new();
-        for (at, option) in OPTIONS.iter().enumerate() {
+        let works =
+            |option: &(usize, &settings::Setting)| !NOT_YET.contains(&(option.1.name, None));
+        for (at, option) in OPTIONS.iter().enumerate().filter(works) {
             let item = row(self, at);
             match sections.last_mut() {
                 Some((group, items)) if *group == option.group => items.push(item),

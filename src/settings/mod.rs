@@ -293,6 +293,30 @@ macro_rules! setting {
     };
 }
 
+/// Settings, and values of one, that nothing obeys yet: the page leaves them out, so that nobody
+/// turns a switch without effect. The file takes them all the same.
+pub const NOT_YET: &[(&str, Option<&str>)] = &[
+    ("view", Some("compact")),
+    ("view", Some("gallery")),
+    ("view", Some("columns")),
+    ("view", Some("tree")),
+    ("rows", None),
+    ("cursor-details", None),
+    ("git", None),
+    ("grid-for-pictures", None),
+    ("group", None),
+    ("endings", None),
+    ("columns", None),
+    ("open", None),
+    ("middle-click", None),
+    ("drag", None),
+    ("split", None),
+    ("follow-links", None),
+    ("keys", None),
+    ("preview", Some("below")),
+    ("start", Some("last")),
+];
+
 pub const OPTIONS: &[Setting] = &[
     setting!(choice "Views", "view", "View", view: View),
     setting!(choice "Views", "grid-size", "Size in the grid", grid_size: GridSize),

@@ -99,7 +99,15 @@ pub fn paint(
         let cursor = at == listing.cursor;
         let lit = lit(cx.app, &entry, at);
         let hovered = hover == Some(at);
-        let (fg, bg) = row_colors(canvas, lit);
+        let (fg, mut bg) = row_colors(canvas, lit);
+        // with shapes a row is marked by its frame and bar, which would cut into the picture
+        if canvas.has_shapes() {
+            let base = match theme.panel_bg.is_rgb() {
+                true => theme.panel_bg,
+                false => theme.overlay_ground(),
+            };
+            bg = base.mix(theme.accent, if lit { 0.22 } else { 0.1 });
+        }
         let marked = lit || cursor || hovered;
         if marked {
             // the ground says it: a row's bar at the left would cut into the picture

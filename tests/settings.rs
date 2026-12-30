@@ -40,6 +40,16 @@ fn every_setting_takes_each_of_its_values_and_gives_it_back() {
 }
 
 #[test]
+fn what_is_left_off_the_page_is_there() {
+    for &(name, value) in files::settings::NOT_YET {
+        let setting = OPTIONS.iter().find(|setting| setting.name == name).expect(name);
+        if let Some(value) = value {
+            assert!((setting.set)(&mut Settings::default(), value), "{name} {value}");
+        }
+    }
+}
+
+#[test]
 fn wrong_lines_are_said_and_stop_nothing() {
     let at = folder("wrong");
     let text = "view = grid\nwobble = 1\nrows = huge\nnonsense\n# view = tree\nkey.rename = f9\n";
