@@ -5,9 +5,11 @@
 
 mod file;
 mod folders;
+mod tabs;
 
 pub use file::Loaded;
 pub use folders::{FolderView, Folders};
+pub use tabs::{KeptTab, Tabs};
 
 use std::collections::BTreeMap;
 
@@ -121,6 +123,7 @@ choice!(Opens {
     Tab = "tab" "In a new tab",
 });
 choice!(Start {
+    Here = "here" "Where it is started",
     Home = "home" "Home",
     Last = "last" "The last tabs",
     Folder = "folder" "A folder",
@@ -197,6 +200,7 @@ pub struct Settings {
     pub ask_trash: bool,
     pub drag: Drag,
     pub split: bool,
+    /// A link to a folder opens the folder it leads to, not one of the link's own name.
     pub follow_links: bool,
     pub keys: Keys,
     pub folder_views: bool,
@@ -240,7 +244,7 @@ impl Default for Settings {
             ask_trash: false,
             drag: Drag::default(),
             split: false,
-            follow_links: true,
+            follow_links: false,
             keys: Keys::default(),
             folder_views: true,
             bound: BTreeMap::new(),
@@ -358,14 +362,14 @@ pub const OPTIONS: &[Setting] = &[
     },
     setting!(choice "Views", "folder-pictures", "Pictures in folders", folder_pictures: FolderPictures),
     setting!(switch "Views", "git", "Git state", git),
-    setting!(switch "Views", "grid-for-pictures", "Grid for folders of pictures", grid_for_pictures),
+    setting!(switch "Views", "grid-for-pictures", "Grid for folders of pictures, whatever the view", grid_for_pictures),
     setting!(switch "Views", "folder-views", "Each folder keeps its own view", folder_views),
     setting!(choice "List", "sort", "Sort by", sort: Sort),
     setting!(switch "List", "descending", "Sort backwards", descending),
     setting!(switch "List", "folders-first", "Folders first", folders_first),
     setting!(choice "List", "group", "Groups", group: Group),
     setting!(switch "List", "hidden", "Hidden files", hidden),
-    setting!(switch "List", "endings", "Endings of names", endings),
+    setting!(switch "List", "endings", "Endings of names (.jpg, .pdf)", endings),
     setting!(choice "List", "sizes", "Sizes", sizes: Sizes),
     setting!(choice "List", "dates", "Dates", dates: Dates),
     Setting {
@@ -382,7 +386,7 @@ pub const OPTIONS: &[Setting] = &[
     setting!(choice "Behaviour", "backspace", "Backspace", backspace: Backspace),
     setting!(choice "Behaviour", "middle-click", "Middle click", middle: Middle),
     setting!(choice "Behaviour", "folders", "Open folders", opens: Opens),
-    setting!(choice "Behaviour", "start", "Start with", start: Start),
+    setting!(choice "Behaviour", "start", "Start in", start: Start),
     Setting {
         name: "start-folder",
         group: "Behaviour",
@@ -394,6 +398,6 @@ pub const OPTIONS: &[Setting] = &[
     setting!(switch "Behaviour", "ask-trash", "Ask before moving to the trash", ask_trash),
     setting!(choice "Behaviour", "drag", "Dragging", drag: Drag),
     setting!(switch "Behaviour", "split", "Two folders side by side", split),
-    setting!(switch "Behaviour", "follow-links", "Follow links to folders", follow_links),
+    setting!(switch "Behaviour", "follow-links", "Links to folders open where they lead", follow_links),
     setting!(choice "Behaviour", "keys", "Keys", keys: Keys),
 ];

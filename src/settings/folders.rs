@@ -85,6 +85,11 @@ impl Folders {
         }
     }
 
+    /// Whether `path` is looked at in a way of its own.
+    pub fn has(&self, path: &Path, settings: &Settings) -> bool {
+        settings.folder_views && self.own.iter().any(|(of, _)| of == path)
+    }
+
     /// `path` is looked at like this from now: for itself, or for all where they share one.
     /// True when `settings` changed.
     pub fn set(&mut self, path: &Path, view: FolderView, settings: &mut Settings) -> bool {
@@ -134,7 +139,7 @@ fn entry(line: &[u8]) -> Option<(PathBuf, FolderView)> {
 }
 
 /// A name may hold a line break, which would end the line.
-fn escape(path: &[u8], out: &mut Vec<u8>) {
+pub(super) fn escape(path: &[u8], out: &mut Vec<u8>) {
     for &byte in path {
         match byte {
             b'\\' => out.extend_from_slice(b"\\\\"),
@@ -144,7 +149,7 @@ fn escape(path: &[u8], out: &mut Vec<u8>) {
     }
 }
 
-fn unescape(text: &[u8]) -> Vec<u8> {
+pub(super) fn unescape(text: &[u8]) -> Vec<u8> {
     let mut bytes = text.iter().copied();
     let mut out = Vec::with_capacity(text.len());
     while let Some(byte) = bytes.next() {
