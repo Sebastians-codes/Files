@@ -11,7 +11,9 @@ use qxtui::core::Cancel;
 use qxtui::text::markdown::Document;
 use qxtui::text::syntax::Language;
 
+use super::book;
 use super::contents::Contents;
+use super::doc::{Doc, Source};
 use super::kind::{self, Format, HEAD, Kind};
 use super::pdf::{self, Paper};
 use super::prose;
@@ -39,6 +41,13 @@ pub enum Body {
         whole: bool,
     },
     Prose(Document),
+    /// A book or a web page, as much of it as its first screen needs; the latter has the file's
+    /// own text too.
+    Book {
+        source: Arc<Source>,
+        doc: Doc,
+        code: Option<(Arc<Text>, Option<Arc<Language>>)>,
+    },
     /// What a decoder has to open, and the small picture there is of it already.
     Media {
         format: Format,
@@ -93,7 +102,27 @@ pub fn look(
     facts.kind = Kind::of(&facts.mime, &bytes);
     let body = match facts.kind {
         Kind::Empty => Body::Nothing("Empty"),
-        Kind::Text | Kind::Markdown | Kind::Html => {
+        Kind::Html => {
+            let source = Source::open(path, false)?;
+            let doc = source.read(0, true, cancel)?;
+            facts.content = Some(doc.title.clone()).filter(|t| !t.is_empty()).into_iter().collect();
+            file.take((FIRST - HEAD) as u64).read_to_end(&mut bytes)?;
+            let text = Text::read(bytes);
+            let language = kind::language(path.file_name().unwrap_or_default(), text.line(0));
+            Body::Book { source: Arc::new(source), doc, code: Some((Arc::new(text), language)) }
+        }
+        Kind::Epub => {
+            let source = Source::open(path, true)?;
+            let at = book::kept(&thumbs.shelf(), path).map_or(0, |place| place.chapter);
+            let doc = source.read(at, false, cancel)?;
+            if let Source::Book(package) = &source {
+                let chapters = counted(package.spine.len(), "chapter");
+                let about = [package.title.clone(), package.author.clone(), chapters];
+                facts.content = about.into_iter().filter(|one| !one.is_empty()).collect();
+            }
+            Body::Book { source: Arc::new(source), doc, code: None }
+        }
+        Kind::Text | Kind::Markdown => {
             file.take((FIRST - HEAD) as u64).read_to_end(&mut bytes)?;
             let whole = bytes.len() < FIRST || about.len() <= FIRST as u64;
             if !whole && let Some(end) = bytes.iter().rposition(|&byte| byte == b'\n') {
@@ -127,7 +156,7 @@ pub fn look(
             let contents = Contents::new(chapters);
             Body::Paper { paper, contents, unread, small: small(path, thumbs) }
         }
-        Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => Body::Nothing("No preview"),
+        Kind::Archive | Kind::Font | Kind::Binary => Body::Nothing("No preview"),
     };
     Ok(Looked { facts, body })
 }

@@ -87,9 +87,19 @@ impl Thumbs {
         Self { folder: cache.join("thumbnails").into(), turns: Arc::new(turns) }
     }
 
+    /// Where the places are kept that books and web pages were left at.
+    pub fn shelf(&self) -> PathBuf {
+        self.folder.with_file_name("files").join("reading")
+    }
+
     /// How many pictures are made at a time at most, whoever asks.
     pub fn at_once(&self) -> usize {
         self.turns.all
+    }
+
+    /// A turn at making a picture, to be kept while one is made; none when given up meanwhile.
+    pub fn turn(&self, cancel: &Cancel) -> Option<impl Sized + '_> {
+        self.turns.take(1, cancel).ok()
     }
 
     /// The picture of `file` if there is one that is not older than it, of `edge` or larger.
