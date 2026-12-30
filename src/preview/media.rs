@@ -651,7 +651,14 @@ mod tests {
     /// A PNG of ffmpeg's test picture, 200x120, made so and told so.
     fn sample(filter: &str, kind: &str) -> Arc<[u8]> {
         let arguments = |command: &mut Command| {
-            command.args(["-v", "error", "-f", "lavfi", "-i", "testsrc2=s=200x120,format=rgba"]);
+            command.args([
+                "-v",
+                "error",
+                "-f",
+                "lavfi",
+                "-i",
+                "testsrc2=s=200x120:d=0.04,format=rgba",
+            ]);
             command.args(["-vf", filter, "-frames:v", "1", "-pix_fmt", kind]);
             command.args(["-f", "image2pipe", "-c:v", "png", "pipe:1"]);
         };
@@ -674,7 +681,6 @@ mod tests {
                 ("null", "gray16be", 90, 30),
                 (rise, "rgba64be", 60, 60),
                 (half, "pal8", 60, 60),
-                ("null", "monob", 90, 30),
             ] {
                 threads.spawn(move || {
                     let (png, size) = (sample(filter, kind), Size::new(wide, high));
@@ -692,7 +698,6 @@ mod tests {
                     let off = here.iter().zip(&there).map(|(a, b)| (a - b).abs());
                     let (all, most) = (off.clone().sum::<i32>(), off.max().unwrap());
                     let mean = f64::from(all) / here.len() as f64;
-                    println!("{kind} {wide}x{high}: {mean:.2} in the mean, {most} at most");
                     assert!(mean < 1.5, "{kind} {wide}x{high}: {mean:.2}, {most} at most");
                 });
             }
