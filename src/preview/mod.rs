@@ -7,11 +7,15 @@
 
 mod alone;
 pub mod code;
+mod find;
+mod header;
 pub mod kind;
 mod load;
 pub mod media;
+pub mod play;
 mod prose;
 pub mod scroll;
+mod stage;
 pub mod text;
 pub mod thumbs;
 pub mod tool;

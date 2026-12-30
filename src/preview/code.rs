@@ -37,6 +37,8 @@ pub struct Code {
     syntax: SyntaxLines,
     /// Whether the lines have their numbers beside them.
     pub numbers: bool,
+    /// Whether the text is all there is; otherwise [`Code::grow`] is to come.
+    pub whole: bool,
     wrap: bool,
     rows: Rows,
     /// The first column shown.
@@ -59,6 +61,7 @@ impl Code {
             syntax: SyntaxLines::new(language, text.len()),
             text,
             numbers: true,
+            whole: true,
             wrap: false,
             rows: Rows::default(),
             left: 0,
@@ -71,8 +74,13 @@ impl Code {
         }
     }
 
-    /// The same text with more after it: what is shown and selected stays.
+    /// The text as it is by now, with more after it or changed: the lines shown stay. What is
+    /// selected and found stays only when it is still where it was.
     pub fn grow(&mut self, text: Arc<Text>) {
+        if !text.all().as_bytes().starts_with(self.text.all().as_bytes()) {
+            (self.selection, self.selecting) = (None, false);
+            self.matches.clear();
+        }
         let language = self.syntax.language().cloned();
         self.syntax = SyntaxLines::new(language, text.len());
         self.text = text;
@@ -332,10 +340,12 @@ impl Code {
         Some(out.into())
     }
 
-    /// Marks what was found, in the text's order, and goes to the first from here on.
+    /// Marks what was found, in the text's order, and goes to the first from here on: from the
+    /// match before, so that a word typed further doesn't jump away.
     pub fn set_matches(&mut self, matches: Vec<Match>) {
-        let top = self.top();
-        self.match_at = matches.partition_point(|m| m.line < top);
+        let from = self.matches.get(self.match_at);
+        let from = from.map_or((self.top(), 0), |m| (m.line, m.bytes.start));
+        self.match_at = matches.partition_point(|m| (m.line, m.bytes.start) < from);
         self.matches = matches;
         if self.match_at == self.matches.len() {
             self.match_at = 0;
@@ -374,6 +384,16 @@ impl Code {
             row += breaks.partition_point(|&start| start <= found.bytes.start) as i32;
         }
         self.rows.reveal(row);
+    }
+}
+
+/// What stands for a control character.
+fn sign_of(control: char) -> char {
+    match control {
+        '\0'..=' ' => char::from_u32(0x2400 + u32::from(control)).unwrap_or('␦'),
+        '\x7f' => '␡',
+        // those above ASCII have no signs of their own
+        _ => '␦',
     }
 }
 
@@ -488,12 +508,13 @@ impl Row<'_> {
             while tokens.get(token).is_some_and(|t| t.start + t.len <= cluster.from) {
                 token += 1;
             }
-            let here = marks.matches.iter().position(|m| m.bytes.contains(&cluster.from));
+            let here = marks.matches.partition_point(|m| m.bytes.end <= cluster.from);
+            let found = marks.matches.get(here).is_some_and(|m| m.bytes.start <= cluster.from);
             let text = &self.line[cluster.from..cluster.to];
             let look = Look {
                 token: tokens.get(token).filter(|t| t.start <= cluster.from).map(|_| token),
                 selected: marks.selected.contains(&cluster.from),
-                found: here.map(|at| marks.current == Some(at)),
+                found: found.then_some(marks.current == Some(here)),
                 control: text != "\t" && text.starts_with(char::is_control),
             };
             let single = look.control || text == "\t";
@@ -508,8 +529,7 @@ impl Row<'_> {
                         if text == "\t" {
                             sign.extend(std::iter::repeat_n(' ', cluster.width as usize));
                         } else {
-                            let c = text.bytes().next().unwrap_or(0);
-                            sign.push(char::from_u32(0x2400 + u32::from(c)).unwrap_or(' '));
+                            sign.extend(text.chars().next().map(sign_of));
                         }
                         let style = self.style(canvas, look, tokens).0;
                         canvas.text(x + cluster.column - self.left, y, &sign, style);
@@ -554,17 +574,30 @@ impl Row<'_> {
         let filled = |by: Color| TextStyle { fg: canvas.ink_on(by), bg: by, ..plain };
         let tinted = |by: Color, amount| TextStyle { bg: self.bg.mix(by, amount), ..plain };
         let style = match look {
-            Look { found: Some(true), .. } => filled(theme.warning),
+            Look { found: Some(true), .. } => marked(canvas, plain, true).0,
             Look { selected: true, .. } if mixes => tinted(theme.accent, 0.3),
             Look { selected: true, .. } => filled(theme.accent),
-            Look { found: Some(false), .. } if mixes => tinted(theme.warning, 0.3),
             Look { found: Some(false), .. } => {
-                return (plain, extra.with(Style::UNDERLINE));
+                let (style, line) = marked(canvas, plain, false);
+                return (style, extra.with(line));
             }
             Look { control: true, .. } => TextStyle { fg: theme.get(ThemeRole::Faint), ..plain },
             _ => plain,
         };
         (style, extra)
+    }
+}
+
+/// How a place that was found looks, in a text that looks like `plain` there; the `current` one
+/// stands out most.
+pub fn marked(canvas: &Canvas<'_>, plain: TextStyle, current: bool) -> (TextStyle, Style) {
+    let mark = canvas.theme().warning;
+    if current {
+        (TextStyle { fg: canvas.ink_on(mark), bg: mark, ..plain }, Style::NONE)
+    } else if plain.bg.is_rgb() && mark.is_rgb() {
+        (TextStyle { bg: plain.bg.mix(mark, 0.3), ..plain }, Style::NONE)
+    } else {
+        (plain, Style::UNDERLINE)
     }
 }
 

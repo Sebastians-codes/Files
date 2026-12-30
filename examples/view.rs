@@ -1,19 +1,11 @@
 //! Shows the files it is given, one at a time: the preview on its own.
 
 use std::path::{Path, PathBuf};
-use std::process::Command;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
+use files::desktop::Dirs;
+use files::desktop::mime::MimeDb;
 use files::preview::{Thumbs, view};
-
-/// `file` stands in for the desktop's own table of types, and takes markdown for plain text.
-fn mime(path: &Path) -> String {
-    if path.extension().is_some_and(|end| end == "md") {
-        return "text/markdown".to_owned();
-    }
-    let said = Command::new("file").args(["--brief", "--mime-type", "--"]).arg(path).output();
-    said.map_or_else(|_| String::new(), |s| String::from_utf8_lossy(&s.stdout).trim().to_owned())
-}
 
 fn main() -> std::io::Result<()> {
     let mut arguments = std::env::args_os().skip(1).map(PathBuf::from);
@@ -22,5 +14,7 @@ fn main() -> std::io::Result<()> {
         return Ok(());
     };
     let paths = arguments.map(std::path::absolute).collect::<Result<_, _>>()?;
-    view(paths, Arc::new(mime), Thumbs::new(&cache))
+    // read by the first job that asks, so that the window doesn't wait for it
+    let types = LazyLock::new(|| MimeDb::load(&Dirs::from_env(|name| std::env::var_os(name))));
+    view(paths, Arc::new(move |path: &Path| types.of(path)), Thumbs::new(&cache))
 }

@@ -122,6 +122,19 @@ fn what_failed_is_not_tried_again_until_the_file_changes() {
 }
 
 #[test]
+fn what_only_came_between_is_tried_again() {
+    let folder = Folder::new();
+    let (thumbs, file) = (folder.thumbs(), folder.picture("good.png", 40, 40));
+    let (name, about) = (Name::of(&file).unwrap(), fs::metadata(&file).unwrap());
+    let slow = Err(Failed::Hindered("ffmpeg took too long".into()));
+    let said = thumbs.take_in(&file, &name, &about, Edge::Normal, slow);
+    assert!(matches!(said, Err(Failed::Hindered(_))));
+    assert!(!thumbs.has_failed(&name, about.mtime()));
+    let made = thumbs.get(&file, "image/png", Edge::Normal, &Cancel::default());
+    assert_eq!(made.unwrap().size, Size::new(40, 40));
+}
+
+#[test]
 fn given_up_leaves_no_trace() {
     let folder = Folder::new();
     let (thumbs, file) = (folder.thumbs(), folder.picture("a.png", 300, 300));

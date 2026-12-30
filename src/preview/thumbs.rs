@@ -4,7 +4,7 @@
 mod md5;
 mod png;
 
-use std::fs::{self, DirBuilder, File, OpenOptions};
+use std::fs::{self, DirBuilder, File, Metadata, OpenOptions};
 use std::io::{Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt};
@@ -124,6 +124,18 @@ impl Thumbs {
             let _turn = self.turns.take(cancel)?;
             make(file, kind, edge, cancel)
         };
+        self.take_in(file, &name, &about, edge, made)
+    }
+
+    /// Keeps what was made of a file, or that nothing can be.
+    fn take_in(
+        &self,
+        file: &Path,
+        name: &Name,
+        about: &Metadata,
+        edge: Edge,
+        made: Result<Vec<u8>, Failed>,
+    ) -> Result<Thumb, Failed> {
         let keeps = !file.starts_with(&*self.folder);
         let marks = [
             ("Thumb::URI", name.uri.clone()),
@@ -137,13 +149,13 @@ impl Thumbs {
                     .ok_or_else(|| Failed::Because("it can't be read".into()))?;
                 if keeps {
                     // one that can't be kept is still shown
-                    _ = self.keep(&self.folder.join(edge.folder()), &name, &png);
+                    _ = self.keep(&self.folder.join(edge.folder()), name, &png);
                 }
                 Thumb::new(png).ok_or_else(|| Failed::Because("it can't be read".into()))
             }
             Err(Failed::Because(why)) => {
                 if keeps && let Some(png) = png::marked(png::DOT, &marks) {
-                    _ = self.keep(&self.failures(), &name, &png);
+                    _ = self.keep(&self.failures(), name, &png);
                 }
                 Err(Failed::Because(why))
             }

@@ -19,8 +19,10 @@ pub enum Failed {
     Missing(&'static str),
     /// Nobody wants it any more.
     Cancelled,
-    /// What is wrong, to be read by a person.
+    /// What is wrong with the file, to be read by a person.
     Because(String),
+    /// What came between, which says nothing of the file: it may go well another time.
+    Hindered(String),
 }
 
 impl fmt::Display for Failed {
@@ -28,14 +30,14 @@ impl fmt::Display for Failed {
         match self {
             Failed::Missing(program) => write!(f, "{program} isn't installed"),
             Failed::Cancelled => f.write_str("given up"),
-            Failed::Because(why) => f.write_str(why),
+            Failed::Because(why) | Failed::Hindered(why) => f.write_str(why),
         }
     }
 }
 
 impl From<io::Error> for Failed {
     fn from(error: io::Error) -> Self {
-        Failed::Because(error.to_string())
+        Failed::Hindered(error.to_string())
     }
 }
 
@@ -101,7 +103,7 @@ fn run(
     command.stdin(stdin).stdout(Stdio::piped()).stderr(Stdio::null());
     let child = command.spawn().map_err(|error| match error.kind() {
         io::ErrorKind::NotFound => Failed::Missing(program),
-        _ => Failed::Because(format!("{program}: {error}")),
+        _ => Failed::Hindered(format!("{program}: {error}")),
     })?;
     let mut running = Running(child);
     if let (Some(input), Some(mut into)) = (input, running.0.stdin.take()) {
@@ -118,12 +120,12 @@ fn run(
             return Err(Failed::Cancelled);
         }
         if Instant::now() > until {
-            return Err(Failed::Because(format!("{program} took too long")));
+            return Err(Failed::Hindered(format!("{program} took too long")));
         }
         match poll(&mut [PollFd::new(&out, PollFlags::IN)], Some(&wait)) {
             Ok(0) | Err(rustix::io::Errno::INTR) => continue,
             Ok(_) => {}
-            Err(error) => return Err(Failed::Because(error.to_string())),
+            Err(error) => return Err(io::Error::from(error).into()),
         }
         match out.read(&mut piece)? {
             0 => break,
@@ -134,10 +136,10 @@ fn run(
         }
     }
     let status = running.0.wait()?;
-    if status.success() {
-        Ok(read)
-    } else {
-        Err(Failed::Because(format!("{program} couldn't read it")))
+    match status.code() {
+        Some(0) => Ok(read),
+        Some(_) => Err(Failed::Because(format!("{program} couldn't read it"))),
+        None => Err(Failed::Hindered(format!("{program} was ended"))),
     }
 }
 
@@ -161,13 +163,16 @@ mod tests {
         assert_eq!(none, Err(Failed::Missing("files-no-such-program")));
         let wrong = sh("printf half; exit 3", Limits::default(), &Cancel::default());
         assert_eq!(wrong, Err(Failed::Because("sh couldn't read it".into())));
+        // by the user or by a system without memory: the file may be a good one
+        let ended = sh("printf half; kill -9 $$", Limits::default(), &Cancel::default());
+        assert_eq!(ended, Err(Failed::Hindered("sh was ended".into())));
     }
 
     #[test]
     fn ends_what_runs_too_long_or_writes_too_much() {
         let started = Instant::now();
         let short = Limits { time: Duration::from_millis(60), ..Limits::default() };
-        assert!(matches!(sh("exec sleep 30", short, &Cancel::default()), Err(Failed::Because(_))));
+        assert!(matches!(sh("exec sleep 30", short, &Cancel::default()), Err(Failed::Hindered(_))));
         let small = Limits { bytes: 1000, ..Limits::default() };
         assert!(matches!(sh("exec yes", small, &Cancel::default()), Err(Failed::Because(_))));
         assert!(started.elapsed() < Duration::from_secs(10));

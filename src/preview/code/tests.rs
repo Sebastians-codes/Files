@@ -78,6 +78,30 @@ fn the_same_line_stays_when_the_width_changes() {
 fn characters_that_would_do_something_are_shown_as_signs() {
     let mut code = plain("a\u{1b}[31mb\u{7}");
     assert_eq!(shown(&mut code, 20, 1), [" a␛[31mb␇"]);
+    // the last of ASCII, and those between it and the letters of Latin-1
+    let mut code = plain("a\0b\u{7f}c\u{80}d\u{85}e\u{9f}f\u{a0}g");
+    assert_eq!(shown(&mut code, 20, 1), [" a␀b␡c␦d␦e␦f\u{a0}g"]);
+}
+
+#[test]
+fn a_selection_stays_only_in_a_text_that_begins_the_same() {
+    let mut code = plain("éa\néb\n");
+    painted(&mut code, 30, 4);
+    let origin = Point::new(0, 0);
+    let select = |code: &mut Code| {
+        code.mouse(&mouse(MouseKind::Press, 2, 0), origin, 0);
+        code.mouse(&mouse(MouseKind::Motion, 2, 1), origin, 0);
+        code.mouse(&mouse(MouseKind::Release, 2, 1), origin, 0);
+        code.set_matches(find(code.text(), "b", 9, || false));
+    };
+    select(&mut code);
+    code.grow(Arc::new(Text::new("éa\néb\nand more".into())));
+    assert_eq!(code.selected_text().as_deref(), Some("a\né"));
+    assert_eq!(code.matches(), (1, 1));
+    // read as another encoding the same lines have other letters
+    code.grow(Arc::new(Text::new("Ã©a\nÃ©b\nand ü".into())));
+    assert_eq!((code.selected_text(), code.matches()), (None, (0, 0)));
+    painted(&mut code, 30, 4);
 }
 
 #[test]
