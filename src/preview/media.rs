@@ -10,6 +10,7 @@ use std::process::Command;
 use qxtui::Size;
 use qxtui::core::Cancel;
 
+use super::header;
 use super::kind::Format;
 use super::tool::{self, Failed, Limits};
 
@@ -37,6 +38,15 @@ fn demuxer(format: Format) -> &'static str {
         Format::Wav => "wav",
         Format::Ogg => "ogg",
         Format::Aac => "aac",
+    }
+}
+
+/// Has a photo read at a half, a quarter or an eighth of its size, as long as that is not less than
+/// `least`: most of the work of reading a JPEG is left out then.
+fn lighter(command: &mut Command, format: Format, look: &Look, least: (f64, f64)) {
+    let times = (look.width / least.0).min(look.height / least.1);
+    if format == Format::Jpeg && times >= 2.0 {
+        command.args(["-lowres", &(times.log2() as u32).min(3).to_string()]);
     }
 }
 
@@ -78,6 +88,13 @@ fn ratio(text: &str, between: char) -> Option<f64> {
 }
 
 pub fn probe(path: &Path, format: Format, cancel: &Cancel) -> Result<Info, Failed> {
+    match header::look(path, format) {
+        Some(look) => Ok(Info { picture: Some(look), ..Info::default() }),
+        None => ask_ffprobe(path, format, cancel),
+    }
+}
+
+pub(super) fn ask_ffprobe(path: &Path, format: Format, cancel: &Cancel) -> Result<Info, Failed> {
     let entries = "stream=codec_type,width,height,sample_aspect_ratio,avg_frame_rate,\
                    codec_name,sample_rate,channels,bits_per_raw_sample,bits_per_sample\
                    :stream_disposition=attached_pic:stream_side_data=rotation\
@@ -243,6 +260,7 @@ pub fn fit(look: &Look, room: Size, cell: Size, limit: Option<Size>) -> Fit {
 pub(super) fn decoder(
     format: Format,
     path: &Path,
+    look: Option<&Look>,
     fit: Fit,
     from: f64,
     rate: Option<f64>,
@@ -257,6 +275,10 @@ pub(super) fn decoder(
     if format == Format::Gif && rate.is_some() {
         // as often as the file says, mostly for ever
         command.args(["-ignore_loop", "0"]);
+    }
+    if let Some(look) = look {
+        let least = (f64::from(fit.image.w), f64::from(fit.image.h));
+        lighter(&mut command, format, look, least);
     }
     input(&mut command, format, path);
     let steady = rate.map_or_else(String::new, |rate| format!("fps={rate:.4}:start_time=0,"));
@@ -299,11 +321,16 @@ pub fn small(
     let filter = format!(
         "scale='min(iw,{side})':'min(ih,{side})':force_original_aspect_ratio=decrease,format=rgba"
     );
+    let look = header::look(path, format);
     let shot = |from: Option<&str>| {
         let arguments = |command: &mut Command| {
             command.args(["-nostdin", "-v", "error"]);
             if let Some(from) = from {
                 command.args(["-ss", from]);
+            }
+            if let Some(look) = &look {
+                let shrink = (f64::from(side) / look.width.max(look.height)).min(1.0);
+                lighter(command, format, look, (look.width * shrink, look.height * shrink));
             }
             input(command, format, path);
             command.args(["-map", "0:v:0", "-vf", &filter, "-frames:v", "1"]);
@@ -326,12 +353,14 @@ pub fn small(
 pub fn still(
     path: &Path,
     format: Format,
+    look: &Look,
     fit: Fit,
     at: f64,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, Failed> {
     let bytes = fit.pixels.w as usize * fit.pixels.h as usize * 4;
-    let command = |command: &mut Command| *command = decoder(format, path, fit, at, None);
+    let command =
+        |command: &mut Command| *command = decoder(format, path, Some(look), fit, at, None);
     let mut pixels = tool::output("ffmpeg", command, Limits::default(), cancel)?;
     if pixels.len() < bytes {
         return Err(Failed::Because(UNREADABLE.into()));

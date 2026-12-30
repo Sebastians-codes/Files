@@ -745,7 +745,7 @@ fn open(
     let fit = fitted(&look, room.cells, room.cell, None);
     // many a video begins in black
     let later = look.rate.is_some() && info.length.is_some_and(|length| length > 6.0);
-    let pixels = media::still(path, format, fit, if later { 3.0 } else { 0.0 }, cancel)?;
+    let pixels = media::still(path, format, &look, fit, if later { 3.0 } else { 0.0 }, cancel)?;
     Ok(Opened { info, still: Some((fit, pixels)) })
 }
 

@@ -528,7 +528,7 @@ impl Run {
         from: f64,
         mut first: impl FnMut(),
     ) -> Result<u32, Failed> {
-        let command = media::decoder(source.format, &source.path, fit, from, Some(rate));
+        let command = media::decoder(source.format, &source.path, None, fit, from, Some(rate));
         let mut out = self.decode(VIDEO, leg.number, command)?;
         let stride = fit.pixels.w as usize * 4;
         let mut next = vec![0; stride * fit.pixels.h as usize];

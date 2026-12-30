@@ -8,6 +8,7 @@
 mod alone;
 pub mod code;
 mod find;
+mod header;
 pub mod kind;
 mod load;
 pub mod media;
