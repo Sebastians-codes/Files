@@ -1,10 +1,11 @@
 //! Opening a file: in the viewer where the preview can show its kind, else with the program the
-//! desktop has for it.
+//! desktop has for it. A file the viewer shows can be handed to that program from there.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use qxtui::Point;
 use qxtui::core::{Id, Ui};
 
 use super::{Files, Msg};
@@ -59,6 +60,20 @@ pub fn with(dirs: &desktop::Dirs, id: &str, paths: Vec<PathBuf>) -> Result<(), S
     Ok(())
 }
 
+/// The desktop's program for a file: its id and its name.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Program {
+    id: String,
+    pub name: String,
+}
+
+fn program_for(dirs: &desktop::Dirs, path: &Path) -> Option<Program> {
+    let types = MimeDb::load(dirs);
+    let programs = Apps::load(dirs);
+    let program = *programs.for_mime(&types, &types.of(path)).first()?;
+    Some(Program { id: program.id.clone(), name: program.name.clone() })
+}
+
 /// What the viewer goes through from the file it is opened on.
 #[derive(Debug, Default, PartialEq)]
 pub struct Way {
@@ -78,6 +93,8 @@ pub struct Open {
     ids: Vec<read::Id>,
     /// The file that goes to the desktop's program if it can't be read after all.
     hands_on: Option<PathBuf>,
+    /// The desktop's program for the file on the screen.
+    program: Option<Program>,
 }
 
 fn is_media(category: Category) -> bool {
@@ -85,13 +102,15 @@ fn is_media(category: Category) -> bool {
 }
 
 /// Those of `shown` that are looked at together with `path`: the marked ones if there are
-/// several, else pictures, videos and songs with their like, and other files with other files.
-/// The ends of names tell, for opening every file of a large folder would take long.
+/// several, else pictures, videos and songs with their like, and what is read with what is read.
+/// The ends of names tell, for opening every file of a large folder would take long: only where
+/// a name says nothing does `is_read` look into the file.
 fn way(
     path: PathBuf,
     is_media_itself: bool,
     shown: Option<&Shown>,
     marked: &HashSet<read::Id>,
+    is_read: impl Fn(&Path) -> bool,
 ) -> Way {
     let alone = |path| Way { paths: vec![path], has_strip: true, ..Way::default() };
     let Some(shown) = shown else { return alone(path) };
@@ -103,7 +122,10 @@ fn way(
     let with = |entry: &Entry<'_>| match category(entry) {
         Category::Folder => is_folder && !several,
         _ if several => marked.contains(&entry.id),
-        other => !is_folder && is_media(other) == is_media_itself,
+        other if is_folder || is_media(other) != is_media_itself => false,
+        Category::Archive | Category::Broken | Category::Special => false,
+        Category::File if !is_media_itself => is_read(&shown.path_of(entry)),
+        _ => true,
     };
     let mut way = Way { has_strip: is_media_itself || several, ..Way::default() };
     for entry in shown.iter() {
@@ -143,9 +165,12 @@ impl Files {
         let marked = listing.map(|listing| listing.picked().clone()).unwrap_or_default();
         std::thread::spawn(move || {
             let kind = here.then(|| preview::kind_of(&path, &types)).flatten();
-            let is_shown = kind.is_some_and(|kind| kind.has_view());
-            if is_shown || !hands_on {
-                let way = way(path, is_shown, shown.as_ref(), &marked);
+            if kind.is_some_and(|kind| kind.has_view()) || !hands_on {
+                let is_read = |path: &Path| {
+                    preview::kind_of(path, &types).is_some_and(|kind| kind.has_view())
+                };
+                let is_media = kind.is_some_and(|kind| kind.is_media());
+                let way = way(path, is_media, shown.as_ref(), &marked, is_read);
                 sender.post(Msg::View(Way { hands_on, ..way }));
             } else if let Err(error) = start(&dirs, path) {
                 sender.post(Msg::Say(error));
@@ -170,9 +195,61 @@ impl Files {
         let hands_on = way.paths.get(way.at).filter(|_| way.hands_on).cloned();
         let mut viewer = Viewer::new(preview, way.paths, way.at);
         viewer.has_strip = way.has_strip;
+        let path = viewer.path().to_owned();
         let viewer = ui.open(viewer);
         ui.on(viewer, |event| Some(Msg::Viewed(event)));
-        self.open = Some(Open { viewer, ids: way.ids, hands_on });
+        self.open = Some(Open { viewer, ids: way.ids, hands_on, program: None });
+        self.seek_program(ui, path);
+    }
+
+    fn seek_program(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
+        if self.in_archive() {
+            return;
+        }
+        std::thread::spawn(move || {
+            let program = program_for(&dirs, &path);
+            sender.post(Msg::ViewedProgram(path, program));
+        });
+    }
+
+    /// The program of the file the viewer asked about, if it still shows that one.
+    pub fn viewed_program(&mut self, ui: &mut Ui<Self>, path: &Path, program: Option<Program>) {
+        let Some(open) = &mut self.open else { return };
+        let viewer = open.viewer;
+        if ui.get(viewer).is_none_or(|viewer| viewer.path() != path) {
+            return;
+        }
+        let name = program.as_ref().map(|program| program.name.clone());
+        open.program = program;
+        ui.with(self, viewer, |viewer, cx| viewer.set_program(cx, name));
+    }
+
+    /// The menu of a row. Where Enter shows the file in the viewer, the menu also has the
+    /// desktop's program for it, which takes a look into the file first.
+    pub fn row_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
+        let file = self.here().filter(|(_, is_folder)| !is_folder);
+        let file = file.filter(|_| self.settings.files == OpenFiles::Here && !self.in_archive());
+        let Some((path, _)) = file.filter(|_| self.tab().shelf.is_none()) else {
+            return self.menu(ui, at, true, None);
+        };
+        let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
+        let types = self.types.clone();
+        std::thread::spawn(move || {
+            let is_viewed = preview::kind_of(&path, &types).is_some_and(|kind| kind.has_view());
+            let program = is_viewed.then(|| program_for(&dirs, &path)).flatten();
+            sender.post(Msg::RowMenu(at, path, program));
+        });
+    }
+
+    /// Opens what is marked, or the file under the cursor, with a program.
+    pub fn open_in(&mut self, ui: &mut Ui<Self>, program: Program, paths: Vec<PathBuf>) {
+        let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
+        std::thread::spawn(move || {
+            if let Err(error) = with(&dirs, &program.id, paths) {
+                sender.post(Msg::Say(error));
+            }
+        });
     }
 
     pub fn viewed(&mut self, ui: &mut Ui<Self>, event: ViewerEvent) {
@@ -180,10 +257,24 @@ impl Files {
         match event {
             ViewerEvent::Went(at) => {
                 open.hands_on = None;
+                open.program = None;
+                let viewer = open.viewer;
                 let id = open.ids.get(at).copied();
                 let shown = self.listing().shown.as_ref();
                 if let Some(row) = id.and_then(|id| shown?.row_of(id)) {
                     self.listing_mut().point(row);
+                }
+                if let Some(path) = ui.get(viewer).map(|viewer| viewer.path().to_owned()) {
+                    ui.with(self, viewer, |viewer, cx| viewer.set_program(cx, None));
+                    self.seek_program(ui, path);
+                }
+            }
+            ViewerEvent::Elsewhere => {
+                let (viewer, program) = (open.viewer, open.program.take());
+                let path = ui.get(viewer).map(|viewer| viewer.path().to_owned());
+                if let Some((program, path)) = program.zip(path) {
+                    ui.close(viewer);
+                    self.open_in(ui, program, vec![path]);
                 }
             }
             ViewerEvent::Unreadable => {
@@ -308,7 +399,7 @@ mod tests {
 
         let row = place_of(&ui, "a.png");
         click(&mut ui, &mut app, row, 2);
-        ui.frame(&mut app, &mut Vec::new());
+        says(&mut ui, &mut app, "Open with…");
         let (x, y) = place_of(&ui, "Open with…");
         click(&mut ui, &mut app, (x, y - 1), 0);
         until(&mut ui, &mut app, |app| app.open.is_some());
@@ -334,6 +425,102 @@ mod tests {
         key(&mut ui, &mut app, Key::Escape);
         until(&mut ui, &mut app, |app| app.open.is_none());
         assert_eq!(here(&app), "a.png");
+    }
+
+    #[test]
+    fn what_is_read_opens_among_what_is_read_and_up_and_down_stay_in_it() {
+        let files: [(&str, &[u8]); 6] = [
+            ("a.txt", b"first words"),
+            ("b.png", DOT),
+            ("c", b""),
+            ("d.zip", b"PK\x03\x04 and more"),
+            ("e.bin", b"\0\x01\x02"),
+            ("f.md", b"# Heading"),
+        ];
+        let (mut ui, mut app, _) = among("open-read", &files, "a.txt");
+        key(&mut ui, &mut app, Key::Enter);
+        says(&mut ui, &mut app, "first words");
+        // `note` is the folder's own, `c` is empty, and neither name says what it is
+        assert_eq!(way_of(&ui, &app), ["a.txt", "c", "f.md", "note"]);
+        for stays in [Key::Down, Key::Up] {
+            key(&mut ui, &mut app, stays);
+        }
+        wheel(&mut ui, &mut app);
+        assert_eq!(here(&app), "a.txt");
+        key(&mut ui, &mut app, Key::Right);
+        ui.frame(&mut app, &mut Vec::new());
+        assert_eq!(here(&app), "c");
+        says(&mut ui, &mut app, "Empty");
+        key(&mut ui, &mut app, Key::Right);
+        says(&mut ui, &mut app, "Heading");
+        key(&mut ui, &mut app, Key::Escape);
+        until(&mut ui, &mut app, |app| app.open.is_none());
+        assert_eq!(here(&app), "f.md");
+    }
+
+    /// A program for plain text that copies what it is given to `opened`.
+    fn editor(home: &Path) -> PathBuf {
+        let at = home.parent().unwrap();
+        let (programs, opened) = (at.join("data/applications"), at.join("opened"));
+        fs::create_dir_all(&programs).unwrap();
+        let entry = format!(
+            "[Desktop Entry]\nType=Application\nName=Scribe\nMimeType=text/plain;\n\
+             Exec=/bin/cp %f {}\n",
+            opened.display()
+        );
+        fs::write(programs.join("scribe.desktop"), entry).unwrap();
+        opened
+    }
+
+    fn arrives(path: &Path, words: &str) {
+        let limit = Instant::now() + Duration::from_secs(5);
+        while fs::read_to_string(path).ok().as_deref() != Some(words) {
+            assert!(Instant::now() < limit, "nothing came to {}", path.display());
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    }
+
+    #[test]
+    fn the_menu_and_the_viewer_hand_a_text_to_the_desktops_program() {
+        let files: [(&str, &[u8]); 1] = [("a.txt", b"first words")];
+        let (mut ui, mut app, home) = among("open-in", &files, "a.txt");
+        let opened = editor(&home);
+        ui.frame(&mut app, &mut Vec::new());
+        let row = place_of(&ui, "a.txt");
+        click(&mut ui, &mut app, row, 2);
+        says(&mut ui, &mut app, "Open in Scribe");
+        let entry = place_of(&ui, "Open in Scribe");
+        click(&mut ui, &mut app, entry, 0);
+        arrives(&opened, "first words");
+
+        fs::remove_file(&opened).unwrap();
+        key(&mut ui, &mut app, Key::Enter);
+        says(&mut ui, &mut app, "↗");
+        press(&mut ui, &mut app, 'o', false);
+        until(&mut ui, &mut app, |app| app.open.is_none());
+        arrives(&opened, "first words");
+
+        // the sign does the same, and there is none without a program
+        fs::remove_file(&opened).unwrap();
+        key(&mut ui, &mut app, Key::Enter);
+        says(&mut ui, &mut app, "↗");
+        let sign = place_of(&ui, "↗");
+        click(&mut ui, &mut app, sign, 0);
+        arrives(&opened, "first words");
+
+        app.settings.files = OpenFiles::Program;
+        click(&mut ui, &mut app, row, 2);
+        ui.frame(&mut app, &mut Vec::new());
+        place_of(&ui, "Open with…");
+        assert!((0..30).all(|y| !ui.screen().row_text(y).contains("Open in Scribe")));
+    }
+
+    fn wheel(ui: &mut Ui<Files>, app: &mut Files) {
+        let (px, py, shift, ctrl, alt) = (-1, -1, false, false, false);
+        let (kind, x, y, button) = (MouseKind::WheelDown, 50, 12, 0);
+        let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+        ui.dispatch_mouse(app, &event);
+        ui.frame(app, &mut Vec::new());
     }
 
     #[test]

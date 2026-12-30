@@ -481,6 +481,14 @@ impl Preview {
     /// It is to have `size` cells, all of the window if it is to be `whole`. What is on the screen
     /// stays as it is until there is a picture for that, a few milliseconds and [`HOLDS`] at
     /// most: then [`PreviewEvent::Filled`] says so. Asked again before that, all stays as it is.
+    /// Whether what shows is read, a text or a paper, rather than looked at.
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Code(_) | Content::Prose(_) | Content::Book(_) | Content::Pages(_)
+        )
+    }
+
     pub fn fill<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, whole: bool, size: Size) {
         let Rect { w, h, .. } = self.areas(size).content;
         let Content::Media(stage) = &mut self.content else { return self.fill_now(cx, whole) };
@@ -1270,7 +1278,11 @@ where
             cx.ui.repaint();
             return true;
         }
-        let arrows = !self.steps;
+        // in the large view a text is read: up and down go through it, however short it is,
+        // and never on to another file
+        let is_read = self.viewer && self.is_read();
+        let rises = matches!(key.key, Key::Up | Key::Down);
+        let arrows = !self.steps || (is_read && rises);
         let used = match &mut self.content {
             Content::Code(code) => code.key(key, arrows),
             Content::Prose(prose) => prose.key(key, arrows),
@@ -1278,7 +1290,7 @@ where
             Content::Pages(pages) => pages.key(key, arrows),
             _ => !key.ctrl && !key.alt && self.media_key(cx, key),
         };
-        if used {
+        if used || (is_read && rises && !key.ctrl && !key.alt) {
             return true;
         }
         if key.is_ctrl('f') {

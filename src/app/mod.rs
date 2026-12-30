@@ -247,6 +247,10 @@ pub enum Msg {
     TrashNow(Id<Modal<Files>>, Vec<PathBuf>),
     OpenWith(bool),
     Programs(actions::Programs),
+    /// The row's menu, with the desktop's program for its file where the menu offers it.
+    RowMenu(Point, PathBuf, Option<open::Program>),
+    OpenIn(open::Program),
+    ViewedProgram(PathBuf, Option<open::Program>),
     /// These with that program, which is to stay the one for this type if one is named.
     With(Vec<PathBuf>, String, Option<String>),
     Extract,
@@ -873,7 +877,7 @@ impl Files {
         ui.open(ContextMenu::new(items.collect(), at));
     }
 
-    fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
+    fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool, program: Option<open::Program>) {
         let item = |label: &str, key: &str, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
             item.hint = (!key.is_empty()).then(|| key.to_owned());
@@ -925,6 +929,10 @@ impl Files {
                 }
                 if !self.archives().is_empty() {
                     items.insert(1, item("Unpack here", "", Msg::Extract));
+                }
+                if let Some(program) = program {
+                    let label = format!("Open in {}", program.name);
+                    items.insert(1, item(&label, "", Msg::OpenIn(program)));
                 }
                 items
             }
@@ -1488,6 +1496,17 @@ impl App for Files {
             }
             Msg::OpenWith(always) => self.open_with(ui, always),
             Msg::Programs(found) => self.pick_program(ui, found),
+            Msg::RowMenu(at, path, program) => {
+                // the cursor may have left meanwhile
+                if self.open.is_none() && self.here().is_some_and(|(here, _)| here == path) {
+                    self.menu(ui, at, true, program);
+                }
+            }
+            Msg::OpenIn(program) => {
+                let paths = self.listing().targets();
+                self.open_in(ui, program, paths);
+            }
+            Msg::ViewedProgram(path, program) => self.viewed_program(ui, &path, program),
             Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
             Msg::Extract => self.extract_here(ui),
             Msg::Unlock(archive, into, only, word) => {
