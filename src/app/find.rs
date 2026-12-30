@@ -5,14 +5,16 @@
 use std::path::{Path, PathBuf};
 
 use qxtui::Size;
-use qxtui::core::canvas::Canvas;
+use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Flags, Id, Styled, Ui, View, Widget, WidgetId};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
-use qxtui::widgets::{Container, Label, TextEvent, TextField};
+use qxtui::widgets::{
+    Container, Label, Segments, SegmentsEvent, Strip, TextEvent, TextField, button_width,
+    paint_button,
+};
 
 use super::model::Listing;
-use super::paint::ink;
 use super::views::excerpt;
 use super::{Files, Msg, Spot, Tab};
 use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
@@ -57,8 +59,10 @@ impl Find {
     }
 }
 
-/// The fewest columns the search field keeps.
+/// The columns the search field keeps while the label beside it can give way.
 const FIELD: i32 = 16;
+/// And those it keeps where the words to click leave no more.
+const LEAST: i32 = 8;
 
 /// The row above the folder that a search is typed into.
 #[derive(Clone, Copy)]
@@ -66,6 +70,7 @@ pub struct Bar {
     row: Id<Container>,
     label: Id<Label>,
     pub field: Id<TextField>,
+    pub(super) within: Id<Segments>,
 }
 
 impl Bar {
@@ -77,53 +82,55 @@ impl Bar {
         let field =
             ui.add(row, TextField::new().placeholder("name, part of it or *.jpg").grow(1.0));
         if let Some(style) = ui.style_mut(field) {
-            // it starts from its least width and takes what is over, so only the label gives way
+            // it starts from its least width and takes what is over: only the label gives way
             (style.width, style.shrink) = (Some(FIELD), 0.0);
         }
         ui.on(field, |event| match event {
             TextEvent::Changed(text) => Some(Msg::FindText(text.clone())),
             TextEvent::Submitted(_) => Some(Msg::FindEnter),
         });
-        let modes = ui.add(row, Modes::default());
-        // the label gives way, never a word to click
-        if let Some(style) = ui.style_mut(modes) {
-            style.shrink = 0.0;
+        let apart = ui.add(row, Label::new("").width(1));
+        let within = ui.add(row, Segments::new(["Names", "Contents"]));
+        ui.on(within, |event| match event {
+            SegmentsEvent::Chosen { option, by_key } => {
+                let within = if option == 0 { Within::Names } else { Within::Contents };
+                Some(Msg::FindWithin(within, by_key))
+            }
+        });
+        let best = ui.add(row, BestFirst { hover: false, field });
+        // only the label is cut: a cell shared out among two would be lost in the rounding
+        for id in [apart.raw(), within.raw(), best.raw()] {
+            if let Some(style) = ui.style_mut(id) {
+                style.shrink = 0.0;
+            }
         }
         ui.set_collapsed(under, true);
-        Bar { row: under, label, field }
+        Bar { row: under, label, field, within }
     }
 }
 
-/// The choice between names and contents, and the way back to the best first.
-#[derive(Default)]
-struct Modes {
-    /// Where each word begins and ends.
-    spots: Vec<(i32, i32, Choice)>,
+/// The way back to the best hits first, there once they are sorted by something else.
+struct BestFirst {
+    hover: bool,
+    /// Gives way to the words where the window has no room for both.
+    field: Id<TextField>,
 }
 
-#[derive(Clone, Copy, PartialEq)]
-enum Choice {
-    Within(Within),
-    BestFirst,
-}
+const BEST: &str = "Best first";
 
-const WORDS: [(&str, Choice); 3] = [
-    (" Names ", Choice::Within(Within::Names)),
-    (" Contents ", Choice::Within(Within::Contents)),
-    (" Best first ", Choice::BestFirst),
-];
+impl Styled for BestFirst {}
 
-impl Styled for Modes {}
-
-impl Modes {
+impl BestFirst {
+    /// Its columns: unsorted, no more than the one the row ends with.
     fn wide(app: &Files) -> i32 {
-        let sorted = app.listing().look.sort != Sort::Found;
-        let shown = WORDS.iter().filter(|(_, choice)| sorted || *choice != Choice::BestFirst);
-        shown.map(|(word, _)| word.len() as i32 + 1).sum()
+        match app.listing().look.sort {
+            Sort::Found => 1,
+            _ => button_width(BEST) + 2,
+        }
     }
 }
 
-impl Widget<Files> for Modes {
+impl Widget<Files> for BestFirst {
     type Event = ();
 
     fn flags(&self) -> Flags {
@@ -147,49 +154,44 @@ impl Widget<Files> for Modes {
         {
             style.width = wide;
         }
+        // the choice, the column before it and the row's own margins
+        let words = Strip::width(&["Names", "Contents"]) + 1 + Self::wide(cx.app) + 2;
+        let room = Some((cx.ui.size().w - words).clamp(LEAST, FIELD));
+        if cx.ui.style(self.field).is_some_and(|s| s.width != room)
+            && let Some(style) = cx.ui.style_mut(self.field)
+        {
+            style.width = room;
+        }
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
-        let theme = canvas.theme();
-        canvas.fill(theme.panel_bg);
-        self.spots.clear();
-        let Some(find) = &cx.app.tab().find else { return };
-        let sorted = cx.app.listing().look.sort != Sort::Found;
-        let mut x = 1;
-        for (word, choice) in WORDS {
-            let on = match choice {
-                Choice::Within(within) => within == find.within,
-                Choice::BestFirst if !sorted => continue,
-                Choice::BestFirst => false,
-            };
-            let style = match on {
-                true => ink(theme.panel_bg, theme.accent),
-                false => ink(theme.dim, theme.panel_bg),
-            };
-            let end = x + canvas.text(x, 0, word, style);
-            self.spots.push((x, end, choice));
-            x = end + 1;
+        let under = canvas.theme().panel_bg;
+        canvas.fill(under);
+        if cx.app.listing().look.sort == Sort::Found {
+            return;
         }
+        let area = qxtui::Rect::new(1, 0, button_width(BEST), 1);
+        let state = PartState { hover: self.hover, pressed: cx.pressed(), ..PartState::default() };
+        paint_button(canvas, area, BEST, state, under);
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
-        if event.kind != MouseKind::Press || event.button != 0 {
-            return false;
+        if event.kind == MouseKind::Motion && !self.hover {
+            self.hover = true;
+            cx.ui.repaint();
         }
-        let x = event.x - cx.ui.rect().x;
-        let Some(&(.., choice)) = self.spots.iter().find(|&&(from, to, _)| (from..to).contains(&x))
-        else {
-            return false;
-        };
-        match choice {
-            Choice::Within(within) => cx.app.open_find(&mut cx.ui, within),
-            Choice::BestFirst => cx.app.best_first(),
-        }
-        cx.app.changed(&mut cx.ui);
-        true
+        false
     }
 
-    fn pointer_left(&mut self, _: &mut Cx<'_, Files, ()>, _: WidgetId) {}
+    fn click(&mut self, cx: &mut Cx<'_, Files, ()>, _: qxtui::Point) {
+        cx.app.best_first();
+        cx.app.changed(&mut cx.ui);
+    }
+
+    fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _: WidgetId) {
+        self.hover = false;
+        cx.ui.repaint();
+    }
 }
 
 /// The widest a hint over a hit gets.
@@ -371,6 +373,7 @@ impl Files {
             return;
         };
         let text = find.text.clone();
+        Segments::set_current(ui, bar.within, usize::from(find.within == Within::Contents));
         let said = format!(" Search below {}: ", self.tabs[self.current].title(self.home()));
         ui.set_collapsed(bar.row, false);
         if let Some(label) = ui.get_mut(bar.label) {

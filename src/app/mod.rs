@@ -174,6 +174,8 @@ pub enum Msg {
     Found(u64, crate::read::Found),
     FindText(String),
     FindEnter,
+    /// What to search, and whether a key chose it.
+    FindWithin(Within, bool),
     Reveal,
     Job(u64, ops::Event),
     Done(u64, ops::Summary),
@@ -1245,6 +1247,14 @@ impl App for Files {
                     self.enter(ui);
                 }
             }
+            Msg::FindWithin(within, by_key) => {
+                self.open_find(ui, within);
+                // a click hands the keyboard back to the field; the arrows go on choosing
+                if by_key {
+                    ui.focus(self.bar.within);
+                }
+                self.changed(ui);
+            }
             Msg::Reveal => self.reveal_in_folder(ui),
             Msg::Job(id, event) => self.job_news(ui, id, event),
             Msg::Done(id, summary) => self.job_done(ui, id, summary),
@@ -1775,6 +1785,7 @@ mod tests {
     use crate::settings::GridSize;
     use qxtui::Size;
     use qxtui::terminal::{HeadlessHandle, HeadlessTerminal, Terminal, Waker};
+    use qxtui::widgets::button_width;
 
     /// The window on a home of the test's own, with no terminal.
     fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
@@ -2100,7 +2111,17 @@ mod tests {
             ui.frame(&mut app, &mut Vec::new());
         }
         let bar = ui.screen().row_text(3);
-        assert!(ui.rect(app.bar.field).w >= 16 && bar.contains("Best"), "{bar}");
+        assert!(bar.contains("Best first"), "{bar}");
+        // the field gives way before the button loses a column
+        for wide in [51, 49, 46] {
+            ui.resize(wide, 20);
+            for _ in 0..3 {
+                ui.frame(&mut app, &mut Vec::new());
+            }
+            let best = ui.rect(app.bar.within).right() + button_width("Best first") + 2;
+            assert!(best <= wide, "{wide}: ends at {best}, {:?}", ui.rect(app.bar.field));
+            assert!(ui.rect(app.bar.field).w >= 8, "{wide}: {:?}", ui.rect(app.bar.field));
+        }
     }
 
     #[test]
@@ -2122,6 +2143,36 @@ mod tests {
         key(&mut ui, &mut app, Key::Escape);
         assert!(app.tab().find.is_none());
         until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    }
+
+    #[test]
+    fn contents_is_pressed_in_the_search_bar_and_the_field_keeps_the_keyboard() {
+        let (mut ui, mut app, _) = window("app-find-bar");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'S', false);
+        frames(&mut ui, &mut app);
+        let strip = ui.rect(app.bar.within);
+        assert_eq!(strip.w, 19, "both words and their caps");
+        click(&mut ui, &mut app, strip.right() - 4, strip.y);
+        assert!(app.tab().find.as_ref().is_some_and(|find| find.within == Within::Contents));
+        assert_eq!(ui.focused(), Some(app.bar.field.raw()));
+        click(&mut ui, &mut app, strip.x + 2, strip.y);
+        assert!(app.tab().find.as_ref().is_some_and(|find| find.within == Within::Names));
+        // chosen by the arrows, the keyboard stays with the choice and the next one goes on
+        ui.focus(app.bar.within);
+        for (arrow, within) in [(Key::Right, Within::Contents), (Key::Left, Within::Names)] {
+            key(&mut ui, &mut app, arrow);
+            frames(&mut ui, &mut app);
+            assert!(app.tab().find.as_ref().is_some_and(|find| find.within == within));
+        }
+        // sorted, the way back to the best first stands beside them and is pressed
+        app.sort_by(Sort::Name);
+        frames(&mut ui, &mut app);
+        let strip = ui.rect(app.bar.within);
+        let row = ui.screen().row_text(strip.y);
+        assert!(row.contains("Best first"), "{row}");
+        click(&mut ui, &mut app, strip.right() + 4, strip.y);
+        assert!(app.listing().look.sort == Sort::Found);
     }
 
     #[test]
