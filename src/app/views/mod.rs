@@ -130,6 +130,10 @@ impl Widget<Files> for Pane {
         if let Mode::Grid(size) = mode {
             grid::want(cx.app, size, cell, shown.clone());
             grid::draw_folders(cx.app, &mut cx.ui, size, cell, shown);
+        } else {
+            // no other view shows any
+            cx.app.pictures.rest();
+            cx.app.peeks.rest();
         }
     }
 
