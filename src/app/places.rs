@@ -195,6 +195,9 @@ impl Files {
 
     /// Reads what the tab at `at` has on its shelf, anew.
     pub(super) fn load_shelf(&mut self, ui: &Ui<Self>, at: usize) {
+        if self.tabs[at].shelf.is_none() {
+            return;
+        }
         self.searches += 1;
         let serial = self.searches;
         let dirs = self.trash_dirs();
