@@ -17,15 +17,15 @@ use qxtui::terminal::pictures::{Colors, Format as Pixels, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::{Point, Rect, Size};
 
+use super::book::Book;
 use super::code::{self, Code, Match};
+use super::doc::{self, Doc};
 use super::find::{self, Find, Typed};
 use super::foot::Foot;
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
 use super::loupe::Level;
 use super::media::{Fit, Info, Look};
-use super::book::Book;
-use super::doc::{self, Doc};
 use super::pages::{self, Pages, Print, Zoom};
 use super::pdf;
 use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
@@ -674,7 +674,8 @@ impl Preview {
             Body::Nothing(why) => Content::Words(why.to_owned()),
             Body::Prose(document) => Content::Prose(Prose::new(document)),
             Body::Book { source, doc, code } => {
-                let path = self.facts.as_ref().map_or_else(PathBuf::new, |facts| facts.path.clone());
+                let path =
+                    self.facts.as_ref().map_or_else(PathBuf::new, |facts| facts.path.clone());
                 let book = Book::new(source, doc, &path, self.thumbs.shelf());
                 self.set_content(cx, Content::Book(Box::new(book)));
                 self.aside = code.map(|(text, language)| Content::Code(Code::new(text, language)));

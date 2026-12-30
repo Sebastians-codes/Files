@@ -100,10 +100,8 @@ fn a_damaged_or_hostile_book_says_so_and_does_no_harm() {
     let good = small();
     let mimetype: (&str, &[u8]) = ("mimetype", b"application/epub+zip");
     let locked = br#"<encryption><CipherReference URI="OPS/c0.xhtml"/></encryption>"#;
-    let locked = book(
-        &[("One", chapter("One", "<p>secret</p>"))],
-        &[("META-INF/encryption.xml", locked)],
-    );
+    let locked =
+        book(&[("One", chapter("One", "<p>secret</p>"))], &[("META-INF/encryption.xml", locked)]);
     let deep = "<div><b><table><tr><td>".repeat(20_000) + "the bottom";
     let deep = book(&[("Deep", deep)], &[]);
     let out = r#"<a href="../../../etc/passwd">out</a><img src="/etc/passwd" alt="not mine"/>"#;

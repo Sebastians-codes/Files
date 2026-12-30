@@ -233,7 +233,9 @@ impl Laid {
                 let range = |cell: &Range<u32>| cell.start as usize..cell.end as usize;
                 if table.head {
                     let mut of = [Vec::new(), Vec::new()];
-                    for ((of, cell), &width) in of.iter_mut().zip([&names[column], cell]).zip(&widths) {
+                    for ((of, cell), &width) in
+                        of.iter_mut().zip([&names[column], cell]).zip(&widths)
+                    {
                         wrap(&block.text, range(cell), width, false, |stretch| of.push(stretch));
                     }
                     self.cells(number, 2, &of);
@@ -251,7 +253,9 @@ pub fn shown(picture: Size, room: Size, cell: Size) -> Size {
     let [w, h] = [picture.w, picture.h].map(|side| f64::from(side.max(1)));
     let cell = [cell.w, cell.h].map(|side| f64::from(side.max(1)));
     let scale = (f64::from(room.w) * cell[0] / w).min(f64::from(room.h) * cell[1] / h).min(1.0);
-    let fit = |side: f64, cell: f64, room: i32| ((side * scale / cell).round() as i32).clamp(1, room.max(1));
+    let fit = |side: f64, cell: f64, room: i32| {
+        ((side * scale / cell).round() as i32).clamp(1, room.max(1))
+    };
     Size::new(fit(w, cell[0], room.w), fit(h, cell[1], room.h))
 }
 
@@ -279,7 +283,8 @@ fn share(widths: &mut [i32], room: i32) -> bool {
 }
 
 /// Marks that don't begin a row, and ones that don't end one, in writing without blanks.
-const CLOSING: &str = "、。，．・：；？！゛゜ー」』）】〕〉》］｝々ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ";
+const CLOSING: &str =
+    "、。，．・：；？！゛゜ー」』）】〕〉》］｝々ぁぃぅぇぉっゃゅょゎァィゥェォッャュョヮ";
 const OPENING: &str = "「『（【〔〈《［｛";
 
 /// Cuts `range` of the text into rows of at most so many `columns`, at blanks and behind

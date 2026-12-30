@@ -247,7 +247,9 @@ fn sign(text: &str) -> Part {
     let sort = match first {
         // these are there for the ear only
         '\u{2061}'..='\u{2064}' => return part(String::new(), Sort::Word),
-        '(' | '[' | '{' | '⟨' | '⌈' | '⌊' | '¬' | '∀' | '∃' | '∇' | '∂' | '√' => Sort::Before,
+        '(' | '[' | '{' | '⟨' | '⌈' | '⌊' | '¬' | '∀' | '∃' | '∇' | '∂' | '√' => {
+            Sort::Before
+        }
         '∑' | '∏' | '∫' | '∮' | '⋃' | '⋂' | '∬' => Sort::Before,
         ')' | ']' | '}' | '⟩' | '⌉' | '⌋' | ',' | ';' | '!' | '′' | '″' | '.' | '…' | '%' => {
             Sort::Behind
@@ -302,7 +304,8 @@ fn row(parts: &[Part]) -> String {
         let stands_first = matches!(before, None | Some(Sort::Between | Sort::Before));
         let is_between = part.sort == Sort::Between && !stands_first;
         let begins = text.chars().next().unwrap_or(' ');
-        let is_word = begins.is_alphabetic() && text.chars().nth(1).is_some_and(char::is_alphabetic);
+        let is_word =
+            begins.is_alphabetic() && text.chars().nth(1).is_some_and(char::is_alphabetic);
         let ends = out.chars().next_back().unwrap_or(' ');
         let is_apart = is_between
             || ends.is_alphanumeric() && begins.is_alphanumeric() && (is_word || last_is_word)
@@ -316,27 +319,32 @@ fn row(parts: &[Part]) -> String {
             out.push(' ');
         }
         last_is_word = is_word;
-        before = Some(if part.sort == Sort::Between && stands_first { Sort::Before } else { part.sort });
+        before =
+            Some(if part.sort == Sort::Between && stands_first { Sort::Before } else { part.sort });
     }
     out.truncate(out.trim_end().len());
     out
 }
 
-const UP: &str = "0⁰1¹2²3³4⁴5⁵6⁶7⁷8⁸9⁹+⁺-⁻−⁻=⁼(⁽)⁾aᵃbᵇcᶜdᵈeᵉfᶠgᵍhʰiⁱjʲkᵏlˡmᵐnⁿoᵒpᵖrʳsˢtᵗuᵘvᵛwʷxˣyʸzᶻTᵀ′′*﹡";
+const UP: &str =
+    "0⁰1¹2²3³4⁴5⁵6⁶7⁷8⁸9⁹+⁺-⁻−⁻=⁼(⁽)⁾aᵃbᵇcᶜdᵈeᵉfᶠgᵍhʰiⁱjʲkᵏlˡmᵐnⁿoᵒpᵖrʳsˢtᵗuᵘvᵛwʷxˣyʸzᶻTᵀ′′*﹡";
 const DOWN: &str = "0₀1₁2₂3₃4₄5₅6₆7₇8₈9₉+₊-₋−₋=₌(₍)₎aₐeₑhₕiᵢjⱼkₖlₗmₘnₙoₒpₚrᵣsₛtₜuᵤvᵥxₓ";
 
 /// The text in small raised (or lowered) characters, if there are ones for all of it.
 pub fn raise(text: &str, is_up: bool) -> Option<String> {
     let table = if is_up { UP } else { DOWN };
-    text.chars().filter(|&c| c != ' ').map(|c| {
-        let mut pairs = table.chars();
-        while let (Some(plain), Some(raised)) = (pairs.next(), pairs.next()) {
-            if plain == c {
-                return Some(raised);
+    text.chars()
+        .filter(|&c| c != ' ')
+        .map(|c| {
+            let mut pairs = table.chars();
+            while let (Some(plain), Some(raised)) = (pairs.next(), pairs.next()) {
+                if plain == c {
+                    return Some(raised);
+                }
             }
-        }
-        None
-    }).collect()
+            None
+        })
+        .collect()
 }
 
 #[cfg(test)]
@@ -359,7 +367,10 @@ mod tests {
                 "<mfrac><mrow><mi>a</mi><mo>+</mo><mi>b</mi></mrow><mi>c</mi></mfrac><mo>⁢</mo><mi>d</mi>",
                 "(a + b)/cd",
             ),
-            ("<msqrt><mi>x</mi></msqrt><msqrt><mi>x</mi><mo>−</mo><mn>1</mn></msqrt>", "√x√(x − 1)"),
+            (
+                "<msqrt><mi>x</mi></msqrt><msqrt><mi>x</mi><mo>−</mo><mn>1</mn></msqrt>",
+                "√x√(x − 1)",
+            ),
             ("<mroot><mi>x</mi><mn>3</mn></mroot>", "³√x"),
             (
                 "<munderover><mo>∑</mo><mrow><mi>i</mi><mo>=</mo><mn>1</mn></mrow><mi>n</mi></munderover><mi>i</mi>",

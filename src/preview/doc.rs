@@ -77,7 +77,8 @@ impl Doc {
 
     pub fn place_of(&self, block: usize, byte: u32) -> Place {
         let after = self.chapters.partition_point(|&(_, first)| first as usize <= block);
-        let (chapter, first) = self.chapters.get(after.saturating_sub(1)).copied().unwrap_or((0, 0));
+        let (chapter, first) =
+            self.chapters.get(after.saturating_sub(1)).copied().unwrap_or((0, 0));
         Place { chapter, block: block.saturating_sub(first as usize) as u32, byte }
     }
 
@@ -249,7 +250,8 @@ fn beside(source: &str) -> Option<String> {
 
 /// A web page's text in the encoding it says it has.
 pub fn decoded(bytes: Vec<u8>, cancel: &Cancel) -> Result<String, Failed> {
-    let has_mark = matches!(bytes[..], [0xff, 0xfe, ..] | [0xfe, 0xff, ..] | [0xef, 0xbb, 0xbf, ..]);
+    let has_mark =
+        matches!(bytes[..], [0xff, 0xfe, ..] | [0xfe, 0xff, ..] | [0xef, 0xbb, 0xbf, ..]);
     let charset = (!has_mark).then(|| charset(&bytes[..bytes.len().min(2048)])).flatten();
     match charset {
         Some(name) if !matches!(name.as_str(), "utf-8" | "utf8" | "us-ascii") => {
@@ -309,7 +311,8 @@ pub fn size(bytes: &[u8]) -> Option<Size> {
                 size((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
             }
             b"VP8X" => {
-                let long = |at| Some(u32::from(small(at)?) | (u32::from(*bytes.get(at + 2)?) << 16));
+                let long =
+                    |at| Some(u32::from(small(at)?) | (u32::from(*bytes.get(at + 2)?) << 16));
                 size(long(24)? + 1, long(27)? + 1)
             }
             _ => None,
@@ -371,8 +374,10 @@ mod tests {
     fn a_page_is_read_in_the_encoding_it_names() {
         let page = b"<meta charset=\"iso-8859-1\"><p>gr\xfcn \x80</p>".to_vec();
         assert!(decoded(page, &Cancel::default()).unwrap().contains("grün €"));
-        assert_eq!(charset(b"<meta http-equiv=c content='text/html; charset=EUC-KR'>"),
-            Some("euc-kr".into()));
+        assert_eq!(
+            charset(b"<meta http-equiv=c content='text/html; charset=EUC-KR'>"),
+            Some("euc-kr".into())
+        );
         assert_eq!(charset(b"<p>charset is a word"), None);
     }
 
@@ -381,8 +386,10 @@ mod tests {
         let png = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\x01\0\0\0\0\x20\x08\x06\0\0\0";
         assert_eq!(size(png), Some(Size::new(256, 32)));
         assert_eq!(size(b"GIF89a\x10\0\x08\0"), Some(Size::new(16, 8)));
-        assert_eq!(size(b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08\0\x20\0\x10"),
-            Some(Size::new(16, 32)));
+        assert_eq!(
+            size(b"\xff\xd8\xff\xe0\0\x04ab\xff\xc0\0\x11\x08\0\x20\0\x10"),
+            Some(Size::new(16, 32))
+        );
         assert_eq!((size(b"\xff\xd8\xff\xe0\xff\xff"), size(b"nothing")), (None, None));
     }
 }

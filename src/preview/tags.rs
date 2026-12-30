@@ -10,7 +10,11 @@ pub enum Token<'a> {
     /// Text between tags, the characters it names put in.
     Text(Cow<'a, str>),
     /// `<name …>`; `empty` for `<name …/>`.
-    Open { name: Name<'a>, attributes: Attributes<'a>, empty: bool },
+    Open {
+        name: Name<'a>,
+        attributes: Attributes<'a>,
+        empty: bool,
+    },
     Close(Name<'a>),
 }
 
@@ -280,7 +284,9 @@ mod tests {
     #[test]
     fn nothing_is_looked_for_over_and_over() {
         let begun = std::time::Instant::now();
-        for piece in ["<", "<!--", "<a b=\"", "<a b='", "<![CDATA[", "</", "<a b= ", "<?", "&", "<a/"] {
+        for piece in
+            ["<", "<!--", "<a b=\"", "<a b='", "<![CDATA[", "</", "<a b= ", "<?", "&", "<a/"]
+        {
             let text = piece.repeat(300_000);
             assert!(Tags::new(&text).count() < 1_000_000);
         }

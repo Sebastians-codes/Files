@@ -264,7 +264,9 @@ impl<'a> Of<'a> {
     fn language(&self) -> Option<String> {
         let mut classes = self.class.split_ascii_whitespace();
         let named = classes.clone().find_map(|class| {
-            ["language-", "lang-", "highlight-", "brush:"].iter().find_map(|it| class.strip_prefix(it))
+            ["language-", "lang-", "highlight-", "brush:"]
+                .iter()
+                .find_map(|it| class.strip_prefix(it))
         });
         let name = named.or_else(|| {
             classes.find(|class| *class == "sourceCode").and_then(|_| classes.next())
@@ -274,12 +276,12 @@ impl<'a> Of<'a> {
 }
 
 /// Tags that never have anything in them.
-const VOID: [&str; 12] = [
-    "img", "image", "br", "hr", "input", "meta", "link", "base", "wbr", "col", "source", "embed",
-];
+const VOID: [&str; 12] =
+    ["img", "image", "br", "hr", "input", "meta", "link", "base", "wbr", "col", "source", "embed"];
 
 /// The page numbers of the printed book, which stand in the middle of the text.
-const PAGE_NUMBERS: [&str; 5] = ["pagenum", "pageno", "pagebreak", "page-number", "x-ebookmaker-pageno"];
+const PAGE_NUMBERS: [&str; 5] =
+    ["pagenum", "pageno", "pagebreak", "page-number", "x-ebookmaker-pageno"];
 
 impl Reader<'_> {
     // ---- tags ------------------------------------------------------------------------------
@@ -355,7 +357,9 @@ impl Reader<'_> {
                 self.enter(Tag::Meaning, |within| within.lead = longer(&within.lead, "    "));
                 self.above = 0;
             }
-            "blockquote" => self.enter(Tag::Quote, |within| within.lead = longer(&within.lead, "│ ")),
+            "blockquote" => {
+                self.enter(Tag::Quote, |within| within.lead = longer(&within.lead, "│ "))
+            }
             "pre" | "listing" | "xmp" => {
                 let language = of.language();
                 self.enter(Tag::Code, |within| within.under = Under::Code(language));
@@ -474,7 +478,9 @@ impl Reader<'_> {
                 Tag::Table => self.end_table(),
                 // what stands above a table is no part of it
                 Tag::Caption => {
-                    if let Some(frame) = self.tables.last_mut().filter(|frame| frame.rows.is_empty()) {
+                    if let Some(frame) =
+                        self.tables.last_mut().filter(|frame| frame.rows.is_empty())
+                    {
                         (frame.first, frame.ids) = (self.page.blocks.len(), self.page.ids.len());
                     }
                 }
@@ -501,7 +507,9 @@ impl Reader<'_> {
                 _ => Style::Digits,
             }
         };
-        let is_inner = self.innermost(&[Tag::Item, Tag::Cell]).is_some_and(|at| self.open[at].tag == Tag::Item);
+        let is_inner = self
+            .innermost(&[Tag::Item, Tag::Cell])
+            .is_some_and(|at| self.open[at].tag == Tag::Item);
         self.enter(Tag::List, |_| {});
         let step = if of.is_reversed { -1 } else { 1 };
         let list = List { next: of.start.unwrap_or(1), step, style, is_first: !is_inner, from: 0 };
@@ -525,13 +533,20 @@ impl Reader<'_> {
             Some(list) => {
                 let number = value.unwrap_or(list.next);
                 // items of several paragraphs stand apart, others close together
-                let is_apart = list.is_first || blocks > list.from + 1 && list.from > 0
-                    && self.page.blocks[list.from + 1..].iter().any(|block| block.mark.is_none() && block.above > 0);
-                (list.next, list.is_first, list.from) = (number.saturating_add(list.step), false, blocks);
+                let is_apart = list.is_first
+                    || blocks > list.from + 1
+                        && list.from > 0
+                        && self.page.blocks[list.from + 1..]
+                            .iter()
+                            .any(|block| block.mark.is_none() && block.above > 0);
+                (list.next, list.is_first, list.from) =
+                    (number.saturating_add(list.step), false, blocks);
                 let mark = match list.style {
                     Style::Bullet(c) => format!("{c} "),
                     Style::Digits => format!("{:>4}", format!("{number}. ")),
-                    Style::Letters(large) => format!("{:>4}", format!("{}. ", letters(number, large))),
+                    Style::Letters(large) => {
+                        format!("{:>4}", format!("{}. ", letters(number, large)))
+                    }
                     Style::Roman(large) => format!("{:>6}", format!("{}. ", roman(number, large))),
                 };
                 (mark, is_apart)
@@ -793,7 +808,8 @@ impl Reader<'_> {
             return self.end_block();
         }
         self.leave_to(Tag::Cell);
-        if self.innermost(&[Tag::Row, Tag::Table]).is_none_or(|at| self.open[at].tag == Tag::Table) {
+        if self.innermost(&[Tag::Row, Tag::Table]).is_none_or(|at| self.open[at].tag == Tag::Table)
+        {
             self.row();
         }
         let depth = self.open.len();
@@ -807,7 +823,8 @@ impl Reader<'_> {
         if let Some(frame) = self.tables.last_mut()
             && let Some(row) = frame.rows.last_mut()
         {
-            let column = frame.taken.iter().position(|&rows| rows == 0).unwrap_or(frame.taken.len());
+            let column =
+                frame.taken.iter().position(|&rows| rows == 0).unwrap_or(frame.taken.len());
             let columns = of.columns.min(100) as usize;
             if frame.taken.len() < column + columns {
                 frame.taken.resize(column + columns, 0);
@@ -835,9 +852,8 @@ impl Reader<'_> {
         let columns = frame.taken.len();
         let cells: usize = frame.rows.iter().map(Vec::len).sum();
         let held: usize = frame.rows.iter().flatten().map(|cell| cell.blocks.len()).sum();
-        let is_plain = blocks.iter().all(|block| {
-            matches!(block.kind, Kind::Words) && block.text.len() < 2000
-        });
+        let is_plain =
+            blocks.iter().all(|block| matches!(block.kind, Kind::Words) && block.text.len() < 2000);
         let is_table = (2..=64).contains(&columns)
             && frame.rows.len() > 1
             && columns * frame.rows.len() <= cells * 20 + 200

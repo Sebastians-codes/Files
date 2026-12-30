@@ -95,7 +95,8 @@ pub fn kept(shelf: &Path, path: &Path) -> Option<Place> {
 fn keep(shelf: &Path, path: &Path, place: Place) {
     let Some(path) = path.to_str().filter(|path| !path.contains('\n')) else { return };
     let said = fs::read_to_string(shelf).unwrap_or_default();
-    let others = said.lines().filter(|line| line.split_once('\t').is_some_and(|(_, of)| of != path));
+    let others =
+        said.lines().filter(|line| line.split_once('\t').is_some_and(|(_, of)| of != path));
     let mut new = String::new();
     // one at the beginning needs no line
     if place != Place::default() {
@@ -175,7 +176,8 @@ impl Book {
         if let Some(goal) = self.goal {
             return goal;
         }
-        let row = self.laid.as_ref().and_then(|(_, laid)| laid.rows.get(self.rows.first() as usize));
+        let row =
+            self.laid.as_ref().and_then(|(_, laid)| laid.rows.get(self.rows.first() as usize));
         let Some(row) = row else { return Place::default() };
         let byte = match &row.what {
             What::Words(range) => range.start,
@@ -422,7 +424,8 @@ impl Book {
         let selected = self.selected();
         let current = self.found.get(self.at);
         let first = self.rows.first() as usize;
-        for (y, (number, row)) in (page.y..page.bottom()).zip(laid.rows.iter().enumerate().skip(first))
+        for (y, (number, row)) in
+            (page.y..page.bottom()).zip(laid.rows.iter().enumerate().skip(first))
         {
             if row.what == What::Gap {
                 continue;
@@ -474,10 +477,12 @@ impl Book {
                         _ => room_left,
                     };
                     let color = canvas.color(ThemeRole::Border);
-                    canvas.text(x, y, &"─".repeat(wide.clamp(0, room_left) as usize), TextStyle {
-                        fg: color,
-                        ..dim
-                    });
+                    canvas.text(
+                        x,
+                        y,
+                        &"─".repeat(wide.clamp(0, room_left) as usize),
+                        TextStyle { fg: color, ..dim },
+                    );
                 }
                 What::Cells(cells) => {
                     let widths = laid.widths(row.block);
@@ -499,7 +504,8 @@ impl Book {
                 }
                 What::Picture(of) => {
                     let Kind::Picture(picture) = &block.kind else { continue };
-                    let size = flow::shown(picture.size, Size::new(room_left, room.tallest), room.cell);
+                    let size =
+                        flow::shown(picture.size, Size::new(room_left, room.tallest), room.cell);
                     // painted once for all its rows that show
                     if *of == 0 || y == page.y {
                         let rect = Rect::new(x, y - i32::from(*of), size.w, size.h);
