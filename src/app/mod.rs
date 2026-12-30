@@ -1,5 +1,6 @@
 //! The window.
 
+mod actions;
 mod format;
 mod jobs;
 mod kind;
@@ -7,6 +8,7 @@ mod model;
 mod open;
 mod paint;
 mod pathbar;
+mod rename_many;
 mod rows;
 mod settings_page;
 mod sidebar;
@@ -16,7 +18,7 @@ mod views;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::io;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
 
 use qxtui::Color;
@@ -24,6 +26,7 @@ use qxtui::Point;
 use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
+use qxtui::layout::Direction;
 use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
 use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStrip, TabsEvent};
 
@@ -37,15 +40,20 @@ use model::Listing;
 use pathbar::PathBar;
 use sidebar::{Item, Sidebar};
 use thumbs::Pictures;
-use views::{Mode, Pane};
+use views::{Column, Mode, Pane};
 
 const SIDEBAR: i32 = 24;
+/// The most a preview takes beside the folder, in cells, and under it, in rows.
 const PREVIEW: i32 = 38;
+const BELOW: i32 = 16;
 
 /// The widgets that show or hide.
 #[derive(Clone, Copy)]
 struct Panes {
     split: Id<Split>,
+    folder: Id<Pane>,
+    /// Holds the folder and the preview beside or under it.
+    content: Id<Container>,
     /// The preview beside the folder, and the one that takes the whole window.
     side: Id<Preview>,
     big: Id<Preview>,
@@ -111,15 +119,31 @@ pub enum Msg {
     Quit,
     Go(String),
     /// A path typed, and what turned out to be there.
-    Went(PathBuf, io::Result<bool>),
+    Went(PathBuf, io::Result<(PathBuf, bool)>),
     Preview(PreviewEvent),
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
     OpenSettings,
+    /// Shows the column in the list, or no longer.
+    Column(Column),
     /// An option, by its place in the table, and its new word.
     Set(usize, String),
     EditSetting(usize),
     TrashNow(Id<Modal<Files>>, Vec<PathBuf>),
+    OpenWith(bool),
+    Programs(actions::Programs),
+    /// These with that program, which is to stay the one for this type if one is named.
+    With(Vec<PathBuf>, String, Option<String>),
+    Extract,
+    Unlock(PathBuf, PathBuf, String),
+    AskCompress,
+    Compress(Vec<PathBuf>, PathBuf, String),
+    Permissions,
+    Permit(u16, bool),
+    Deep(bool),
+    RenameRule(rename_many::Field, String),
+    RenameChip(usize),
+    RenamePlanned(u64, Result<Vec<ops::Renaming>, String>),
 }
 
 /// The folders the window works with: the user's own, or a test's.
@@ -131,6 +155,9 @@ pub struct Env {
     /// Where the settings file is.
     pub settings: PathBuf,
 }
+
+/// A file a preview was given, with its size and time of change.
+type Previewed = Option<(PathBuf, Option<(u64, i64)>)>;
 
 pub struct Files {
     env: Env,
@@ -156,10 +183,18 @@ pub struct Files {
     panes: Panes,
     shows: Shows,
     pictures: Pictures,
+    permissions: actions::Permissions,
+    renaming: Option<rename_many::RenameMany>,
+    /// The file each preview, beside and large, was last given, as it was then.
+    previewing: [Previewed; 2],
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
     folders: Folders,
     saver: Saver,
+    /// Where the preview goes when it shows: beside the folder or under it.
+    beside: settings::Preview,
+    /// The settings and folder views as this window last had them written or read.
+    written: (Settings, Folders),
     /// The folder's width as last drawn.
     width: std::cell::Cell<i32>,
 }
@@ -267,6 +302,13 @@ impl Files {
         }
     }
 
+    /// The size and the time of change of the file under the cursor.
+    fn stamp(&self) -> Option<(u64, i64)> {
+        let listing = self.listing();
+        let facts = listing.entry(listing.cursor)?.facts?;
+        Some((facts.size, facts.modified))
+    }
+
     /// The path under the cursor, and whether it is a folder.
     fn here(&self) -> Option<(PathBuf, bool)> {
         let listing = self.listing();
@@ -283,6 +325,15 @@ impl Files {
             Some((path, true)) => self.open(ui, path),
             Some((path, false)) => self.open_file(ui, path),
             None => {}
+        }
+    }
+
+    /// What the middle button does with the entry it was pressed on.
+    fn middle(&mut self, ui: &mut Ui<Self>) {
+        match (self.settings.middle, self.here()) {
+            (settings::Middle::Tab, Some((path, true))) => self.new_tab(ui, path),
+            (settings::Middle::Tab | settings::Middle::Open, _) => self.enter(ui),
+            (settings::Middle::Nothing, _) => {}
         }
     }
 
@@ -315,8 +366,12 @@ impl Files {
         self.save();
     }
 
-    fn save(&self) {
-        self.saver.save(self.settings.clone(), self.folders.clone());
+    /// Writes what has changed here since the last time, and nothing else: the files may have
+    /// been edited by hand or by another window.
+    fn save(&mut self) {
+        let now = (self.settings.clone(), self.folders.clone());
+        let before = std::mem::replace(&mut self.written, now.clone());
+        self.saver.save(before, now);
     }
 
     /// Has every tab show by the settings as they are now.
@@ -415,20 +470,21 @@ impl Files {
         };
         let sender = ui.sender();
         std::thread::spawn(move || {
-            let found = std::fs::metadata(&path).map(|found| found.is_dir());
+            let found = resolve(&path)
+                .and_then(|path| std::fs::metadata(&path).map(|found| (path, found.is_dir())));
             sender.post(Msg::Went(path, found));
         });
     }
 
-    fn went(&mut self, ui: &mut Ui<Self>, path: PathBuf, found: io::Result<bool>) {
+    fn went(&mut self, ui: &mut Ui<Self>, typed: PathBuf, found: io::Result<(PathBuf, bool)>) {
         match found {
-            Ok(true) => self.open(ui, path.components().collect()),
-            Ok(false) => {
+            Ok((path, true)) => self.open(ui, path),
+            Ok((path, false)) => {
                 let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
-                self.open(ui, folder.components().collect());
+                self.open(ui, folder.to_owned());
                 self.listing_mut().seek(vec![name.to_owned()]);
             }
-            Err(error) => ui.toast(format!("{}: {error}", path.to_string_lossy())),
+            Err(error) => ui.toast(format!("{}: {error}", typed.to_string_lossy())),
         }
     }
 
@@ -472,6 +528,16 @@ impl Files {
         }
     }
 
+    /// Which columns the list shows, from its head.
+    fn column_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
+        let items = Column::ALL.map(|column| {
+            let mut item = MenuItem::new(column.title(), Msg::Column(column));
+            item.hint = column.is_in(&self.settings.columns).then(|| "✓".to_owned());
+            item
+        });
+        ui.open(ContextMenu::new(items.into(), at));
+    }
+
     fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
         let item = |label: &str, key: &str, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
@@ -484,19 +550,29 @@ impl Files {
             item
         };
         let items = match on_row {
-            true => vec![
-                item("Open", "Enter", Msg::Enter),
-                item("Open in new tab", "", Msg::OpenInTab),
-                MenuItem::separator(),
-                item("Cut", "Ctrl+X", Msg::Cut),
-                item("Copy", "Ctrl+C", Msg::Copy),
-                paste,
-                item("Copy path", "yp", Msg::CopyPath),
-                MenuItem::separator(),
-                item("Rename", "F2", Msg::Rename),
-                item("Move to trash", "Del", Msg::Trash),
-                item("Delete for good", "Shift+Del", Msg::DeleteAsk),
-            ],
+            true => {
+                let mut items = vec![
+                    item("Open", "Enter", Msg::Enter),
+                    item("Open with…", "", Msg::OpenWith(false)),
+                    item("Always open with…", "", Msg::OpenWith(true)),
+                    item("Open in new tab", "", Msg::OpenInTab),
+                    MenuItem::separator(),
+                    item("Cut", "Ctrl+X", Msg::Cut),
+                    item("Copy", "Ctrl+C", Msg::Copy),
+                    paste,
+                    item("Copy path", "yp", Msg::CopyPath),
+                    MenuItem::separator(),
+                    item("Rename", "F2", Msg::Rename),
+                    item("Compress…", "", Msg::AskCompress),
+                    item("Permissions…", "", Msg::Permissions),
+                    item("Move to trash", "Del", Msg::Trash),
+                    item("Delete for good", "Shift+Del", Msg::DeleteAsk),
+                ];
+                if !self.archives().is_empty() {
+                    items.insert(1, item("Unpack here", "", Msg::Extract));
+                }
+                items
+            }
             false => vec![
                 item("New folder", "A", Msg::NewFolder),
                 item("New file", "a", Msg::NewFile),
@@ -525,33 +601,46 @@ impl Files {
         }
         if shows.big {
             ui.focus(panes.big);
+        } else if was.big {
+            ui.focus(panes.folder);
         }
+    }
+
+    fn toggle_side(&mut self, ui: &mut Ui<Self>) {
+        let side = !self.shows.side;
+        self.set_shows(ui, Shows { side, ..self.shows });
+        self.settings.preview = if side { self.beside } else { settings::Preview::Off };
+        self.save();
     }
 
     /// Has the previews that show follow the cursor.
     fn follow(&mut self, ui: &mut Ui<Self>) {
         let panes = self.panes;
-        let pane = match () {
-            () if self.shows.big => panes.big,
-            () if self.shows.side => panes.side,
+        let (pane, at) = match () {
+            () if self.shows.big => (panes.big, 1),
+            () if self.shows.side => (panes.side, 0),
             () => return,
         };
-        match self.here() {
-            Some((path, _)) => ui.with(self, pane, |preview, cx| preview.show(cx, &path)),
-            None => ui.with(self, pane, |preview, cx| preview.clear(cx)),
-        };
+        let now = self.here().map(|(path, _)| (path, self.stamp()));
+        // the preview keeps what it has of a path, so a changed file is put away first
+        let changed = matches!((&self.previewing[at], &now),
+            (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
+        self.previewing[at] = now.clone();
+        if changed || now.is_none() {
+            ui.with(self, pane, |preview, cx| preview.clear(cx));
+        }
+        if let Some((path, _)) = now {
+            ui.with(self, pane, |preview, cx| preview.show(cx, &path));
+        }
     }
 
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
         match event {
             PreviewEvent::Step(by) => self.listing_mut().step(by as isize, false),
-            PreviewEvent::Close => {
-                let shows = match self.shows.big {
-                    true => Shows { big: false, ..self.shows },
-                    false => Shows { side: false, ..self.shows },
-                };
-                self.set_shows(ui, shows);
+            PreviewEvent::Close if self.shows.big => {
+                self.set_shows(ui, Shows { big: false, ..self.shows });
             }
+            PreviewEvent::Close => self.toggle_side(ui),
             PreviewEvent::Shown(_) => {}
         }
     }
@@ -678,15 +767,7 @@ impl Files {
                     // plain keys: Ctrl with them is the terminal's own size
                     '+' | '=' if grid => self.resize_grid(1),
                     '-' if grid => self.resize_grid(-1),
-                    'i' => {
-                        self.set_shows(ui, Shows { side: !shows.side, ..shows });
-                        self.settings.preview = if shows.side {
-                            settings::Preview::Off
-                        } else {
-                            settings::Preview::Right
-                        };
-                        self.save();
-                    }
+                    'i' => self.toggle_side(ui),
                     'g' if pending == Some('g') => self.listing_mut().step(isize::MIN, false),
                     'y' if pending == Some('y') => self.hold(ui, false),
                     'd' if pending == Some('d') => self.hold(ui, true),
@@ -818,6 +899,28 @@ impl App for Files {
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::OpenSettings => self.open_settings(ui),
+            Msg::Column(column) => {
+                let at = settings::OPTIONS.iter().position(|option| option.name == "columns");
+                let word = column.toggled(&self.settings.columns);
+                if let Some(at) = at {
+                    self.set(ui, at, &word);
+                }
+            }
+            Msg::OpenWith(always) => self.open_with(ui, always),
+            Msg::Programs(found) => self.pick_program(ui, found),
+            Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
+            Msg::Extract => self.extract_here(ui),
+            Msg::Unlock(archive, into, word) => {
+                self.extract(ui, archive, into, Some(word.into()));
+            }
+            Msg::AskCompress => self.ask_compress(ui),
+            Msg::Compress(sources, folder, name) => self.compress(ui, sources, &folder, &name),
+            Msg::Permissions => self.open_permissions(ui),
+            Msg::Permit(bit, on) => self.permit(ui, bit, on),
+            Msg::Deep(deep) => self.set_deep(deep),
+            Msg::RenameRule(field, text) => self.rename_rule(ui, field, text),
+            Msg::RenameChip(chip) => self.rename_chip(ui, chip),
+            Msg::RenamePlanned(serial, plan) => self.rename_planned(serial, plan),
             Msg::Set(at, word) => self.set(ui, at, &word),
             Msg::EditSetting(at) => self.edit_setting(ui, at),
             Msg::TrashNow(modal, paths) => {
@@ -894,11 +997,17 @@ fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
 
 /// Under a previewed file's name: "3.0 kB · Today 12:44 · Picture".
 fn detail(facts: &crate::preview::Facts) -> String {
-    let mut said = vec![format::size(facts.size)];
+    // a folder's size is its list's, and its name's ending says nothing
+    let folder = facts.mime == "inode/directory";
+    let mut said = Vec::new();
+    if !folder {
+        said.push(format::size(facts.size));
+    }
     if let Some(time) = facts.modified {
         said.push(format::date(time, std::time::SystemTime::now()));
     }
-    let kind = facts.path.file_name().map(|name| kind::Kind::of(crate::read::Kind::File, name));
+    let of = if folder { crate::read::Kind::Folder } else { crate::read::Kind::File };
+    let kind = facts.path.file_name().map(|name| kind::Kind::of(of, name));
     said.extend(kind.map(|kind| kind.word().to_owned()));
     said.join(" · ")
 }
@@ -910,6 +1019,20 @@ fn types(dirs: &desktop::Dirs) -> Types {
 }
 
 /// The window on `home`, without a terminal yet.
+/// Puts the preview under the folder or beside it. They get half each, so that a small window
+/// keeps its names; a large one gives the folder the rest.
+fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
+    let below = at == settings::Preview::Below;
+    if let Some(style) = ui.style_mut(panes.content) {
+        style.direction = if below { Direction::Column } else { Direction::Row };
+    }
+    if let Some(style) = ui.style_mut(panes.side) {
+        style.grow = 1.0;
+        (style.max_width, style.max_height) =
+            if below { (None, Some(BELOW)) } else { (Some(PREVIEW), None) };
+    }
+}
+
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let loaded = Settings::load(&env.settings);
     let said = loaded.settings;
@@ -934,14 +1057,16 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let folder = ui.add(content, Pane::default());
     let side = ui.add(content, preview());
     let big = ui.add(page, preview());
-    let panes = Panes { split, side, big };
+    let panes = Panes { split, content, folder, side, big };
     for id in [folder.raw(), big.raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.grow = 1.0;
         }
     }
-    if let Some(style) = ui.style_mut(side) {
-        style.width = Some(PREVIEW);
+    for id in [folder.raw(), side.raw()] {
+        if let Some(style) = ui.style_mut(id) {
+            style.basis = Some(0.0);
+        }
     }
     for id in [side, big] {
         ui.on(id, |event| Some(Msg::Preview(event)));
@@ -950,6 +1075,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         ui.set_collapsed(id, true);
     }
     let shows = Shows { side: said.preview != settings::Preview::Off, ..Shows::default() };
+    place_preview(ui, panes, said.preview);
     ui.set_collapsed(side, !shows.side);
     let pictures = Pictures::default();
     let sender = ui.sender();
@@ -968,7 +1094,12 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         drives: Vec::new(),
         cut_off: Vec::new(),
         saver: Saver::start(env.settings.clone(), ui.sender()),
+        beside: match said.preview {
+            settings::Preview::Off => settings::Preview::Right,
+            at => at,
+        },
         folders: Folders::load(&env.settings),
+        written: (said.clone(), Folders::load(&env.settings)),
         env,
         tabs: Vec::new(),
         current: 0,
@@ -986,6 +1117,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         panes,
         shows,
         pictures,
+        previewing: [None, None],
+        permissions: Default::default(),
+        renaming: None,
         across: 1,
     };
     let tab = files.tab_on(ui, start);
@@ -1003,19 +1137,32 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     files
 }
 
+/// The path without its `..`: what stands above a link is above the folder it leads to, so only
+/// the disk can say. May wait for a disk.
+pub fn resolve(path: &Path) -> io::Result<PathBuf> {
+    if path.components().any(|part| part == Component::ParentDir) {
+        path.canonicalize()
+    } else {
+        Ok(path.components().collect())
+    }
+}
+
+/// Settings and folder views, as they were and as they are now.
+type Kept = (Settings, Folders);
+
 /// Writes settings on a thread of its own, one after another; the last are written before the
 /// program ends.
 struct Saver {
-    send: Option<mpsc::Sender<(Settings, Folders)>>,
+    send: Option<mpsc::Sender<(Kept, Kept)>>,
     thread: Option<std::thread::JoinHandle<()>>,
 }
 
 impl Saver {
     fn start(config: PathBuf, sender: Sender<Files>) -> Saver {
-        let (send, got) = mpsc::channel::<(Settings, Folders)>();
+        let (send, got) = mpsc::channel::<(Kept, Kept)>();
         let thread = std::thread::spawn(move || {
-            for (settings, folders) in got {
-                if let Err(error) = settings.save(&config).and_then(|()| folders.save(&config)) {
+            for (before, now) in got {
+                if let Err(error) = keep(&config, &before, &now) {
                     sender.post(Msg::Say(format!("Settings not kept: {error}")));
                 }
             }
@@ -1023,11 +1170,27 @@ impl Saver {
         Saver { send: Some(send), thread: Some(thread) }
     }
 
-    fn save(&self, settings: Settings, folders: Folders) {
+    fn save(&self, before: Kept, now: Kept) {
         if let Some(send) = &self.send {
-            let _ = send.send((settings, folders));
+            let _ = send.send((before, now));
         }
     }
+}
+
+/// Puts what differs between `before` and `now` into the files as they are on the disk.
+fn keep(config: &Path, before: &Kept, now: &Kept) -> io::Result<()> {
+    std::fs::create_dir_all(config)?;
+    let mut settings = Settings::load(config).settings;
+    for option in settings::OPTIONS {
+        let new = (option.get)(&now.0);
+        if new != (option.get)(&before.0) {
+            (option.set)(&mut settings, &new);
+        }
+    }
+    settings.save(config)?;
+    let mut folders = Folders::load(config);
+    folders.take(&before.1, &now.1);
+    folders.save(config)
 }
 
 impl Drop for Saver {
@@ -1090,6 +1253,7 @@ pub fn run(start: Start) -> io::Result<()> {
 
 #[cfg(test)]
 mod tests {
+    use qxtui::terminal::{MouseEvent, MouseKind};
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1133,6 +1297,11 @@ mod tests {
     fn press(ui: &mut Ui<Files>, app: &mut Files, ch: char, ctrl: bool) {
         let key = KeyEvent { ch, ctrl, ..KeyEvent::of(Key::Char) };
         ui.dispatch_key(app, &key);
+    }
+
+    fn key(ui: &mut Ui<Files>, app: &mut Files, key: Key) {
+        ui.dispatch_key(app, &KeyEvent::of(key));
+        ui.frame(app, &mut Vec::new());
     }
 
     #[test]
@@ -1207,6 +1376,17 @@ mod tests {
     }
 
     #[test]
+    fn a_typed_path_with_two_dots_names_the_folder_above() {
+        let (mut ui, mut app, home) = window("app-dots");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.go(&mut ui, "box");
+        until(&mut ui, &mut app, |app| app.tab().folder.path().ends_with("box"));
+        app.go(&mut ui, "..");
+        let above = home.canonicalize().unwrap();
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == above);
+    }
+
+    #[test]
     fn a_setting_is_done_and_written_down() {
         let (mut ui, mut app, home) = window("app-settings");
         std::fs::write(home.join(".dot"), "x").unwrap();
@@ -1222,5 +1402,105 @@ mod tests {
         until(&mut ui, &mut app, |app| app.across > 1);
         press(&mut ui, &mut app, ',', false);
         ui.frame(&mut app, &mut Vec::new());
+    }
+
+    #[test]
+    fn several_are_renamed_at_once_and_an_archive_is_made_and_unpacked() {
+        let (mut ui, mut app, home) = window("app-actions");
+        for name in ["one.txt", "two.txt"] {
+            std::fs::write(home.join(name), name).unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 4);
+        let pair = vec![home.join("one.txt"), home.join("two.txt")];
+        app.rename_many(&mut ui, pair.clone());
+        app.rename_rule(&mut ui, rename_many::Field::Template, "n{n}{ext}".into());
+        until(&mut ui, &mut app, |app| app.rename_chip_ready());
+        app.rename_chip(&mut ui, 0);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("n2.txt").exists());
+        assert!(!home.join("one.txt").exists());
+        let pair = vec![home.join("n1.txt"), home.join("n2.txt")];
+        app.compress(&mut ui, pair, &home, "both.zip");
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("both.zip").exists());
+        app.extract(&mut ui, home.join("both.zip"), home.join("box"), None);
+        until(&mut ui, &mut app, |app| {
+            app.jobs.is_empty() && home.join("box/both/n1.txt").exists()
+        });
+    }
+
+    #[test]
+    fn large_and_back_gives_the_keyboard_to_the_folder() {
+        let (mut ui, mut app, _) = window("app-focus");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        for _ in 0..2 {
+            key(&mut ui, &mut app, Key::Space);
+            assert!(app.shows.big);
+            key(&mut ui, &mut app, Key::Space);
+            assert!(!app.shows.big && !app.shows.side);
+        }
+    }
+
+    #[test]
+    fn the_preview_goes_below_and_comes_back_there() {
+        let (mut ui, mut app, _) = window("app-below");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let at = settings::OPTIONS.iter().position(|option| option.name == "preview").unwrap();
+        app.set(&mut ui, at, "below");
+        for _ in 0..2 {
+            ui.frame(&mut app, &mut Vec::new());
+            let (folder, side) = (ui.rect(app.panes.folder), ui.rect(app.panes.side));
+            assert!(side.y >= folder.y + folder.h && side.w == folder.w, "{folder:?} {side:?}");
+            press(&mut ui, &mut app, 'i', false);
+            ui.frame(&mut app, &mut Vec::new());
+            press(&mut ui, &mut app, 'i', false);
+        }
+    }
+
+    #[test]
+    fn one_click_or_two_open_a_folder_and_the_middle_one_opens_a_tab() {
+        let (mut ui, mut app, home) = window("app-clicks");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        let pane = ui.rect(app.panes.folder);
+        // the folder "box" is the first row under the head
+        let row = (pane.y..pane.y + pane.h)
+            .find(|&y| Pane::index(&app, pane.w, 4, y - pane.y) == Some(0))
+            .unwrap();
+        let click = |ui: &mut Ui<Files>, app: &mut Files, button| {
+            for kind in [MouseKind::Press, MouseKind::Release] {
+                let (x, y, px, py) = (pane.x + 4, row, -1, -1);
+                let (shift, ctrl, alt) = (false, false, false);
+                let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+                ui.dispatch_mouse(app, &event);
+            }
+            ui.frame(app, &mut Vec::new());
+        };
+        click(&mut ui, &mut app, 0);
+        assert_eq!(app.tab().folder.path(), home);
+        click(&mut ui, &mut app, 1);
+        assert_eq!((app.tabs.len(), app.tab().folder.path()), (2, home.join("box").as_path()));
+        app.close_tab(&mut ui, 1);
+        ui.frame(&mut app, &mut Vec::new());
+        let at = settings::OPTIONS.iter().position(|option| option.name == "open").unwrap();
+        app.set(&mut ui, at, "single");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.frame(&mut app, &mut Vec::new());
+        click(&mut ui, &mut app, 0);
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box"));
+    }
+
+    #[test]
+    fn a_hand_edit_outlives_the_next_save() {
+        let (mut ui, mut app, _) = window("app-hand-edit");
+        let config = app.env.settings.clone();
+        std::fs::create_dir_all(&config).unwrap();
+        let mut hand = Settings::load(&config).settings;
+        hand.ask_trash = false;
+        hand.save(&config).unwrap();
+        let at = settings::OPTIONS.iter().position(|option| option.name == "hidden").unwrap();
+        app.set(&mut ui, at, "on");
+        drop(app);
+        let kept = Settings::load(&config).settings;
+        assert!(kept.hidden && !kept.ask_trash);
     }
 }

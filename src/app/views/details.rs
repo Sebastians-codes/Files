@@ -23,63 +23,147 @@ pub fn flow(width: i32) -> Flow {
 }
 
 /// The column whose head is on cell `x`.
-pub fn column(width: i32, x: i32) -> Sort {
-    columns(width).at(x)
+pub fn column(setting: &str, width: i32, x: i32) -> Sort {
+    let columns = columns(setting, width);
+    let shown = columns.shown.iter().rev().find(|shown| x >= shown.x - 1);
+    shown.map_or(Sort::Name, |shown| shown.column.sort())
+}
+
+/// A column after the name. In the settings it is `word`, or `word:width`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Column {
+    Size,
+    Modified,
+    Kind,
+    Accessed,
+    Created,
+    Permissions,
+}
+
+impl Column {
+    pub const ALL: [Column; 6] = [
+        Column::Size,
+        Column::Modified,
+        Column::Kind,
+        Column::Accessed,
+        Column::Created,
+        Column::Permissions,
+    ];
+
+    fn word(self) -> &'static str {
+        match self {
+            Column::Size => "size",
+            Column::Modified => "modified",
+            Column::Kind => "kind",
+            Column::Accessed => "accessed",
+            Column::Created => "created",
+            Column::Permissions => "permissions",
+        }
+    }
+
+    pub fn title(self) -> &'static str {
+        match self {
+            Column::Size => "Size",
+            Column::Modified => "Modified",
+            Column::Kind => "Kind",
+            Column::Accessed => "Accessed",
+            Column::Created => "Created",
+            Column::Permissions => "Permissions",
+        }
+    }
+
+    fn wide(self) -> i32 {
+        match self {
+            Column::Modified | Column::Accessed | Column::Created => 14,
+            Column::Size | Column::Kind => 10,
+            Column::Permissions => 11,
+        }
+    }
+
+    fn sort(self) -> Sort {
+        match self {
+            Column::Size => Sort::Size,
+            Column::Modified => Sort::Modified,
+            Column::Kind => Sort::Extension,
+            Column::Accessed => Sort::Accessed,
+            Column::Created => Sort::Created,
+            Column::Permissions => Sort::Mode,
+        }
+    }
+
+    /// The columns of `setting`, each with its width; what names none is passed over.
+    fn listed(setting: &str) -> impl Iterator<Item = (Column, i32)> {
+        setting.split(',').filter_map(|part| {
+            let (word, wide) = part.split_once(':').unwrap_or((part, ""));
+            let column = Column::ALL.into_iter().find(|c| c.word() == word.trim())?;
+            Some((column, wide.trim().parse().unwrap_or(column.wide()).clamp(4, 40)))
+        })
+    }
+
+    pub fn is_in(self, setting: &str) -> bool {
+        Column::listed(setting).any(|(column, _)| column == self)
+    }
+
+    /// `setting` with this column taken out, or put in before the first that comes after it.
+    pub fn toggled(self, setting: &str) -> String {
+        let mut parts: Vec<&str> = setting.split(',').filter(|part| !part.is_empty()).collect();
+        if self.is_in(setting) {
+            parts.retain(|part| !self.is_in(part));
+        } else {
+            let after = |part: &&str| {
+                Column::listed(part).any(|(column, _)| column as usize > self as usize)
+            };
+            let at = parts.iter().position(after).unwrap_or(parts.len());
+            parts.insert(at, self.word());
+        }
+        parts.join(",")
+    }
+}
+
+#[derive(Clone, Copy)]
+struct Shown {
+    column: Column,
+    x: i32,
+    wide: i32,
 }
 
 struct Columns {
-    size: Option<i32>,
-    modified: Option<i32>,
-    kind: Option<i32>,
+    shown: Vec<Shown>,
     /// Where the name ends.
     name_end: i32,
 }
 
-const SIZE: i32 = 10;
-const MODIFIED: i32 = 14;
-const KIND: i32 = 10;
-
-/// Which columns fit, and where each begins. The name keeps at least 24 cells.
-fn columns(width: i32) -> Columns {
-    let mut end = width - 2;
-    let mut fit = |wide: i32, needed: i32| {
-        (width >= needed).then(|| {
-            end -= wide + 2;
-            end + 2
-        })
-    };
-    let kind = fit(KIND, 72);
-    let modified = fit(MODIFIED, 56);
-    let size = fit(SIZE, 32);
-    Columns { size, modified, kind, name_end: end }
-}
-
-impl Columns {
-    fn at(&self, x: i32) -> Sort {
-        let starts = |column: Option<i32>| column.is_some_and(|start| x >= start - 1);
-        if starts(self.kind) {
-            Sort::Extension
-        } else if starts(self.modified) {
-            Sort::Modified
-        } else if starts(self.size) {
-            Sort::Size
-        } else {
-            Sort::Name
+/// Which of the chosen columns fit, and where each begins. The first leaves the name 18 cells,
+/// the others 26.
+fn columns(setting: &str, width: i32) -> Columns {
+    let mut fitting: Vec<(Column, i32)> = Vec::new();
+    let mut taken = 0;
+    for (column, wide) in Column::listed(setting) {
+        let name = if fitting.is_empty() { 18 } else { 26 };
+        if taken + wide + 2 > width - 2 - name {
+            break;
         }
+        taken += wide + 2;
+        fitting.push((column, wide));
     }
+    let mut end = width - 2;
+    let mut shown: Vec<Shown> = fitting
+        .into_iter()
+        .rev()
+        .map(|(column, wide)| {
+            end -= wide + 2;
+            Shown { column, x: end + 2, wide }
+        })
+        .collect();
+    shown.reverse();
+    Columns { shown, name_end: end }
 }
 
 fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
     let listing = cx.app.listing();
     let theme = canvas.theme();
-    let heads = [
-        (Some(3), Sort::Name, "Name"),
-        (columns.size, Sort::Size, "Size"),
-        (columns.modified, Sort::Modified, "Modified"),
-        (columns.kind, Sort::Extension, "Kind"),
-    ];
-    for (x, column, title) in heads {
-        let Some(x) = x else { continue };
+    let after = columns.shown.iter().map(|s| (s.x, s.wide, s.column.sort(), s.column.title()));
+    for (x, wide, column, title) in std::iter::once((3, 0, Sort::Name, "Name")).chain(after) {
         let sorted = listing.look.sort == column;
         let style = ink(if sorted { theme.text } else { theme.dim }, theme.panel_bg);
         let arrow = match (sorted, listing.look.descending) {
@@ -90,7 +174,7 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
         let said = format!("{title}{arrow}");
         // the sizes stand at the right of their column, and so does its head
         let x = match column {
-            Sort::Size => x + SIZE - said.chars().count() as i32,
+            Sort::Size => x + wide - said.chars().count() as i32,
             _ => x,
         };
         canvas.text(x, 0, &said, style);
@@ -144,19 +228,39 @@ fn row(
     if cursor {
         canvas.style(5, y, wrote, Style::BOLD);
     }
-    let facts = entry.facts;
-    if let (Some(x), Some(facts), false) = (c.size, facts, entry.is_folder()) {
-        let said = format::size(facts.size);
-        canvas.text(x + SIZE - said.chars().count() as i32, y, &said, quiet);
+    let Some(facts) = entry.facts else { return };
+    let date = |nanos: i64| {
+        let since = u64::try_from(nanos).unwrap_or(0);
+        format::date(UNIX_EPOCH + Duration::from_nanos(since), SystemTime::now())
+    };
+    for &Shown { column, x, wide } in &c.shown {
+        let said = match column {
+            Column::Size if entry.is_folder() => continue,
+            Column::Size => {
+                let said = format::size(facts.size);
+                canvas.text(x + wide - said.chars().count() as i32, y, &said, quiet);
+                continue;
+            }
+            Column::Modified => date(facts.modified),
+            Column::Accessed => date(facts.accessed),
+            Column::Created => match facts.created {
+                Some(created) => date(created),
+                None => continue,
+            },
+            Column::Permissions => permissions(facts.mode),
+            Column::Kind => {
+                canvas.text_fit(x, y, wide, kind.word(), quiet);
+                continue;
+            }
+        };
+        canvas.text_fit(x, y, wide, &said, quiet);
     }
-    if let (Some(x), Some(facts)) = (c.modified, facts) {
-        let since = u64::try_from(facts.modified).unwrap_or(0);
-        let time = UNIX_EPOCH + Duration::from_nanos(since);
-        canvas.text_fit(x, y, MODIFIED, &format::date(time, SystemTime::now()), quiet);
-    }
-    if let Some(x) = c.kind {
-        canvas.text_fit(x, y, KIND, kind.word(), quiet);
-    }
+}
+
+/// The permission bits as `ls` writes them.
+fn permissions(mode: u16) -> String {
+    let bit = |shift: u32, letter| if mode & (1 << shift) != 0 { letter } else { '-' };
+    (0..9).rev().map(|at| bit(at, ['x', 'w', 'r'][at as usize % 3])).collect()
 }
 
 pub fn paint(
@@ -165,7 +269,7 @@ pub fn paint(
     shown: Range<usize>,
     hover: Option<usize>,
 ) {
-    let columns = columns(canvas.width());
+    let columns = columns(&cx.app.settings.columns, canvas.width());
     head(cx, canvas, &columns);
     let listing = cx.app.listing();
     let lit = |at: usize| listing.entry(at).is_some_and(|entry| lit(cx.app, &entry, at));
@@ -189,5 +293,26 @@ pub fn paint(
         let Some(entry) = listing.entry(at) else { continue };
         let state = (lit(at), at == listing.cursor, hover == Some(at), cut(cx.app, &entry));
         row(canvas, y(at), &entry, state, &columns);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn columns_are_chosen_fit_the_width_and_answer_their_heads() {
+        let titles = |setting: &str, width| {
+            columns(setting, width).shown.iter().map(|s| s.column.title()).collect::<Vec<_>>()
+        };
+        assert_eq!(titles("size,modified,kind", 120), ["Size", "Modified", "Kind"]);
+        assert_eq!(titles("size,modified,kind", 31), [""; 0]);
+        assert_eq!(titles("kind, size:20,nothing", 120), ["Kind", "Size"]);
+        assert_eq!(column("permissions", 80, 70), Sort::Mode);
+        assert_eq!(column("permissions", 80, 3), Sort::Name);
+        assert_eq!(Column::Kind.toggled("size,modified"), "size,modified,kind");
+        assert_eq!(Column::Modified.toggled("size,kind"), "size,modified,kind");
+        assert_eq!(Column::Size.toggled("size:8,kind"), "kind");
+        assert_eq!(permissions(0o754), "rwxr-xr--");
     }
 }

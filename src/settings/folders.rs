@@ -61,6 +61,21 @@ impl Folders {
         write(folder, NAME, &out)
     }
 
+    /// Takes over what became different from `before` to `now`, and leaves every other folder.
+    pub fn take(&mut self, before: &Folders, now: &Folders) {
+        for (path, _) in &before.own {
+            if !now.own.iter().any(|(of, _)| of == path) {
+                self.forget(path);
+            }
+        }
+        for one in now.own.iter().filter(|one| !before.own.contains(one)) {
+            self.forget(&one.0);
+            self.own.push(one.clone());
+        }
+        let over = self.own.len().saturating_sub(KEPT);
+        self.own.drain(..over);
+    }
+
     /// How `path` is looked at.
     pub fn view(&self, path: &Path, settings: &Settings) -> FolderView {
         let own = self.own.iter().rev().find(|(of, _)| of == path);

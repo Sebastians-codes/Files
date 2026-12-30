@@ -26,31 +26,36 @@ pub trait Choice: Copy + PartialEq + 'static {
     }
 }
 
-/// An enum that is a [`Choice`], its values in the order the page offers them.
+/// An enum that is a [`Choice`], offered in the order written; the default is the one after
+/// `starts`, else the first.
 macro_rules! choice {
-    ($(#[$doc:meta])* $name:ident($default:ident) {
+    ($(#[$doc:meta])* $name:ident $(starts $default:ident)? {
+        $first:ident = $first_word:literal $first_said:literal,
         $($variant:ident = $word:literal $said:literal,)+
     }) => {
         $(#[$doc])*
         #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $name {
+            $first,
             $($variant,)+
         }
 
         impl Default for $name {
-            fn default() -> $name {
-                $name::$default
+            fn default() -> Self {
+                [$($name::$default,)? $name::$first][0]
             }
         }
 
         impl Choice for $name {
-            const ALL: &'static [($name, &'static str, &'static str)] =
-                &[$(($name::$variant, $word, $said),)+];
+            const ALL: &'static [($name, &'static str, &'static str)] = &[
+                ($name::$first, $first_word, $first_said),
+                $(($name::$variant, $word, $said),)+
+            ];
         }
     };
 }
 
-choice!(View(Details) {
+choice!(View {
     Details = "details" "Details",
     Compact = "compact" "Compact",
     Grid = "grid" "Grid",
@@ -58,76 +63,76 @@ choice!(View(Details) {
     Columns = "columns" "Columns",
     Tree = "tree" "Tree",
 });
-choice!(GridSize(Medium) {
+choice!(GridSize starts Medium {
     Tiny = "tiny" "Tiny",
     Small = "small" "Small",
     Medium = "medium" "Medium",
     Large = "large" "Large",
     Huge = "huge" "Huge",
 });
-choice!(Rows(Normal) {
+choice!(Rows starts Normal {
     Tight = "tight" "Tight",
     Normal = "normal" "Normal",
     Roomy = "roomy" "Roomy",
 });
-choice!(Preview(Off) {
+choice!(Preview {
     Off = "off" "Off",
     Right = "right" "Right",
     Below = "below" "Below",
 });
-choice!(Group(None) {
+choice!(Group {
     None = "none" "Not grouped",
     Kind = "kind" "Kind",
     Date = "date" "Date",
     Size = "size" "Size",
     Letter = "letter" "First letter",
 });
-choice!(Sizes(Decimal) {
+choice!(Sizes {
     Decimal = "decimal" "1.2 MB",
     Binary = "binary" "1.2 MiB",
     Bytes = "bytes" "Bytes",
 });
-choice!(Dates(Friendly) {
+choice!(Dates {
     Friendly = "friendly" "Today 12:44",
     Full = "full" "In full",
     Ago = "ago" "How long ago",
 });
-choice!(Clicks(Two) {
+choice!(Clicks {
     Two = "double" "Two clicks",
     One = "single" "One click",
 });
-choice!(Enter(Open) {
+choice!(Enter {
     Open = "open" "Open",
     Rename = "rename" "Rename",
 });
-choice!(Space(Preview) {
+choice!(Space {
     Preview = "preview" "Preview",
     Mark = "mark" "Mark",
 });
-choice!(Backspace(Up) {
+choice!(Backspace {
     Up = "up" "Folder above",
     Back = "back" "Folder before",
 });
-choice!(Middle(Tab) {
+choice!(Middle {
     Tab = "tab" "Open in a new tab",
     Open = "open" "Open",
     Nothing = "nothing" "Nothing",
 });
-choice!(Opens(Here) {
+choice!(Opens {
     Here = "here" "Here",
     Tab = "tab" "In a new tab",
 });
-choice!(Start(Home) {
+choice!(Start {
     Home = "home" "Home",
     Last = "last" "The last tabs",
     Folder = "folder" "A folder",
 });
-choice!(Drag(Ask) {
+choice!(Drag {
     Ask = "ask" "Ask",
     Move = "move" "Move",
     Copy = "copy" "Copy",
 });
-choice!(Keys(Files) {
+choice!(Keys {
     Files = "files" "files' own",
     Vi = "vi" "Like vi",
 });
@@ -293,30 +298,6 @@ macro_rules! setting {
     };
 }
 
-/// Settings, and values of one, that nothing obeys yet: the page leaves them out, so that nobody
-/// turns a switch without effect. The file takes them all the same.
-pub const NOT_YET: &[(&str, Option<&str>)] = &[
-    ("view", Some("compact")),
-    ("view", Some("gallery")),
-    ("view", Some("columns")),
-    ("view", Some("tree")),
-    ("rows", None),
-    ("cursor-details", None),
-    ("git", None),
-    ("grid-for-pictures", None),
-    ("group", None),
-    ("endings", None),
-    ("columns", None),
-    ("open", None),
-    ("middle-click", None),
-    ("drag", None),
-    ("split", None),
-    ("follow-links", None),
-    ("keys", None),
-    ("preview", Some("below")),
-    ("start", Some("last")),
-];
-
 pub const OPTIONS: &[Setting] = &[
     setting!(choice "Views", "view", "View", view: View),
     setting!(choice "Views", "grid-size", "Size in the grid", grid_size: GridSize),
@@ -327,7 +308,7 @@ pub const OPTIONS: &[Setting] = &[
     Setting {
         name: "thumbnail-limit",
         group: "Views",
-        title: "No thumbnail for files over (MB, 0: no limit)",
+        title: "No thumbnail for files over (MB)",
         values: || Values::Number,
         get: |s| s.thumbnail_limit.to_string(),
         set: |s, word| put(&mut s.thumbnail_limit, word.parse().ok()),

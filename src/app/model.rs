@@ -18,8 +18,6 @@ pub enum Take {
     Range,
 }
 
-/// Rows are numbers on the screen and [`Id`]s underneath: the folder changes and is sorted
-/// again under the cursor, which stays on its file.
 /// Orders the user's doings with the jobs started between them.
 static CLOCK: AtomicU64 = AtomicU64::new(0);
 
@@ -27,6 +25,8 @@ pub fn tick() -> u64 {
     CLOCK.fetch_add(1, Ordering::Relaxed) + 1
 }
 
+/// Rows are numbers on the screen and [`Id`]s underneath: the folder changes and is sorted
+/// again under the cursor, which stays on its file.
 #[derive(Default)]
 pub struct Listing {
     pub shown: Option<Shown>,

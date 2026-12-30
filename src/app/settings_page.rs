@@ -4,8 +4,28 @@
 use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
-use super::{Files, Msg, Shows, format};
-use crate::settings::{self, NOT_YET, OPTIONS, Preview, Values};
+use super::{Files, Msg, Shows, format, place_preview};
+use crate::settings::{OPTIONS, Preview, Values};
+
+/// Options that do nothing yet: each comes back with what it does.
+const NOT_YET: &[&str] = &[
+    "rows",
+    "cursor-details",
+    "git",
+    "grid-for-pictures",
+    "group",
+    "endings",
+    "drag",
+    "split",
+    "follow-links",
+    "keys",
+    "start",
+    "start-folder",
+];
+
+/// Choices of the others that do nothing yet.
+const NOT_YET_CHOICES: &[(&str, &str)] =
+    &[("view", "compact"), ("view", "gallery"), ("view", "columns"), ("view", "tree")];
 
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)
@@ -20,8 +40,10 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
             move |on| Msg::Set(at, if on { "on" } else { "off" }.to_owned()),
         ),
         Values::Choice(choices) => {
-            let works = |one: &(&str, &str)| !NOT_YET.contains(&(option.name, Some(one.0)));
-            let (words, said): (Vec<_>, Vec<_>) = choices.into_iter().filter(works).unzip();
+            let (words, said): (Vec<_>, Vec<_>) = choices
+                .into_iter()
+                .filter(|(word, _)| !NOT_YET_CHOICES.contains(&(option.name, *word)))
+                .unzip();
             let get = words.clone();
             Setting::choice(
                 option.title,
@@ -45,9 +67,10 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
 impl Files {
     pub fn open_settings(&mut self, ui: &mut Ui<Self>) {
         let mut sections: Vec<(&str, Vec<Setting<Files>>)> = Vec::new();
-        let works =
-            |option: &(usize, &settings::Setting)| !NOT_YET.contains(&(option.1.name, None));
-        for (at, option) in OPTIONS.iter().enumerate().filter(works) {
+        for (at, option) in OPTIONS.iter().enumerate() {
+            if NOT_YET.contains(&option.name) {
+                continue;
+            }
             let item = row(self, at);
             match sections.last_mut() {
                 Some((group, items)) if *group == option.group => items.push(item),
@@ -82,6 +105,10 @@ impl Files {
         self.look_again();
         if before.preview != now.preview {
             let side = now.preview != Preview::Off;
+            if side {
+                self.beside = now.preview;
+                place_preview(ui, self.panes, now.preview);
+            }
             self.set_shows(ui, Shows { side, ..self.shows });
         }
         self.save();

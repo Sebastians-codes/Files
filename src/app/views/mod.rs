@@ -2,6 +2,7 @@
 //! scrolling are the same in all of them; a view only places its entries and draws them.
 
 mod details;
+pub use details::Column;
 mod grid;
 
 use qxtui::core::canvas::{Canvas, PartState};
@@ -108,7 +109,7 @@ impl Pane {
         app.listing_mut().offset = offset.min(view.total - view.visible).max(0);
     }
 
-    fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
+    pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
         let listing = app.listing();
         Flow::new(app.mode(width), width).at(x, y, listing.offset, listing.len())
     }
@@ -167,7 +168,7 @@ impl Widget<Files> for Pane {
             State::Ready if shown.is_empty() && shown.filtered > 0 => {
                 Some("Nothing here has that name".to_owned())
             }
-            State::Ready if shown.is_empty() => Some("This folder is empty".to_owned()),
+            State::Ready if shown.is_empty() => Some("Empty folder".to_owned()),
             _ => None,
         });
         if let Some(said) = said {
@@ -219,12 +220,14 @@ impl Widget<Files> for Pane {
                     return std::mem::replace(&mut self.hover, at) != at;
                 }
             },
-            MouseKind::Press if y < flow.head => {
-                if event.button != 0 {
-                    return false;
+            MouseKind::Press if y < flow.head => match event.button {
+                0 => {
+                    let sort = details::column(&cx.app.settings.columns, rect.w, x);
+                    cx.app.sort_by(sort);
                 }
-                cx.app.sort_by(details::column(rect.w, x));
-            }
+                2 => cx.app.column_menu(&mut cx.ui, qxtui::Point::new(event.x, event.y)),
+                _ => return false,
+            },
             MouseKind::Press if x == rect.w - 1 && view.total > view.visible => {
                 let cell = cx.ui.cell_pixels().h;
                 self.grab = Some(track.grab(point, cell, view));
@@ -242,7 +245,8 @@ impl Widget<Files> for Pane {
     }
 
     fn double_click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
-        if at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
+        let two = cx.app.settings.clicks == crate::settings::Clicks::Two;
+        if two && at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
             cx.app.enter(&mut cx.ui);
         }
     }
