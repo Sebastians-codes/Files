@@ -1354,6 +1354,11 @@ impl App for Files {
     }
 
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        // a window made small folds the preview away, and what is not to be seen keeps no keys
+        let side = ui.rect(self.panes.side);
+        if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
+            ui.focus(self.panes.folder);
+        }
         self.rename_key(ui, key)
     }
 
@@ -2335,6 +2340,22 @@ mod tests {
         ui.frame(&mut app, &mut Vec::new());
         assert!(app.tab().usage.is_some());
         q(&mut ui, &mut app, "disk use");
+    }
+
+    #[test]
+    fn a_preview_folded_by_a_small_window_keeps_no_keys() {
+        let (mut ui, mut app, _) = window("app-folded");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        for _ in 0..3 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        ui.focus(app.panes.side);
+        ui.resize(40, 30);
+        for _ in 0..3 {
+            ui.frame(&mut app, &mut Vec::new());
+        }
+        key(&mut ui, &mut app, Key::Space);
+        assert!(app.shows.big, "the folder's Space, at the first press");
     }
 
     /// The folder's and the preview's rects once all is laid out.
