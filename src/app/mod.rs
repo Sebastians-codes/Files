@@ -2051,6 +2051,9 @@ pub(super) mod tests {
     struct Local(HeadlessTerminal);
 
     impl Terminal for Local {
+        fn pointed_cell(&self, cell: (u16, u16)) -> Option<qxtui::Point> {
+            self.0.pointed_cell(cell)
+        }
         fn is_local(&self) -> bool {
             true
         }
@@ -2226,6 +2229,17 @@ pub(super) mod tests {
         input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
         ui.turn(&mut app);
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+    }
+
+    #[test]
+    fn a_pasted_path_goes_where_the_desktop_says_the_pointer_is() {
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-placed");
+        let (x, y) = cell_of(&mut ui, &mut app, "box");
+        input.point_at(Some(qxtui::Point::new(x as i32, y as i32)));
+        input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
+        ui.turn(&mut app);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/c").exists());
+        assert!(!home.join("c").exists() && from.join("c").exists());
     }
 
     #[test]
