@@ -6,7 +6,7 @@ use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::{Cx, Flags, Styled, View, Widget};
 use qxtui::render::{Style, width};
-use qxtui::terminal::{MouseEvent, MouseKind};
+use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::Files;
 use super::paint::ink;
@@ -202,6 +202,10 @@ impl Widget<Files> for PathBar {
         let x = event.x - cx.ui.rect().x;
         let before = self.hover.replace(x).and_then(|at| self.spot(at).map(|spot| spot.0));
         before != self.spot(x).map(|spot| spot.0)
+    }
+
+    fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
+        self.spot(at.x - cx.rect().x).map(|_| PointerShape::Hand)
     }
 
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
