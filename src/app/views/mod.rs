@@ -9,6 +9,8 @@ pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
 
 pub use grid::STEPS;
+#[cfg(test)]
+pub use grid::signs;
 
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -20,16 +22,16 @@ use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
-pub use grid::{fitting, resized};
+pub use grid::{draw_folders, file_covers, fitting, folder_covers, has_pictures, resized, want};
 
 use super::model::Listing;
 use super::paint::ink;
 use super::peek::Wish;
 use super::places::ShelfKind;
-use super::{Files, rows};
+use super::{Files, Tab, rows};
 use crate::preview::Edge;
 use crate::read::{Entry, State};
-use crate::settings::GridSize;
+use crate::settings::{FolderView, GridSize, View as ViewKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -37,14 +39,30 @@ pub enum Mode {
     Grid(GridSize),
 }
 
-/// The flow of the view of the current folder. `step`: the rows from one line of the list
-/// to the next.
-fn flow(app: &Files, width: i32) -> Flow {
-    let shape = match app.mode(width) {
-        Mode::Details => details::flow(width, app.step()),
+impl Mode {
+    /// How wide the picture of a tile is; nothing where there are none.
+    pub fn tile(self) -> i32 {
+        match self {
+            Mode::Details => 0,
+            Mode::Grid(size) => grid::art(size).w,
+        }
+    }
+}
+
+/// How a folder looked at this way is drawn in a pane this wide.
+pub fn mode(view: FolderView, width: i32) -> Mode {
+    match view.view {
+        ViewKind::Grid => Mode::Grid(fitting(view.grid_size, width)),
+        _ => Mode::Details,
+    }
+}
+
+/// Where the rows of `listing` go. `step`: the rows from one line of the list to the next.
+pub fn flow(listing: &Listing, mode: Mode, step: i32, width: i32) -> Flow {
+    let shape = match mode {
+        Mode::Details => details::flow(width, step),
         Mode::Grid(size) => grid::flow(size, width),
     };
-    let listing = app.listing();
     shape.lay(starts(listing), listing.len())
 }
 
@@ -60,7 +78,7 @@ pub fn beside(listing: &Listing, across: usize, down: bool) -> isize {
 
 /// Names each section that shows above its entries.
 fn headings(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, flow: &Flow, offset: i32) {
-    let Some(shown) = &cx.app.listing().shown else { return };
+    let Some(shown) = &cx.app.seen().listing.shown else { return };
     let theme = canvas.theme();
     let sections: Vec<_> = shown.sections().collect();
     for line in flow.showing(offset, canvas.height()) {
@@ -79,8 +97,34 @@ fn headings(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, flow: &Flow, offset: 
     }
 }
 
+/// What is said in place of rows, where a tab has none to show.
+pub(super) fn note(tab: &Tab) -> Option<String> {
+    if let Some(find) = &tab.find {
+        let note = match () {
+            () if tab.listing.len() > 0 => return None,
+            () if find.text.is_empty() => "Type to search below this folder",
+            () if !find.done(&tab.listing) => "Searching…",
+            () => "Nothing found",
+        };
+        return Some(note.to_owned());
+    }
+    let shown = tab.listing.shown.as_ref()?;
+    let note = match &shown.state {
+        State::Failed(error) => return Some(format!("This folder cannot be read: {error}")),
+        State::Gone => "This folder is gone",
+        State::Ready if shown.is_empty() && shown.filtered > 0 => "Nothing here has that name",
+        State::Ready if shown.is_empty() => match tab.shelf.as_ref().map(|shelf| shelf.kind) {
+            Some(ShelfKind::Trash) => "The trash is empty",
+            Some(ShelfKind::Recent) => "No recent files",
+            None => "Empty folder",
+        },
+        _ => return None,
+    };
+    Some(note.to_owned())
+}
+
 fn cut(app: &Files, entry: &Entry<'_>) -> bool {
-    let shown = app.listing().shown.as_ref();
+    let shown = app.seen().listing.shown.as_ref();
     shown.is_some_and(|shown| app.is_cut(&shown.path_of(entry)))
 }
 
@@ -91,38 +135,30 @@ fn folder_under(app: &Files, width: i32, at: qxtui::Point) -> Option<(usize, Pat
     Some((at, app.listing().shown.as_ref()?.path_of(&entry)))
 }
 
-/// What one side's tiles want pictures of.
+/// What the tiles that show want pictures of.
 #[derive(Default)]
 pub struct Wanted {
-    pictures: (Vec<(PathBuf, i128)>, Option<Edge>),
-    folders: (Vec<(PathBuf, i64)>, HashSet<PathBuf>, Option<Wish>),
+    pictures: Vec<(PathBuf, i128)>,
+    edge: Option<Edge>,
+    folders: Vec<(PathBuf, i64)>,
+    wish: Option<Wish>,
 }
 
 impl Files {
-    /// Asks for what the tiles of all sides that show want: a side asking alone would have the
-    /// other's given up.
-    fn ask_pictures(&mut self) {
-        let tab = &self.tabs[self.current];
-        let shown = [!tab.right || tab.other.is_some(), tab.right || tab.other.is_some()];
-        let (mut pictures, mut edge) = (Vec::new(), None);
-        let (mut folders, mut near, mut wish) = (Vec::new(), HashSet::new(), None::<Wish>);
-        for (wanted, _) in self.wanted.iter().zip(shown).filter(|(_, shown)| *shown) {
-            pictures.extend_from_slice(&wanted.pictures.0);
-            edge = edge.max(wanted.pictures.1);
-            folders.extend_from_slice(&wanted.folders.0);
-            near.extend(wanted.folders.1.iter().cloned());
-            if let Some(other) = wanted.folders.2
-                && wish.is_none_or(|wish| other.size.w > wish.size.w)
-            {
-                wish = Some(other);
-            }
+    /// Asks for what all sides want at once: one asking alone would have the other's given up.
+    pub(super) fn ask_pictures(&mut self, mut wanted: Wanted) {
+        // both may show the same
+        if self.tabs[self.current].other.is_some() {
+            let (mut pictures, mut folders) = (HashSet::new(), HashSet::new());
+            wanted.pictures.retain(|one| pictures.insert(one.clone()));
+            wanted.folders.retain(|one| folders.insert(one.clone()));
         }
-        match edge {
-            Some(edge) => self.pictures.want(pictures, edge),
+        match wanted.edge {
+            Some(edge) => self.pictures.want(wanted.pictures, edge),
             None => self.pictures.rest(),
         }
-        match wish {
-            Some(wish) => self.peeks.want(folders, &near, wish),
+        match wanted.wish {
+            Some(wish) => self.peeks.want(wanted.folders, wish),
             None => self.peeks.rest(),
         }
     }
@@ -144,13 +180,27 @@ impl Pane {
         Pane { right, hover: None, over: None, grab: None, width: 0 }
     }
 
-    fn scroll_to(app: &mut Files, flow: &Flow, height: i32, offset: i32) {
-        let view = flow.scroll(app.listing().offset, height);
-        app.listing_mut().offset = offset.min(view.total - view.visible).max(0);
+    /// The entry at a place in the pane; `None` also while that shows a folder that was left.
+    pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
+        if app.stays() {
+            return None;
+        }
+        let tab = app.tab();
+        let flow = flow(&tab.listing, mode(tab.view, width), app.step_of(tab), width);
+        flow.at(x, y, tab.listing.offset)
     }
 
-    pub(super) fn index(app: &Files, width: i32, x: i32, y: i32) -> Option<usize> {
-        flow(app, width).at(x, y, app.listing().offset)
+    /// The mouse over a folder that was left: what is under it is about to change, so only going
+    /// back and forward counts.
+    fn passing(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+        match (event.kind, event.button) {
+            (MouseKind::Release, _) => return self.grab.take().is_some(),
+            (MouseKind::Press, 8 | 9) => _ = rows::press(cx, event, None),
+            _ => return false,
+        }
+        cx.app.aside.set(false);
+        cx.app.changed(&mut cx.ui);
+        true
     }
 }
 
@@ -169,9 +219,7 @@ impl Widget<Files> for Pane {
 
     fn prepare(&mut self, cx: &mut Cx<'_, Files, ()>) {
         cx.app.fit_halves(&mut cx.ui);
-        cx.app.look_at_side(self.right);
-        self.lay(cx);
-        cx.app.aside.set(false);
+        cx.app.arrange(&mut cx.ui);
     }
 
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
@@ -271,73 +319,16 @@ impl Widget<Files> for Pane {
 }
 
 impl Pane {
-    fn lay(&mut self, cx: &mut Cx<'_, Files, ()>) {
-        let rect = cx.ui.rect();
-        let mode = cx.app.mode(rect.w);
-        let flow = flow(cx.app, rect.w);
-        // not laid out yet: scrolling to the cursor now would go by a room that isn't there
-        if rect.w < 1 || rect.h <= flow.shape.head {
-            return;
-        }
-        cx.app.tab_mut().across = flow.shape.across as isize;
-        let listing = cx.app.listing_mut();
-        let mut offset = listing.offset;
-        if std::mem::take(&mut listing.reveal) {
-            offset = flow.reveal(offset, listing.cursor, rect.h);
-        }
-        Pane::scroll_to(cx.app, &flow, rect.h, offset);
-        let shown = flow.shown(cx.app.listing().offset, rect.h);
-        if cx.app.tab().find.is_none() {
-            cx.app.tab().folder.in_view(shown.clone());
-        }
-        let cell = cx.ui.cell_pixels();
-        if let Mode::Grid(size) = mode {
-            grid::want(cx.app, size, cell, shown.clone());
-            grid::draw_folders(cx.app, &mut cx.ui, size, cell, shown);
-        } else {
-            // no other view shows any
-            cx.app.wanted[usize::from(self.right)] = Wanted::default();
-        }
-        cx.app.ask_pictures();
-    }
-
     fn draw(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme();
         self.width = canvas.width();
         canvas.fill(theme.panel_bg);
-        let mode = cx.app.mode(canvas.width());
-        let flow = flow(cx.app, canvas.width());
-        let listing = cx.app.listing();
+        let seen = cx.app.seen();
+        let (listing, mode) = (seen.listing, mode(seen.view, canvas.width()));
+        let flow = flow(listing, mode, seen.step, canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
-        let find = cx.app.tab().find.as_ref();
-        if let Some(find) = find.filter(|_| listing.len() == 0) {
-            let said = match () {
-                () if find.text.is_empty() => "Type to search below this folder",
-                () if !find.done(listing) => "Searching…",
-                () => "Nothing found",
-            };
-            canvas.text_centered(canvas.height() / 2, said, ink(theme.dim, theme.panel_bg));
-        }
-        let said = listing.shown.as_ref().filter(|_| find.is_none()).and_then(|shown| match &shown
-            .state
-        {
-            State::Failed(error) => Some(format!("This folder cannot be read: {error}")),
-            State::Gone => Some("This folder is gone".to_owned()),
-            State::Ready if shown.is_empty() && shown.filtered > 0 => {
-                Some("Nothing here has that name".to_owned())
-            }
-            State::Ready if shown.is_empty() => Some(
-                match cx.app.shelf_kind() {
-                    Some(ShelfKind::Trash) => "The trash is empty",
-                    Some(ShelfKind::Recent) => "No recent files",
-                    None => "Empty folder",
-                }
-                .to_owned(),
-            ),
-            _ => None,
-        });
-        if let Some(said) = said {
-            canvas.text_centered(canvas.height() / 2, &said, ink(theme.dim, theme.panel_bg));
+        if let Some(note) = cx.app.note() {
+            canvas.text_centered(canvas.height() / 2, &note, ink(theme.dim, theme.panel_bg));
         }
         let head = flow.shape.head;
         let height = (canvas.height() - head).max(0);
@@ -364,8 +355,13 @@ impl Pane {
     fn pointed(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
         let rect = cx.ui.rect();
         let (x, y) = (event.x - rect.x, event.y - rect.y);
-        let mode = cx.app.mode(rect.w);
-        let flow = flow(cx.app, rect.w);
+        if cx.app.stays() {
+            return self.passing(cx, event);
+        }
+        let tab = cx.app.tab();
+        let mode = mode(tab.view, rect.w);
+        let flow = flow(&tab.listing, mode, cx.app.step_of(tab), rect.w);
+        let scroll = |app: &mut Files, to| app.listing_mut().scroll_to(&flow, rect.h, to);
         let head = flow.shape.head;
         let view = flow.scroll(cx.app.listing().offset, rect.h);
         let track = Track { top: rect.y + head, height: rect.h - head };
@@ -373,14 +369,14 @@ impl Pane {
         // a row of tiles is as far as several rows of a list
         let wheel = if mode == Mode::Details { 3 } else { 1 };
         match event.kind {
-            MouseKind::WheelUp => Pane::scroll_to(cx.app, &flow, rect.h, view.offset - wheel),
-            MouseKind::WheelDown => Pane::scroll_to(cx.app, &flow, rect.h, view.offset + wheel),
+            MouseKind::WheelUp => scroll(cx.app, view.offset - wheel),
+            MouseKind::WheelDown => scroll(cx.app, view.offset + wheel),
             MouseKind::Release => return self.grab.take().is_some(),
             MouseKind::Motion => match self.grab {
                 Some(grab) => {
                     let cell = cx.ui.cell_pixels().h;
                     let offset = track.drag(point, cell, grab, view);
-                    Pane::scroll_to(cx.app, &flow, rect.h, offset);
+                    scroll(cx.app, offset);
                 }
                 None => {
                     let at = Pane::index(cx.app, rect.w, x, y);

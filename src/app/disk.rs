@@ -83,6 +83,12 @@ impl Counts {
     }
 }
 
+impl Usage {
+    pub(super) fn view(&self) -> Id<UsageView> {
+        self.view
+    }
+}
+
 #[cfg(test)]
 impl Usage {
     pub(super) fn path(&self, keys: &[u64]) -> Option<PathBuf> {
@@ -237,7 +243,9 @@ impl Files {
     }
 
     pub(super) fn drop_usage(&mut self, ui: &mut Ui<Self>, at: usize) {
-        if let Some(usage) = self.tabs[at].usage.take() {
+        if let Some(usage) = self.tabs[at].usage.take()
+            && !self.keeps(usage.view)
+        {
             ui.remove(usage.view);
         }
     }
@@ -245,10 +253,10 @@ impl Files {
     /// Has the current tab's view show, or the folder's pane where it has none, and the keys go
     /// to whichever it is.
     pub(super) fn sync_usage(&mut self, ui: &mut Ui<Self>) {
-        let tab = &self.tabs[self.current];
-        let current = tab.usage.as_ref().map(|usage| usage.view);
-        let beside = tab.other.as_ref().and_then(|other| Some(other.usage.as_ref()?.view));
-        let right = usize::from(tab.right);
+        let sides = self.sides();
+        let current = self.seen_in_use().usage;
+        let beside = if sides.two { self.seen_at(!sides.right).usage } else { None };
+        let right = usize::from(sides.right);
         for tab in self.halves() {
             if let Some(usage) = &tab.usage {
                 let shows = [current, beside].contains(&Some(usage.view));

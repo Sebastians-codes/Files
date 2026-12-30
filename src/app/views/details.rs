@@ -169,7 +169,7 @@ fn columns(setting: &str, width: i32) -> Columns {
 }
 
 fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
-    let listing = cx.app.listing();
+    let listing = cx.app.seen().listing;
     let theme = canvas.theme();
     let after = columns.shown.iter().map(|s| (s.x, s.wide, s.column.sort(), s.column.title()));
     for (x, wide, column, title) in std::iter::once((3, 0, Sort::Name, "Name")).chain(after) {
@@ -209,7 +209,7 @@ fn lines(listing: &Listing, at: usize) -> i32 {
 
 /// What a folder that is known for something is marked with.
 fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
-    let shown = cx.app.listing().shown.as_ref();
+    let shown = cx.app.seen().listing.shown.as_ref();
     let shown = shown.filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder)?;
     cx.app.known.get(&shown.path_of(entry)).copied()
 }
@@ -396,10 +396,9 @@ pub fn paint(
 ) {
     let columns = columns(&cx.app.settings.columns, canvas.width());
     head(cx, canvas, &columns);
-    let listing = cx.app.listing();
+    let listing = cx.app.seen().listing;
     let lit = |at: usize| listing.is_selected(at);
-    let step = cx.app.step();
-    let calm = cx.app.aside.get();
+    let (step, calm) = (cx.app.seen().step, cx.app.seen().calm);
     let y = |at: usize| flow.rect(at, listing.offset).y;
     let mut at = shown.start;
     while at < shown.end {

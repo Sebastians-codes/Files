@@ -16,7 +16,7 @@ impl App for Nobody {
 /// Ten pages in a room of 60 columns and 20 rows, their area 63 wide.
 fn pages(zoom: Zoom) -> Pages {
     let paper = Paper { pages: vec![A4; 10], ..Paper::default() };
-    let mut pages = Pages::new(Arc::new(paper), zoom, None);
+    let mut pages = Pages::new(Arc::new(paper), zoom);
     pages.fit(Rect::new(0, 2, 63, 20), CELL);
     pages
 }
@@ -27,8 +27,9 @@ fn draw(pages: &mut Pages, ui: &mut Ui<Nobody>) -> Vec<usize> {
     while let Some((page, print)) = pages.wants() {
         drawn.push(page);
         pages.begun(page, print, Cancel::default());
-        let white = vec![255; (print.size.w * print.size.h) as usize * 4];
-        pages.drawn(page, print, Some(white), |still| ui.picture(still));
+        let white: Arc<[u8]> = vec![255; (print.size.w * print.size.h) as usize * 4].into();
+        let picture = ui.picture(Still::pixels(print.size, Format::Rgba, Arc::clone(&white)));
+        pages.drawn(page, print, Some((white, picture)));
     }
     drawn
 }
@@ -219,7 +220,7 @@ fn few_are_drawn_at_a_time_and_those_scrolled_past_are_given_up() {
     // one that can't be drawn isn't tried for ever
     let (page, print) = pages.wants().unwrap();
     pages.begun(page, print, Cancel::default());
-    pages.drawn(page, print, None, |_| unreachable!());
+    pages.drawn(page, print, None);
     assert_ne!(pages.wants().unwrap().0, 6);
     drop(pages);
     assert!(jobs[1].2.is_cancelled());
@@ -242,19 +243,26 @@ fn what_is_found_is_marked_in_the_page_and_the_marks_go_again() {
     assert_eq!(found.len(), 2);
     pages.set_found(found);
     let first = pages.sheets[&0].picture.id();
-    pages.mark(|still| ui.picture(still));
+    let mut mark = |pages: &mut Pages| {
+        let new = pages.mark();
+        for (page, number, still) in &new {
+            pages.marked(*page, *number, ui.picture(still.clone()));
+        }
+        new.len()
+    };
+    assert_eq!(mark(&mut pages), 1);
     assert!(at(&pages, 240) && !at(&pages, 140));
     assert_ne!(pages.sheets[&0].picture.id(), first);
     assert_eq!(pages.sheets[&0].marks[0].1, CURRENT);
     // it is only drawn again when something changed
-    pages.mark(|_| unreachable!());
+    assert_eq!(mark(&mut pages), 0);
     pages.next_found(1);
     assert_eq!((pages.found(), pages.page()), ((2, 2), 1));
     pages.rows.go(0);
-    pages.mark(|still| ui.picture(still));
+    mark(&mut pages);
     assert_eq!(pages.sheets[&0].marks[0].1, FOUND);
     pages.set_found(Vec::new());
-    pages.mark(|still| ui.picture(still));
+    mark(&mut pages);
     assert!(pages.sheets[&0].marks.is_empty());
 }
 

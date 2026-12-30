@@ -67,6 +67,11 @@ impl Reading {
 pub(super) enum Read {
     Chapters(Vec<Chapter>),
     Page(usize, Print, Option<Vec<u8>>),
+    /// The terminal has the picture of a page, with the pixels it was made of.
+    Sheet(usize, Print, Arc<[u8]>, Picture),
+    /// The same for the page with what is marked on it.
+    Marked(usize, u64, Picture),
+    Small(Picture),
     Text(Result<(Text, Vec<usize>), Failed>),
     Words(Words),
 }
@@ -81,8 +86,7 @@ impl Preview {
         small: Option<Thumb>,
     ) {
         let paper = Arc::new(paper);
-        let small = small.map(|thumb| cx.ui.picture(thumb.still()));
-        let pages = Pages::new(Arc::clone(&paper), self.next_zoom(), small);
+        let pages = Pages::new(Arc::clone(&paper), self.next_zoom());
         self.set_content(cx, Content::Pages(pages));
         self.reading = Some(Reading {
             paper,
@@ -98,6 +102,17 @@ impl Preview {
             waiting: Some(cx.ui.after(READING, READ)),
             held: false,
         });
+        if let Some(thumb) = small {
+            let rect = cx.ui.rect();
+            let area = self.areas(Size::new(rect.w, rect.h)).content;
+            let cells = match &self.content {
+                Content::Pages(pages) if area.w >= 4 && area.h >= 1 => {
+                    pages.will_cover(area, cx.ui.cell_pixels())
+                }
+                _ => Size::new(0, 0),
+            };
+            self.bring_read(cx, thumb.still(), cells, Read::Small);
+        }
     }
 
     /// Takes in the paper on the screen as it was written anew: one stays on the page, with the
@@ -130,6 +145,51 @@ impl Preview {
         }
     }
 
+    /// Takes a picture of a page to the terminal: once it is there, `read` says what it is.
+    fn bring_read<A: App>(
+        &self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        still: Still,
+        cells: Size,
+        read: impl FnOnce(Picture) -> Read + Send + 'static,
+    ) {
+        let part = self.part;
+        self.take_there(cx, still, cells, move |picture| Said::Read(part, read(picture)));
+    }
+
+    pub(super) fn bring_page<A: App>(
+        &self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        page: usize,
+        print: Print,
+        pixels: Vec<u8>,
+    ) {
+        let clean: Arc<[u8]> = pixels.into();
+        let still = Still::pixels(print.size, Pixels::Rgba, Arc::clone(&clean));
+        let cells = self.page_covers(page);
+        self.bring_read(cx, still, cells, move |picture| Read::Sheet(page, print, clean, picture));
+    }
+
+    fn page_covers(&self, page: usize) -> Size {
+        match &self.content {
+            Content::Pages(pages) => pages.covers(page),
+            _ => Size::new(0, 0),
+        }
+    }
+
+    /// Takes the paper and what is known of it off the screen, for as long as it is still seen.
+    pub(super) fn lay_aside<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+    ) -> Option<Reading> {
+        let mut reading = self.reading.take()?;
+        reading.leave_off();
+        if let Some(timer) = reading.waiting.take() {
+            cx.ui.cancel(timer);
+        }
+        Some(reading)
+    }
+
     /// Runs `work` for the paper on the screen.
     fn read<A: App>(
         &self,
@@ -153,7 +213,7 @@ impl Preview {
         let is_full = cx.ui.pictures_can().colors == Colors::Full;
         if is_full && !matches!(self.content, Content::Pages(_)) {
             let paper = Arc::clone(&reading.paper);
-            self.turn_over(cx, Content::Pages(Pages::new(paper, self.zoom, None)));
+            self.turn_over(cx, Content::Pages(Pages::new(paper, self.zoom)));
         } else if !is_full && reading.text.is_none() {
             // that of a paper written anew stays until its new words are there
             if !matches!(self.content, Content::Code(_)) {
@@ -202,16 +262,23 @@ impl Preview {
                 pages.begun(page, print, job);
             }
         }
-        if let Content::Pages(pages) = &mut self.content {
-            pages.mark(|still| cx.ui.picture(still));
+        let marked = match &mut self.content {
+            Content::Pages(pages) => pages.mark(),
+            _ => Vec::new(),
+        };
+        for (page, number, still) in marked {
+            let cells = self.page_covers(page);
+            self.bring_read(cx, still, cells, move |picture| Read::Marked(page, number, picture));
         }
     }
 
     /// Shows the same paper another way, at the same page.
     fn turn_over<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
         let (reading, page) = (self.reading.take(), self.page());
+        // the file before goes on standing in for it
+        let (left, leaving) = (self.left.take(), self.leaving.take());
         self.set_content(cx, content);
-        self.reading = reading;
+        (self.reading, self.left, self.leaving) = (reading, left, leaving);
         if let Some(reading) = &mut self.reading {
             reading.leave_off();
         }
@@ -229,8 +296,23 @@ impl Preview {
                     reading.list(Contents::new(chapters));
                 }
             }
-            (Read::Page(page, print, pixels), Content::Pages(pages)) => {
-                pages.drawn(page, print, pixels, |still| cx.ui.picture(still));
+            (Read::Page(page, print, Some(pixels)), _) => {
+                self.bring_page(cx, page, print, pixels);
+            }
+            (Read::Page(page, print, None), Content::Pages(pages)) => {
+                pages.drawn(page, print, None);
+                self.pages_come(cx);
+            }
+            (Read::Sheet(page, print, clean, picture), Content::Pages(pages)) => {
+                pages.drawn(page, print, Some((clean, picture)));
+                self.pages_come(cx);
+            }
+            (Read::Marked(page, number, picture), Content::Pages(pages)) => {
+                pages.marked(page, number, picture);
+            }
+            (Read::Small(picture), Content::Pages(pages)) => {
+                pages.set_small(picture);
+                self.pages_come(cx);
             }
             (Read::Words(words), Content::Pages(pages)) => {
                 pages.set_words(words);
@@ -240,17 +322,26 @@ impl Preview {
             }
             (Read::Text(Ok((text, lines))), Content::None | Content::Code(_)) => {
                 self.take_text(Arc::new(text), lines);
+                self.go_over(cx);
                 if self.find.is_some() {
                     self.look_for(cx);
                 }
             }
-            (Read::Text(Err(Failed::Because(why))), Content::None | Content::Code(_)) => {
-                self.set_content(cx, Content::Words(why));
+            (Read::Text(Err(why @ Failed::Because(_))), Content::None | Content::Code(_)) => {
+                self.fail(cx, &why);
             }
             (Read::Text(Err(failed)), Content::None) if failed != Failed::Cancelled => {
-                self.set_content(cx, Content::Words(failed.to_string()));
+                self.fail(cx, &failed);
             }
             _ => {}
+        }
+        cx.ui.repaint();
+    }
+
+    /// The paper shows once the pages do that it begins with.
+    fn pages_come<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if matches!(&self.content, Content::Pages(pages) if pages.are_there()) {
+            self.go_over(cx);
         }
     }
 

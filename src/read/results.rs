@@ -147,6 +147,7 @@ impl Results {
             bytes,
             hidden: 0,
             filtered,
+            settled: self.done,
         }
     }
 }

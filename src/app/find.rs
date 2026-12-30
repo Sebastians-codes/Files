@@ -116,7 +116,7 @@ impl Styled for BestFirst {}
 impl BestFirst {
     /// Its columns: unsorted, no more than the one the row ends with.
     fn wide(app: &Files) -> i32 {
-        match app.listing().look.sort {
+        match app.seen_in_use().listing.look.sort {
             Sort::Found => 1,
             _ => button_width(BEST) + 2,
         }
@@ -152,7 +152,7 @@ impl Widget<Files> for BestFirst {
     fn paint(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
         let under = canvas.theme().panel_bg;
         canvas.fill(under);
-        if cx.app.listing().look.sort == Sort::Found {
+        if cx.app.seen_in_use().listing.look.sort == Sort::Found {
             return;
         }
         let area = qxtui::Rect::new(1, 0, button_width(BEST), 1);
@@ -221,6 +221,8 @@ impl Files {
         if self.tab().usage.is_some() {
             self.leave_usage(ui);
         }
+        // it takes keys at once, so what was on its way doesn't hold it up
+        self.go_over(ui);
         if self.tab().find.is_none() {
             let root = self.tab().folder.path().to_owned();
             let (search, number) = self.start_search(ui, &root);
@@ -245,7 +247,6 @@ impl Files {
                 seen: 0,
                 unreadable: 0,
             });
-            self.pictures.forget();
             self.show_results();
         }
         let tab = &mut self.tabs[self.current];
@@ -268,11 +269,15 @@ impl Files {
 
     /// Ends the search of the current tab, which shows its folder again.
     pub fn close_find(&mut self, ui: &mut Ui<Self>) {
+        if self.tab().find.is_none() {
+            return;
+        }
+        self.leave();
         let tab = &mut self.tabs[self.current];
-        let Some(find) = tab.find.take() else { return };
-        tab.listing = find.behind;
-        tab.listing.reveal = true;
-        self.pictures.forget();
+        if let Some(find) = tab.find.take() {
+            tab.listing = find.behind;
+            tab.listing.reveal = true;
+        }
         self.sync_bar(ui);
         ui.focus(self.pane());
     }
@@ -355,6 +360,10 @@ impl Files {
 
     /// The bar says what the current tab searches, or is put away.
     pub fn sync_bar(&mut self, ui: &mut Ui<Self>) {
+        // with the folder, when that shows
+        if self.stays() {
+            return;
+        }
         let bar = self.bar;
         let Some(find) = &self.tabs[self.current].find else {
             ui.set_collapsed(bar.row, true);
