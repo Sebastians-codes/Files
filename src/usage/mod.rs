@@ -11,4 +11,4 @@ mod view;
 pub use arcs::{Arc, LEVELS, Piece, lay, under};
 pub use paint::{Dial, Window, paint};
 pub use treemap::squarify;
-pub use view::UsageView;
+pub use view::{UsageEvent, UsageView};

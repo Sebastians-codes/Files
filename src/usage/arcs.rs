@@ -14,11 +14,13 @@ pub struct Piece {
     pub files: u64,
     /// The largest first.
     pub below: Vec<Piece>,
+    /// Whatever its maker knows it by; the view hands it back and never reads it.
+    pub key: u64,
 }
 
 impl Piece {
     pub fn file(name: impl Into<String>, size: u64) -> Self {
-        Self { name: name.into(), size, files: 1, below: Vec::new() }
+        Self { name: name.into(), size, files: 1, below: Vec::new(), key: 0 }
     }
 
     /// Holds `below`, and is as large as all of it.
@@ -26,7 +28,7 @@ impl Piece {
         below.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
         let size = below.iter().map(|p| p.size).sum();
         let files = below.iter().map(|p| p.files).sum();
-        Self { name: name.into(), size, files, below }
+        Self { name: name.into(), size, files, below, key: 0 }
     }
 
     /// The piece that `path` leads to, one index into [`below`](Self::below) a step.

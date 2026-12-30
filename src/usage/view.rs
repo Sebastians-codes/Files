@@ -14,6 +14,17 @@ use super::glide::{self, Way};
 use super::paint::{Dial, Window, paint};
 use super::treemap::squarify;
 
+/// What was done in the view, with pieces named by the keys on the way from the root.
+#[derive(Clone, Debug, PartialEq)]
+pub enum UsageEvent {
+    /// Another folder is in the middle.
+    Entered(Vec<u64>),
+    /// Enter on something that has no pieces.
+    Opened(Vec<u64>),
+    /// A right click on a piece, at this cell of the screen.
+    Menu(Vec<u64>, Point),
+}
+
 pub struct UsageView {
     root: Piece,
     /// The way from the root to the folder in the middle.
@@ -87,11 +98,24 @@ impl UsageView {
         Self { root, at, arcs, chosen, pointed, places, blocks, pictures, rings, wanted, gliding }
     }
 
+    fn keys(&self, path: &[u32]) -> Vec<u64> {
+        let mut piece = &self.root;
+        let way = self.at.iter().chain(path);
+        way.map_while(|&n| {
+            piece = piece.below.get(n as usize)?;
+            Some(piece.key)
+        })
+        .collect()
+    }
+
     /// Looks at the piece `path` leads to from the folder in the middle, if it has pieces.
-    fn enter(&mut self, path: &[u32]) {
+    fn enter(&mut self, path: &[u32]) -> Option<UsageEvent> {
         let mut at = self.at.clone();
         at.extend_from_slice(path);
-        if self.root.get(&at).is_some_and(|p| !p.below.is_empty()) {
+        if self.root.get(&at)?.below.is_empty() {
+            return Some(UsageEvent::Opened(self.keys(path)));
+        }
+        {
             // the glide follows the arc that was taken, if it is one
             let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == path).cloned();
             let (arcs, colours) = self.glide_from();
@@ -99,16 +123,19 @@ impl UsageView {
             self.go(at, chosen);
             self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: true });
         }
+        Some(UsageEvent::Entered(self.keys(&[])))
     }
 
-    fn leave(&mut self) {
+    fn leave(&mut self) -> Option<UsageEvent> {
         let mut at = self.at.clone();
         if let Some(from) = at.pop() {
             self.go(at, Some(from as usize));
             let taken = self.arcs.iter().find(|a| a.smaller == 0 && a.path == [from]).cloned();
             let (arcs, colours) = self.glide_from();
             self.wanted = taken.map(|arc| Way { arcs, colours, arc, inwards: false });
+            return Some(UsageEvent::Entered(self.keys(&[])));
         }
+        None
     }
 
     /// The layout as it is painted now, for a glide to move.
@@ -164,13 +191,17 @@ impl UsageView {
         tiles.iter().position(|t| t.contains(at.x, at.y)).map(|n| vec![n as u32])
     }
 
-    fn on_switch<A: App>(&self, cx: &Cx<'_, A, ()>, event: &MouseEvent) -> bool {
+    fn on_switch<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
         let rect = cx.ui.rect();
         let switch = switch_at(Size::new(rect.w, rect.h));
         self.pictures && switch.contains(event.x - rect.x, event.y - rect.y)
     }
 
-    fn pointer<'a, A: App>(&self, cx: &Cx<'a, A, ()>, event: &MouseEvent) -> Option<Vec<u32>> {
+    fn pointer<'a, A: App>(
+        &self,
+        cx: &Cx<'a, A, UsageEvent>,
+        event: &MouseEvent,
+    ) -> Option<Vec<u32>> {
         let rect = cx.ui.rect();
         let Places { chart, cell, .. } = self.places;
         let pixel = (event.px >= 0 && cell.w > 0).then(|| {
@@ -299,10 +330,10 @@ fn bar(share: f64, columns: i32) -> String {
 }
 
 impl<A: App> Widget<A> for UsageView {
-    type Event = ();
+    type Event = UsageEvent;
 
     fn flags(&self) -> Flags {
-        Flags { focusable: true, ..Flags::default() }
+        Flags { focusable: true, takes_right_button: true, ..Flags::default() }
     }
 
     fn watch(&self, cx: &View<'_, A>) -> u64 {
@@ -311,7 +342,7 @@ impl<A: App> Widget<A> for UsageView {
         colors | (graphics.cell.w as u64) << 1 | (graphics.cell.h as u64) << 20
     }
 
-    fn prepare(&mut self, cx: &mut Cx<'_, A, ()>) {
+    fn prepare(&mut self, cx: &mut Cx<'_, A, UsageEvent>) {
         let full = cx.ui.pictures_can().colors == Colors::Full;
         let cell = cx.ui.cell_pixels();
         let rect = cx.ui.rect();
@@ -354,7 +385,7 @@ impl<A: App> Widget<A> for UsageView {
         self.rings = Some(rings);
     }
 
-    fn tick(&mut self, cx: &mut Cx<'_, A, ()>, key: u32, _cycle: i64) {
+    fn tick(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, _cycle: i64) {
         if key == ARRIVED && self.gliding.take().is_some() {
             cx.ui.repaint();
         }
@@ -528,7 +559,7 @@ impl<A: App> Widget<A> for UsageView {
         canvas.text_right(size.h - 1, keys, plain(dim), 2);
     }
 
-    fn key(&mut self, _cx: &mut Cx<'_, A, ()>, key: &KeyEvent) -> bool {
+    fn key(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: &KeyEvent) -> bool {
         let rows = self.middle().below.len();
         match key.key {
             Key::Up => self.chosen = Some(self.chosen.map_or(0, |n| n.saturating_sub(1))),
@@ -536,8 +567,16 @@ impl<A: App> Widget<A> for UsageView {
                 let next = self.chosen.map_or(0, |n| n + 1);
                 self.chosen = Some(next.min(rows.saturating_sub(1)));
             }
-            Key::Enter | Key::Right => self.enter(&[self.chosen.unwrap_or(0) as u32]),
-            Key::Backspace | Key::Left => self.leave(),
+            Key::Enter | Key::Right => {
+                if let Some(event) = self.enter(&[self.chosen.unwrap_or(0) as u32]) {
+                    cx.ui.emit(event);
+                }
+            }
+            Key::Backspace | Key::Left => {
+                if let Some(event) = self.leave() {
+                    cx.ui.emit(event);
+                }
+            }
             Key::Char if key.ch == 't' && self.pictures => self.switch(),
             _ => return false,
         }
@@ -545,7 +584,7 @@ impl<A: App> Widget<A> for UsageView {
         true
     }
 
-    fn mouse(&mut self, cx: &mut Cx<'_, A, ()>, event: &MouseEvent) -> bool {
+    fn mouse(&mut self, cx: &mut Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
         let pointed = self.pointer(cx, event);
         match event.kind {
             MouseKind::Motion => {
@@ -558,17 +597,33 @@ impl<A: App> Widget<A> for UsageView {
                 self.switch();
                 cx.ui.repaint();
             }
-            MouseKind::Press if event.button == 0 => match pointed {
-                Some(path) if path.is_empty() => self.leave(),
-                Some(path) => self.enter(&path),
-                None => return false,
-            },
+            MouseKind::Press if event.button == 0 => {
+                let done = match pointed {
+                    Some(path) if path.is_empty() => self.leave(),
+                    // a click on a file chooses it; only Enter opens one
+                    Some(path) if self.middle().get(&path).is_some_and(|p| p.below.is_empty()) => {
+                        self.chosen = path.first().map(|&n| n as usize);
+                        cx.ui.repaint();
+                        None
+                    }
+                    Some(path) => self.enter(&path),
+                    None => return false,
+                };
+                if let Some(done) = done {
+                    cx.ui.emit(done);
+                }
+            }
+            MouseKind::Press if event.button == 2 => {
+                let Some(path) = pointed.filter(|p| !p.is_empty()) else { return false };
+                let keys = self.keys(&path);
+                cx.ui.emit(UsageEvent::Menu(keys, Point::new(event.x, event.y)));
+            }
             _ => return false,
         }
         true
     }
 
-    fn pointer_left(&mut self, cx: &mut Cx<'_, A, ()>, _to: qxtui::core::WidgetId) {
+    fn pointer_left(&mut self, cx: &mut Cx<'_, A, UsageEvent>, _to: qxtui::core::WidgetId) {
         if self.pointed.take().is_some() {
             cx.ui.repaint();
         }
