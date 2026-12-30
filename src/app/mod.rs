@@ -23,7 +23,7 @@ use std::ffi::OsString;
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use qxtui::Color;
 use qxtui::Point;
@@ -236,6 +236,7 @@ pub struct Files {
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
     counts: disk::Counts,
+    cache: PathBuf,
     /// The disk use view that shows.
     viewing: Option<Id<UsageView>>,
     folders: Folders,
@@ -810,6 +811,10 @@ impl Files {
         let mut said = format!(" {}", count(listing.len(), "item"));
         if usage {
             said = " Disk use".to_owned();
+            if let Some(at) = self.shows_old() {
+                let when = format::date(at, SystemTime::now());
+                said.push_str(&format!(" · as counted {when}, counting anew"));
+            }
         }
         if let Some(shown) = listing.shown.as_ref().filter(|_| !usage) {
             if matches!(shown.state, State::Reading) {
@@ -1093,7 +1098,7 @@ impl App for Files {
             Msg::Counted(id, left) => self.counted(ui, id, left),
             Msg::Disk(view, event) => self.disk_event(ui, view, event),
             Msg::DiskOpen(path) => self.disk_open(ui, path),
-            Msg::DiskTrash(path) => self.trash_these(ui, vec![path]),
+            Msg::DiskTrash(path) => self.disk_trash(ui, path),
             Msg::Reveal(path) => self.reveal(ui, &path),
             Msg::Set(at, word) => self.set(ui, at, &word),
             Msg::EditSetting(at) => self.edit_setting(ui, at),
@@ -1319,6 +1324,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     });
     let width = ui.size().w.max(1);
     Split::set_ratio(ui, split, (SIDEBAR as f32 / width as f32).min(0.4));
+    let cache = env.cache.clone();
     let mut files = Files {
         places: first_places(&env),
         drives: Vec::new(),
@@ -1355,6 +1361,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         renaming: None,
         across: 1,
         counts: disk::Counts::default(),
+        cache,
         viewing: None,
     };
     let tab = files.tab_on(ui, start);
@@ -1986,6 +1993,34 @@ mod tests {
         app.changed(&mut ui);
         assert!(app.tab().usage.is_none());
         until(&mut ui, &mut app, |app| app.here().is_some_and(|(p, _)| p.ends_with("note")));
+    }
+
+    #[test]
+    fn the_last_count_shows_at_once_and_the_new_one_takes_over_where_one_is() {
+        let (mut ui, mut app, home) = counted("disk_saved");
+        let cache = app.cache.clone();
+        until(&mut ui, &mut app, |_| crate::usage::Saved::read(&cache, &home).is_some());
+        press(&mut ui, &mut app, 's', false);
+        app.counts.forget();
+        std::fs::remove_file(home.join("box/big")).unwrap();
+        std::fs::write(home.join("box/newer"), vec![1; 600_000]).unwrap();
+        press(&mut ui, &mut app, 's', false);
+        // nothing of the new count is taken in before the next frame
+        assert!(app.shows_old().is_some());
+        app.settings.ask_trash = false;
+        app.disk_trash(&mut ui, home.join("note"));
+        // the question is there to be turned down
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Escape));
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Home));
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Enter));
+        until(&mut ui, &mut app, |app| app.shows_old().is_none());
+        settle(&mut ui, &mut app);
+        // the question was asked, and nothing done without an answer
+        assert!(home.join("note").exists());
+        assert_eq!(app.tab().folder.path(), home.join("box"));
+        let view = app.viewing.unwrap();
+        let keys = ui.get_mut(view).unwrap().way();
+        assert_eq!(app.tab().usage.as_ref().unwrap().path(&keys), Some(home.join("box")));
     }
 
     #[test]

@@ -2,6 +2,8 @@
 //! to what is shown.
 
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use qxtui::Point;
 use qxtui::core::{ContextMenu, Id, MenuItem, Ui};
@@ -11,7 +13,7 @@ use super::{Files, Msg, Spot};
 use crate::ops::{Op, Step};
 use crate::read::Count;
 use crate::settings::View as ViewKind;
-use crate::usage::{Scan, UsageEvent, UsageView};
+use crate::usage::{Saved, Scan, Source, UsageEvent, UsageView};
 
 /// Past this many, the oldest count that no tab shows is let go.
 const KEPT: usize = 4;
@@ -20,6 +22,38 @@ struct Counting {
     id: u64,
     count: Count,
     scan: Scan,
+    /// The count of another day, while this one is not done.
+    old: Option<Arc<Saved>>,
+}
+
+/// What a view's pieces come from.
+#[derive(Clone)]
+enum Shown {
+    Old(Arc<Saved>),
+    Live(Scan),
+}
+
+impl Shown {
+    fn way(&self, path: &Path) -> Option<Vec<(u64, String)>> {
+        match self {
+            Self::Old(saved) => saved.way(path),
+            Self::Live(scan) => scan.way(path),
+        }
+    }
+
+    fn path(&self, keys: &[u64]) -> Option<PathBuf> {
+        match self {
+            Self::Old(saved) => saved.path(keys),
+            Self::Live(scan) => scan.path(keys),
+        }
+    }
+
+    fn source(&self) -> Source {
+        match self.clone() {
+            Self::Old(saved) => Box::new(move |keys| saved.piece(keys)),
+            Self::Live(scan) => Box::new(move |keys| scan.piece(keys)),
+        }
+    }
 }
 
 /// The counts made, the last used at the end.
@@ -33,11 +67,16 @@ pub struct Counts {
 pub struct Usage {
     view: Id<UsageView>,
     count: u64,
-    scan: Scan,
+    shown: Shown,
 }
 
 #[cfg(test)]
 impl Counts {
+    /// As after files was started again: only what is on the disk is left.
+    pub(super) fn forget(&mut self) {
+        self.kept.clear();
+    }
+
     pub(super) fn made(&self) -> u64 {
         self.last
     }
@@ -46,7 +85,7 @@ impl Counts {
 #[cfg(test)]
 impl Usage {
     pub(super) fn path(&self, keys: &[u64]) -> Option<PathBuf> {
-        self.scan.path(keys)
+        self.shown.path(keys)
     }
 }
 
@@ -59,7 +98,7 @@ impl Files {
 
     /// Whether the current tab's count has `path`, so that going there stays in disk use.
     pub(super) fn counts(&self, path: &Path) -> bool {
-        self.tab().usage.as_ref().is_some_and(|usage| usage.scan.way(path).is_some())
+        self.tab().usage.as_ref().is_some_and(|usage| usage.shown.way(path).is_some())
     }
 
     pub(super) fn show_usage(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
@@ -83,7 +122,7 @@ impl Files {
     /// where there is none.
     pub(super) fn enter_usage(&mut self, ui: &mut Ui<Self>, path: &Path) {
         if let Some(usage) = &self.tab().usage
-            && let Some(way) = usage.scan.way(path)
+            && let Some(way) = usage.shown.way(path)
         {
             if let Some(view) = ui.get_mut(usage.view) {
                 view.go(way);
@@ -91,37 +130,85 @@ impl Files {
             return;
         }
         self.drop_usage(ui, self.current);
-        let (count, scan, way) = self.count_of(ui, path);
-        let source = scan.clone();
-        let mut view = UsageView::new(Box::new(move |keys| source.piece(keys)));
+        let (count, shown, way) = self.count_of(ui, path);
+        let mut view = UsageView::new(shown.source());
         view.go(way);
-        let left = self.counts.kept.iter().find(|c| c.id == count);
-        view.refresh(left.map_or(0, |c| c.count.look().progress().left));
+        if matches!(shown, Shown::Live(_)) {
+            let counting = self.counts.kept.iter().find(|c| c.id == count);
+            view.refresh(counting.map_or(0, |c| c.count.look().progress().left));
+        }
         let view = ui.add(self.panes.holder, view);
         if let Some(style) = ui.style_mut(view) {
             (style.grow, style.basis) = (1.0, Some(0.0));
         }
         ui.on(view, move |event| Some(Msg::Disk(view, event.clone())));
-        self.tabs[self.current].usage = Some(Usage { view, count, scan });
+        self.tabs[self.current].usage = Some(Usage { view, count, shown });
         self.forget_counts();
     }
 
-    /// The count that has `path`, else a new one, and the way to it there.
-    fn count_of(&mut self, ui: &Ui<Self>, path: &Path) -> (u64, Scan, Vec<(u64, String)>) {
+    /// The count that has `path`, else a new one, and what to show of it and the way there.
+    fn count_of(&mut self, ui: &Ui<Self>, path: &Path) -> (u64, Shown, Vec<(u64, String)>) {
         let found = self.counts.kept.iter().enumerate().rev();
-        let found = found.filter_map(|(at, c)| Some((at, c.scan.way(path)?))).next();
-        if let Some((at, way)) = found {
+        let found = found
+            .filter_map(|(at, c)| {
+                let old = c
+                    .old
+                    .as_ref()
+                    .and_then(|old| Some((at, Shown::Old(Arc::clone(old)), old.way(path)?)));
+                old.or_else(|| Some((at, Shown::Live(c.scan.clone()), c.scan.way(path)?)))
+            })
+            .next();
+        if let Some((at, shown, way)) = found {
             let counting = self.counts.kept.remove(at);
-            let found = (counting.id, counting.scan.clone(), way);
+            let id = counting.id;
             self.counts.kept.push(counting);
-            return found;
+            return (id, shown, way);
         }
         self.counts.last += 1;
         let (id, sender) = (self.counts.last, ui.sender());
+        let old = Saved::read(&self.cache, path).map(Arc::new);
         let count = Count::files(path, move |p| sender.post(Msg::Counted(id, p.left)));
         let scan = Scan::new(count.clone(), false);
-        self.counts.kept.push(Counting { id, count, scan: scan.clone() });
-        (id, scan, Vec::new())
+        let shown = old.clone().map_or_else(|| Shown::Live(scan.clone()), Shown::Old);
+        self.counts.kept.push(Counting { id, count, scan, old });
+        (id, shown, Vec::new())
+    }
+
+    /// When what the current tab shows was counted, if that was another day's work.
+    pub(super) fn shows_old(&self) -> Option<SystemTime> {
+        match &self.tab().usage.as_ref()?.shown {
+            Shown::Old(saved) => Some(saved.at),
+            Shown::Live(_) => None,
+        }
+    }
+
+    /// The count is done: it takes over from the old one, and is kept for the next time.
+    fn count_done(&mut self, ui: &mut Ui<Self>, id: u64) {
+        let Some(counting) = self.counts.kept.iter_mut().find(|c| c.id == id) else { return };
+        counting.old = None;
+        let scan = counting.scan.clone();
+        for at in 0..self.tabs.len() {
+            let Some(usage) = self.tabs[at].usage.as_mut().filter(|u| u.count == id) else {
+                continue;
+            };
+            let Shown::Old(old) = usage.shown.clone() else { continue };
+            let Some(view) = ui.get_mut(usage.view) else { continue };
+            let Some(folder) = old.path(&view.way()) else { continue };
+            // one that has gone since leads to the nearest above it
+            let found = folder.ancestors().find_map(|p| Some((p, scan.way(p)?)));
+            let Some((path, way)) = found else { continue };
+            usage.shown = Shown::Live(scan.clone());
+            view.take_over(usage.shown.source(), way, 0);
+            if path != folder {
+                self.reread(ui, at, path.to_owned());
+            }
+        }
+        let cache = self.cache.clone();
+        // the window does not wait for the disk
+        std::thread::spawn(move || {
+            // a count that cannot be kept is only counted again the next time
+            let _ = scan.keep().write(&cache);
+        });
     }
 
     fn forget_counts(&mut self) {
@@ -167,17 +254,24 @@ impl Files {
 
     /// News of a count: its views take what it has now.
     pub(super) fn counted(&mut self, ui: &mut Ui<Self>, id: u64, left: u32) {
+        if left == 0 {
+            self.count_done(ui, id);
+        }
         for at in 0..self.tabs.len() {
             let Some(usage) = self.tabs[at].usage.as_ref().filter(|u| u.count == id) else {
                 continue;
             };
+            // an old count stays as it is until the new one takes its place
+            if matches!(usage.shown, Shown::Old(_)) {
+                continue;
+            }
             let Some(view) = ui.get_mut(usage.view) else { continue };
             let was = view.way();
             view.refresh(left);
             let now = view.way();
             // the folder in the middle went, and one above took its place
             if now != was
-                && let Some(path) = usage.scan.path(&now)
+                && let Some(path) = usage.shown.path(&now)
             {
                 self.reread(ui, at, path);
             }
@@ -188,10 +282,10 @@ impl Files {
     pub(super) fn disk_event(&mut self, ui: &mut Ui<Self>, view: Id<UsageView>, event: UsageEvent) {
         let found = self.tabs.iter().position(|t| t.usage.as_ref().is_some_and(|u| u.view == view));
         let Some(at) = found else { return };
-        let Some(scan) = self.tabs[at].usage.as_ref().map(|u| u.scan.clone()) else { return };
+        let Some(shown) = self.tabs[at].usage.as_ref().map(|u| u.shown.clone()) else { return };
         match event {
             UsageEvent::Entered(keys) => {
-                let Some(path) = scan.path(&keys) else { return };
+                let Some(path) = shown.path(&keys) else { return };
                 let tab = &mut self.tabs[at];
                 if tab.folder.path() != path {
                     tab.back.push(Spot { path: tab.folder.path().to_owned(), usage: true });
@@ -200,12 +294,12 @@ impl Files {
                 }
             }
             UsageEvent::Opened(keys) => {
-                if let Some(path) = scan.path(&keys) {
+                if let Some(path) = shown.path(&keys) {
                     self.open_file(ui, path);
                 }
             }
             UsageEvent::Menu(keys, point) => {
-                if let Some(path) = scan.path(&keys) {
+                if let Some(path) = shown.path(&keys) {
                     self.disk_menu(ui, path, point);
                 }
             }
@@ -293,10 +387,21 @@ impl Files {
     fn disk_trash_chosen(&mut self, ui: &mut Ui<Self>) {
         let Some(usage) = &self.tab().usage else { return };
         let keys = ui.get_mut(usage.view).and_then(|view| view.on());
-        let path = keys.and_then(|keys| self.tab().usage.as_ref()?.scan.path(&keys));
+        let path = keys.and_then(|keys| self.tab().usage.as_ref()?.shown.path(&keys));
         if let Some(path) = path {
-            self.trash_these(ui, vec![path]);
+            self.disk_trash(ui, path);
         }
+    }
+
+    /// Moves it to the trash. Where the picture is of another day, the question is asked
+    /// whatever the settings say.
+    pub(super) fn disk_trash(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        if path.symlink_metadata().is_err() {
+            ui.toast(format!("{} is no longer there", path.display()));
+            return;
+        }
+        let ask = self.settings.ask_trash || self.shows_old().is_some();
+        self.trash_these(ui, vec![path], ask);
     }
 
     /// Counts the folder in the middle and all below it once more.

@@ -279,6 +279,34 @@ impl UsageView {
         self.way.iter().map(|(key, _)| *key).collect()
     }
 
+    /// Takes another source for the same folders, in one step: `way` is its way to the folder
+    /// that shows. Its keys are its own, so what stands out and the hues go by the names.
+    pub fn take_over(&mut self, source: Source, way: Vec<(u64, String)>, left: u32) {
+        let keys: Vec<u64> = way.iter().map(|(key, _)| *key).collect();
+        self.source = source;
+        let Some(middle) = (self.source)(&keys) else { return };
+        let name_of = |path: &Vec<u32>| Some(self.middle.get(path)?.name.clone());
+        let chosen = self.chosen.as_ref().and_then(|path| {
+            if path[..] == [MORE] {
+                return Some(vec![0]);
+            }
+            let name = name_of(path)?;
+            let found = middle.below.iter().position(|p| p.name == name);
+            Some(vec![found.unwrap_or(0) as u32])
+        });
+        let slots = self.slots.iter().filter_map(|(key, &slot)| {
+            let was = self.middle.below.iter().find(|p| p.key == *key)?;
+            let now = middle.below.iter().find(|p| p.name == was.name)?;
+            Some((now.key, slot))
+        });
+        self.slots = slots.collect();
+        (self.way, self.left, self.told) = (way, left, Some(Instant::now()));
+        self.wanted = None;
+        self.show(middle, chosen);
+        // the list stays where it was scrolled to
+        self.follow = false;
+    }
+
     /// Shows the folder at the end of `way`, each step's key and name; a glide leads to one a
     /// step away. Nothing is said of it: whoever asked knows.
     pub fn go(&mut self, way: Vec<(u64, String)>) {

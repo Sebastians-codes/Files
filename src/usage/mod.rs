@@ -7,12 +7,14 @@ mod glide;
 mod ink;
 mod middle;
 mod paint;
+mod saved;
 mod scan;
 mod treemap;
 mod view;
 
 pub use arcs::{Arc, LEVELS, Piece, lay, under};
 pub use paint::{Dial, Slice, Window, paint};
+pub use saved::Saved;
 pub use scan::Scan;
 pub use treemap::squarify;
-pub use view::{UsageEvent, UsageView};
+pub use view::{Source, UsageEvent, UsageView};

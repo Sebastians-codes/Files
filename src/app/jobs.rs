@@ -371,15 +371,15 @@ impl Files {
 
     pub fn trash(&mut self, ui: &mut Ui<Self>) {
         let paths = self.listing().targets();
-        self.trash_these(ui, paths);
+        self.trash_these(ui, paths, self.settings.ask_trash);
     }
 
-    /// Moves these to the trash, after asking where the settings say so.
-    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>) {
+    /// Moves these to the trash, after asking if `ask` says so.
+    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, ask: bool) {
         if paths.is_empty() {
             return;
         }
-        if !self.settings.ask_trash {
+        if !ask {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
             return;
