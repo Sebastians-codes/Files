@@ -1005,6 +1005,7 @@ impl Files {
             }
             PreviewEvent::Shown(_)
             | PreviewEvent::Failed
+            | PreviewEvent::Filled(_)
             | PreviewEvent::Light(_)
             | PreviewEvent::Left { .. } => {}
         }

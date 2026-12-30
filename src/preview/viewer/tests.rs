@@ -6,6 +6,7 @@ use std::time::{Duration, Instant};
 
 use qxtui::anim::Clock;
 use qxtui::core::Ui;
+use qxtui::core::theme::Theme;
 use qxtui::geom::Size;
 use qxtui::terminal::{HeadlessTerminal, Key};
 use qxtui::widgets::Label;
@@ -13,6 +14,7 @@ use qxtui::widgets::Label;
 use super::*;
 use crate::preview::bar::Does;
 use crate::preview::stage::Stage;
+use crate::preview::view::HOLDS;
 use crate::preview::{Thumbs, Types};
 
 struct Window;
@@ -167,7 +169,7 @@ fn sizes(rig: &mut Rig, does: impl FnOnce(&mut Rig)) -> Vec<(i32, i32)> {
     let mut seen = vec![red(rig)];
     does(rig);
     let mut since = Instant::now();
-    while since.elapsed() < Duration::from_millis(250) {
+    while since.elapsed() < Duration::from_millis(300) {
         rig.ui.frame(&mut Window, &mut Vec::new());
         let now = red(rig);
         if seen.last() != Some(&now) {
@@ -196,6 +198,10 @@ fn red(rig: &Rig) -> (i32, i32) {
 fn a_picture_goes_from_one_size_to_the_next_in_one_frame() {
     let mut rig = Rig::new("viewer-sizes", "a.png", "image/png", "color=red:s=2000x1200:d=0.04");
     rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.fit.is_some()));
+    // a slow machine isn't to reach the limit
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    // the small ones below may come after it
+    sizes(&mut rig, |_| {});
     let press = |rig: &mut Rig| {
         rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('f'));
     };
@@ -204,8 +210,20 @@ fn a_picture_goes_from_one_size_to_the_next_in_one_frame() {
     assert!(rig.viewer().whole && whole > small, "{seen:?}");
     assert_eq!(sizes(&mut rig, press), [whole, small], "and back");
     assert!(!rig.viewer().whole);
+    // what is round it goes with the window at once, the picture keeps its size until the next
     let seen = sizes(&mut rig, |rig| rig.ui.resize(80, 28));
-    assert!(seen.len() == 2 && seen[0] == small, "another window: {seen:?}");
+    let columns: Vec<i32> = seen.iter().map(|size| size.0).collect();
+    assert!(matches!(columns[..], [one, two, next] if one == two && next < two), "{seen:?}");
+}
+
+#[test]
+fn the_small_pictures_stay_until_those_in_other_colours_are_there() {
+    let mut rig = Rig::new("viewer-strip", "a.png", "image/png", "color=red:s=200x120:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.loupe.is_some()));
+    let seen = sizes(&mut rig, |_| {});
+    let last = *seen.last().unwrap();
+    assert!(last.1 > rig.stage().unwrap().placed().picture.h, "no small pictures: {last:?}");
+    assert_eq!(sizes(&mut rig, |rig| rig.ui.set_theme(Theme::NIGHT_RGB)), [last]);
 }
 
 #[test]
@@ -224,7 +242,7 @@ fn the_pointer_is_a_hand_over_the_viewer_s_buttons() {
     let placed = rig.stage().unwrap().placed();
     let sign = placed.plan.cells(Does::Whole, placed.bar).unwrap();
     let sign = Point::new(own.x + sign.x, own.y + sign.y);
-    let close = Viewer::close_sign(boxed(rig.viewer().whole, rig.ui.rect(rig.viewer)));
+    let close = Viewer::close_sign(Viewer::boxed(rig.viewer().whole, rig.ui.rect(rig.viewer)));
     let mut shape = String::new();
     let mut over = |rig: &mut Rig, at: Point| {
         handle.input(format!("\x1b[<35;{};{}M", at.x + 1, at.y + 1).as_bytes());

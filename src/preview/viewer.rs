@@ -11,7 +11,7 @@ use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, Widget
 use qxtui::render::{Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
 use qxtui::terminal::{KeyEvent, MouseEvent, MouseKind, PointerShape};
-use qxtui::{Color, Point, Rect};
+use qxtui::{Color, Point, Rect, Size};
 
 use super::strip::{self, Strip};
 use super::tones::Tones;
@@ -110,16 +110,21 @@ impl Viewer {
     }
 
     /// Its box: nearly the whole screen, and all of a small one.
-    fn boxed(&self, screen: Rect) -> Rect {
-        if self.whole || screen.w < 60 || screen.h < 18 {
+    fn boxed(whole: bool, screen: Rect) -> Rect {
+        if whole || screen.w < 60 || screen.h < 18 {
             return screen;
         }
         Rect::new(screen.x + 2, screen.y + 1, screen.w - 4, screen.h - 2)
     }
 
     fn places(&self, screen: Rect, colors: Colors) -> Places {
-        let stage = self.boxed(screen);
-        if self.whole {
+        self.places_if(self.whole, screen, colors)
+    }
+
+    /// Where everything would be if the picture had the whole window, or hadn't.
+    fn places_if(&self, whole: bool, screen: Rect, colors: Colors) -> Places {
+        let stage = Self::boxed(whole, screen);
+        if whole {
             return Places { stage, content: stage, strip: Rect::default() };
         }
         let w = (stage.w - 2 * SIDE).max(0);
@@ -261,7 +266,7 @@ where
     }
 
     fn overlay_box(&self, _cx: &View<'_, A>, screen: Rect) -> Option<Rect> {
-        Some(self.boxed(screen))
+        Some(Self::boxed(self.whole, screen))
     }
 
     fn body_rect(&self, cx: &View<'_, A>, screen: Rect) -> Option<Rect> {
@@ -381,12 +386,14 @@ where
             PreviewEvent::Step(by) => self.step(cx, *by),
             PreviewEvent::Close | PreviewEvent::Quit => self.close(cx),
             PreviewEvent::Whole => {
-                self.whole = !self.whole;
-                let whole = self.whole;
+                let (whole, colors) = (!self.whole, cx.ui.pictures_can().colors);
+                let Rect { w, h, .. } = self.places_if(whole, cx.ui.rect(), colors).content;
                 if let Some(preview) = self.preview {
-                    cx.ui.with(cx.app, preview, |preview, _| preview.whole = whole);
+                    let size = Size::new(w, h);
+                    cx.ui.with(cx.app, preview, |preview, cx| preview.fill(cx, whole, size));
                 }
             }
+            PreviewEvent::Filled(whole) => self.whole = *whole,
             PreviewEvent::Light(light) => self.light = *light,
             // whoever closed the viewer, what it shows goes with it
             PreviewEvent::Left { standing, volume } => {
