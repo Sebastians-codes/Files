@@ -1,5 +1,6 @@
 //! A folder that is open: read on threads of its own, then kept as the disk has it.
 
+use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
 use std::ffi::OsStr;
 use std::io;
@@ -13,6 +14,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use super::entry::{Entries, Entry, Facts, Id, Kind};
+use super::group::{self, Days, Group};
 use super::key::Keys;
 use super::look::{Filter, Look, Order};
 use super::stat::{Names, Round, Seen, lock, look_at, open_folder, read_names};
@@ -56,6 +58,8 @@ pub struct Shown {
     /// Entries left out for being hidden, and by the filter.
     pub hidden: usize,
     pub filtered: usize,
+    /// Where each section begins, as a row, and its number. None when not grouped.
+    sections: Arc<[(u32, u32)]>,
 }
 
 impl Shown {
@@ -69,6 +73,12 @@ impl Shown {
 
     pub fn is_empty(&self) -> bool {
         self.rows.is_empty()
+    }
+
+    /// The first row of each section and what it is called; nothing when not grouped.
+    pub fn sections(&self) -> impl ExactSizeIterator<Item = (usize, Cow<'static, str>)> {
+        let group = self.look.group;
+        self.sections.iter().map(move |&(row, section)| (row as usize, group::name(group, section)))
     }
 
     pub fn get(&self, row: usize) -> Option<Entry<'_>> {
@@ -374,6 +384,8 @@ struct Model {
     filter: Filter,
     entries: Entries,
     keys: Keys,
+    /// The days that `sorted` was made with.
+    days: Days,
     /// All entries in order.
     sorted: Vec<u32>,
     rows: Arc<[u32]>,
@@ -418,6 +430,7 @@ impl Model {
             look,
             entries: Entries::default(),
             keys: Keys::default(),
+            days: Days::default(),
             sorted: Vec::new(),
             rows: Arc::default(),
             misplaced: HashSet::new(),
@@ -551,7 +564,7 @@ impl Model {
         if look == self.look {
             return;
         }
-        let order = |look: &Look| (look.sort, look.descending, look.folders_first);
+        let order = |look: &Look| (look.sort, look.descending, look.folders_first, look.group);
         self.unsorted |= order(&look) != order(&self.look);
         self.filter = Filter::new(&look.filter);
         self.look = look;
@@ -773,7 +786,12 @@ impl Model {
 
     /// Brings `sorted` and `rows` up to date.
     fn settle(&mut self) {
-        let order = Order { look: &self.look, entries: &self.entries, keys: &self.keys };
+        // only a whole sort moves on to a new day, or the order would not hold
+        if self.unsorted {
+            self.days = Days::now();
+        }
+        let (look, entries, keys) = (&self.look, &self.entries, &self.keys);
+        let order = Order { look, entries, keys, days: self.days };
         if std::mem::take(&mut self.unsorted) {
             self.sorted = self.entries.live().collect();
             order.sort(&mut self.sorted);
@@ -799,6 +817,25 @@ impl Model {
             || (!self.hidden_list.is_empty() && self.hidden_list.contains(name))
     }
 
+    /// Where the sections of the rows begin.
+    fn sections(&self) -> Arc<[(u32, u32)]> {
+        if self.look.group == Group::None {
+            return Arc::default();
+        }
+        let mut sections: Vec<(u32, u32)> = Vec::new();
+        for (row, &slot) in self.rows.iter().enumerate() {
+            let entry = self.entries.get(slot);
+            let section = match self.look.folders_first && entry.is_folder() {
+                true => group::FOLDERS,
+                false => group::section(self.look.group, &entry, &self.days),
+            };
+            if sections.last().is_none_or(|&(_, last)| last != section) {
+                sections.push((row as u32, section));
+            }
+        }
+        sections.into()
+    }
+
     fn show(&mut self, shared: &Shared) {
         let began = Instant::now();
         self.settle();
@@ -816,7 +853,9 @@ impl Model {
             true => 0,
             false => self.sorted.iter().filter(|&&s| self.is_hidden(self.entries.name(s))).count(),
         };
+        let sections = self.sections();
         let shown = Shown {
+            sections,
             path: self.path.clone(),
             entries: self.entries.clone(),
             rows: self.rows.clone(),
@@ -1001,6 +1040,23 @@ mod tests {
         fs::write(place.join("c"), "").unwrap();
         folder.0.post(Letter::Change(0, Change::Lost));
         assert_eq!(until(&news, "b c").row_of(b), Some(0));
+    }
+
+    #[test]
+    fn files_stand_under_the_day_their_own_time_says() {
+        let place = place("days");
+        let day = Duration::from_secs(86_400);
+        for (name, age) in [("new", 0), ("old", 800)] {
+            let file = fs::File::create(place.join(name)).unwrap();
+            file.set_modified(std::time::SystemTime::now() - day * age).unwrap();
+        }
+        let (send, news) = channel();
+        let look = Look { group: Group::Date, ..Look::default() };
+        let folder = Folder::open(&place, look, move |shown| _ = send.send(shown));
+        let shown = until(&news, "new old");
+        let said: Vec<_> = shown.sections().map(|(row, name)| (row, name.into_owned())).collect();
+        assert_eq!(said, [(0, "Today".to_owned()), (1, "Earlier".to_owned())]);
+        drop(folder);
     }
 
     /// The names of the entries that were there, after `changes` and what the disk says then.
