@@ -159,7 +159,7 @@ impl Stage {
     fn pill_for(&self, area: Rect, set: &Setting) -> Option<Pill> {
         let (bar, under) = if self.is_song() {
             (self.places(area, set).bar, None)
-        } else if self.fit.is_some() {
+        } else if self.fit.is_some() || self.has_yet_to_draw() {
             return None;
         } else {
             let Placed { bar, picture, .. } = self.place(area, set);

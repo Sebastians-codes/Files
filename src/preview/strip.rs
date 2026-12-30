@@ -130,6 +130,9 @@ pub struct Strip {
     thumbs: Thumbs,
     set: Option<Set>,
     held: HashMap<PathBuf, Held>,
+    /// Pictures of another size of letters or in other colours, and their size: each stands in
+    /// for the new one until that is there.
+    before: HashMap<PathBuf, (Vec<u8>, Size)>,
     /// The file in the middle, with parts of one while it glides.
     pub at: f32,
     /// The file under the pointer.
@@ -146,6 +149,7 @@ impl Strip {
             thumbs,
             set: None,
             held: HashMap::new(),
+            before: HashMap::new(),
             at: 0.0,
             over: None,
             area: Rect::default(),
@@ -177,13 +181,22 @@ impl Strip {
     where
         A::Msg: Send,
     {
-        let cell = cx.ui.cell_pixels();
-        let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
-        let colors = cx.ui.pictures_can().colors;
+        let (cell, colors) = (cx.ui.cell_pixels(), cx.ui.pictures_can().colors);
+        // half blocks are the same for letters of any size
+        let is_told = cell.w > 0 && cell.h > 0 && colors == Colors::Full;
+        let cell = if is_told { cell } else { Size::new(8, 16) };
         let set = Set { cell, colors, tones: Tones::of(cx.ui.theme()) };
         if self.set != Some(set) {
             self.stop();
-            self.held.clear();
+            if let Some(last) = self.set {
+                let size = Measure::of(last.cell, last.colors).large;
+                self.before.extend(self.held.drain().filter_map(|(path, held)| match held {
+                    Held::Made(thumb) | Held::Without(thumb, _) => {
+                        Some((path, (thumb.large, size)))
+                    }
+                    _ => None,
+                }));
+            }
             (self.set, self.drawn) = (Some(set), false);
         }
         let (area, measure, sides) = self.laid(room, &set);
@@ -230,6 +243,10 @@ impl Strip {
                     } else {
                         paste(whole, at, &scaled(&thumb.large, measure.large, size), size, alpha);
                     }
+                }
+                _ if self.before.contains_key(path) => {
+                    let (last, of) = &self.before[path];
+                    paste(whole, at, &scaled(last, *of, size), size, alpha);
                 }
                 _ => {
                     let [x, y] = at.map(|side| side as f32);
@@ -302,6 +319,9 @@ impl Strip {
         let Ok(fetched) = what.downcast::<Fetched>() else { return false };
         let Fetched { path, of, found } = *fetched;
         if self.set == Some(of) {
+            if found.is_some() {
+                self.before.remove(&path);
+            }
             self.held.insert(path, found.unwrap_or(Held::Unmade));
             self.drawn = false;
         }
@@ -343,6 +363,7 @@ impl Strip {
         let around = (1..=far).flat_map(|by| [after(by), before(by)]);
         let wanted: Vec<&PathBuf> =
             std::iter::once(files.get(at)).chain(around).flatten().collect();
+        self.before.retain(|path, _| wanted.contains(&path));
         let many = self.held.len() > KEPT;
         self.held.retain(|path, held| {
             let stays = wanted.contains(&path);
@@ -434,7 +455,7 @@ fn tile(size: Size, tones: &Tones, sign: Option<Sign>) -> Vec<u8> {
     bytes
 }
 
-/// `from` of `size` pixels made smaller: each new pixel is the middle of those it covers.
+/// `from` of `size` pixels in another size: each new pixel is the middle of those it covers.
 fn scaled(from: &[u8], size: Size, to: Size) -> Vec<u8> {
     /// Which pixels each new one covers, and how much of the first and the last of them.
     fn covers(from: i32, to: i32) -> impl Fn(i32) -> (usize, usize, f32, f32) {

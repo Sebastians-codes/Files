@@ -18,10 +18,10 @@ fn a_picture_fits_its_room_and_a_small_one_keeps_its_size() {
 }
 
 #[test]
-fn a_picture_that_stands_still_is_sharp_again_after_its_room_has_grown() {
+fn a_picture_is_as_sharp_as_the_larger_room_it_moves_to() {
     let pictures = Pictures::default();
     pictures.give_up_waiting();
-    let (id, frames) = pictures.video(Size::new(2, 2), Format::Rgba);
+    let (id, frames) = pictures.video(Size::new(8, 8), Format::Rgba);
     // how many changes from dark to bright there are along its second row
     let stripes = || {
         let (mut buffer, all) = (CellBuffer::new(8, 4), Rect::new(0, 0, 8, 4));
@@ -31,12 +31,12 @@ fn a_picture_that_stands_still_is_sharp_again_after_its_room_has_grown() {
     };
     let bytes = (0..64).flat_map(|n| [[0, 0, 0, 255], [255; 4]][n % 2]).collect();
     let level = Level { size: Size::new(8, 8), bytes };
-    let loupe = Loupe::new([8.0, 8.0], room(2, 2), level, Laid::default());
+    let small = Loupe::new([8.0, 8.0], room(2, 2), level, Laid::default());
+    let loupe = small.moved(room(8, 8));
     let (sender, seen) = std::sync::mpsc::channel();
     std::thread::scope(|scope| {
         scope.spawn(|| loupe.show(frames, move || sender.send(()).unwrap()));
         let is_seen = seen.recv_timeout(Duration::from_secs(5));
-        loupe.refit(room(8, 8));
         let since = Instant::now();
         while stripes() < 7 && since.elapsed() < Duration::from_secs(5) {
             std::thread::sleep(Duration::from_millis(5));

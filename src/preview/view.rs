@@ -17,12 +17,14 @@ use qxtui::terminal::pictures::{Colors, Format as Pixels, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PointerShape};
 use qxtui::{Point, Rect, Size};
 
+use super::book::Book;
 use super::code::{self, Code, Match};
+use super::doc::{self, Doc};
 use super::find::{self, Find, Typed};
 use super::foot::Foot;
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
-use super::loupe::Level;
+use super::loupe::{Level, Loupe};
 use super::media::{Fit, Info, Look};
 use super::pages::{self, Pages, Print, Zoom};
 use super::pdf;
@@ -42,6 +44,8 @@ mod paper;
 
 /// Somebody who walks on within this time doesn't want the file decoded.
 const SETTLE: Duration = Duration::from_millis(60);
+/// How long a picture may take to be drawn for the whole window before that is shown without it.
+pub(super) const HOLDS: Duration = Duration::from_millis(150);
 /// How long the room has to keep its size before a picture is decoded for it.
 const REFIT: Duration = Duration::from_millis(150);
 /// How long the file before stays when nothing can be shown of the next one yet, counted from
@@ -60,6 +64,7 @@ const FADING: u32 = 5;
 const WHEELED: u32 = 6;
 const RESTED: u32 = 7;
 const LEFT: u32 = 8;
+const HELD: u32 = 9;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -89,13 +94,25 @@ pub enum PreviewEvent {
     Close,
     /// q: done with what the preview is part of.
     Quit,
-    /// The picture is to have all the room there is, or no longer.
+    /// The picture is to have all the room there is, or no longer: whoever can give it that
+    /// calls [`Preview::fill`].
     Whole,
+    /// What [`Preview::fill`] was called for is ready: this is the time to lay it out so.
+    Filled(bool),
     /// How much of what floats over the picture is to be seen, from 0 to 1.
     Light(f32),
     /// It is gone: how far the file it showed had played, and how loud, of 100, and whether heard
     /// at all.
     Left { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
+}
+
+/// The room a picture is to have.
+#[derive(Clone, Copy)]
+struct Ahead {
+    whole: bool,
+    /// Those of the picture and what is around it.
+    cells: Size,
+    limit: AnimId,
 }
 
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
@@ -125,6 +142,12 @@ pub struct Preview {
     path: Option<PathBuf>,
     facts: Option<Facts>,
     content: Content,
+    /// The other view of a web page: its source, or the page while that shows.
+    aside: Option<Content>,
+    /// The pictures of a text that are being drawn.
+    illustrating: Vec<Cancel>,
+    /// Reading the rest of a book.
+    whole_read: Cancel,
     /// The file before, which is painted while there is nothing to see of this one.
     left: Option<Left>,
     /// Counts the pictures brought to the terminal.
@@ -172,6 +195,8 @@ pub struct Preview {
     /// Where in a file it begins to play.
     begins: Option<(PathBuf, f64)>,
     leaving: Option<AnimId>,
+    /// The room it is to have as soon as there is a picture for that.
+    ahead: Option<Ahead>,
 }
 
 struct Left {
@@ -188,6 +213,7 @@ enum Content {
     Prose(Prose),
     Media(Box<Stage>),
     Pages(Pages),
+    Book(Box<Book>),
 }
 
 /// A file made ready before it is asked for.
@@ -208,6 +234,10 @@ enum Said {
     /// What the job of this turn found.
     Job(u64, Answer),
     Found(u64, Found),
+    /// All of the book or page of the content with this number.
+    Whole(u64, Box<Doc>),
+    /// The pixels of a picture in it.
+    Illustration(u64, Arc<str>, Size, Option<Vec<u8>>),
     /// Of the run with this number.
     Playing(u64, Result<Note, Failed>),
     Near(PathBuf, Option<Box<Near>>),
@@ -215,7 +245,7 @@ enum Said {
     There(u64, Seen),
     /// Of the content with this number.
     Read(u64, Read),
-    Drawn(u64),
+    Drawn(Arc<Loupe>),
     Sharp(u64, Vec<Arc<Level>>),
     Letters(u64, Option<(Size, Vec<u8>)>),
 }
@@ -260,6 +290,9 @@ impl Preview {
             path: None,
             facts: None,
             content: Content::None,
+            aside: None,
+            illustrating: Vec::new(),
+            whole_read: Cancel::default(),
             left: None,
             pictures: 0,
             #[cfg(test)]
@@ -290,6 +323,7 @@ impl Preview {
             rests: None,
             begins: None,
             leaving: None,
+            ahead: None,
         }
     }
 
@@ -303,6 +337,7 @@ impl Preview {
         if self.path.as_deref() == Some(path) {
             return;
         }
+        self.filled(cx);
         self.path = Some(path.to_owned());
         self.stale = false;
         self.hurried = self.settling.is_some();
@@ -443,6 +478,37 @@ impl Preview {
         });
     }
 
+    /// It is to have `size` cells, all of the window if it is to be `whole`. What is on the screen
+    /// stays as it is until there is a picture for that, a few milliseconds and [`HOLDS`] at
+    /// most: then [`PreviewEvent::Filled`] says so. Asked again before that, all stays as it is.
+    pub fn fill<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, whole: bool, size: Size) {
+        let Rect { w, h, .. } = self.areas(size).content;
+        let Content::Media(stage) = &mut self.content else { return self.fill_now(cx, whole) };
+        if let Some(ahead) = self.ahead.take() {
+            cx.ui.cancel(ahead.limit);
+            return stage.stay();
+        }
+        if stage.loupe.is_none() || w < 1 || h < 1 {
+            return self.fill_now(cx, whole);
+        }
+        let limit = cx.ui.after(HELD, HOLDS);
+        self.ahead = Some(Ahead { whole, cells: Size::new(w, h), limit });
+        cx.ui.repaint();
+    }
+
+    /// Has the room it waits for, whether there is a picture for that or not.
+    fn filled<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if let Some(ahead) = self.ahead.take() {
+            cx.ui.cancel(ahead.limit);
+            self.fill_now(cx, ahead.whole);
+        }
+    }
+
+    fn fill_now<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, whole: bool) {
+        self.whole = whole;
+        cx.ui.emit(PreviewEvent::Filled(whole));
+    }
+
     /// Shows nothing, and ends all that plays or is being read.
     pub fn clear<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
     where
@@ -489,6 +555,14 @@ impl Preview {
         if let Content::Media(stage) = &self.content { Some(stage) } else { None }
     }
 
+    /// As if what is on its way never came.
+    #[cfg(test)]
+    pub fn lose_coming(&mut self) {
+        let Content::Media(stage) = &mut self.content else { return };
+        let loupe = stage.coming.as_mut().and_then(|coming| coming.loupe.as_mut()).unwrap();
+        *loupe = Arc::new(loupe.moved(loupe.room));
+    }
+
     fn run(&self) -> Option<&Run> {
         match &self.content {
             Content::Media(stage) => stage.run(),
@@ -523,6 +597,9 @@ impl Preview {
     fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
         self.zoom = self.next_zoom();
         self.part += 1;
+        self.whole_read.cancel();
+        self.aside = None;
+        self.illustrating.drain(..).for_each(|drawing| drawing.cancel());
         let timers = [
             self.clock.take(),
             self.refit.take(),
@@ -649,7 +726,10 @@ impl Preview {
     }
 
     /// Puts what a look at the file found on the screen.
-    fn place<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked) {
+    fn place<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked)
+    where
+        A::Msg: Send,
+    {
         let facts = self.facts.replace(looked.facts);
         let mut small = None;
         let content = match looked.body {
@@ -661,6 +741,15 @@ impl Preview {
             }
             Body::Nothing(why) => Content::Words(why.to_owned()),
             Body::Prose(document) => Content::Prose(Prose::new(document)),
+            Body::Book { source, doc, code } => {
+                let path =
+                    self.facts.as_ref().map_or_else(PathBuf::new, |facts| facts.path.clone());
+                let book = Book::new(source, doc, &path, self.thumbs.shelf());
+                self.set_content(cx, Content::Book(Box::new(book)));
+                self.aside = code.map(|(text, language)| Content::Code(Code::new(text, language)));
+                self.read_whole(cx);
+                return self.told(cx);
+            }
             Body::Text { text, language, whole } => {
                 let wraps = language.is_none();
                 let mut code = Code::new(text, language);
@@ -726,7 +815,27 @@ impl Preview {
     {
         let before = self.facts.as_ref().map_or(0, |facts| facts.size);
         let Looked { facts, body } = looked;
+        // while the source of a page is read, its other view takes in what is new, and it
+        match (&mut self.aside, &mut self.content, &body) {
+            (Some(Content::Book(book)), Content::Code(code), Body::Book { .. })
+            | (Some(Content::Code(code)), Content::Book(book), Body::Book { .. }) => {
+                let Body::Book { source, doc, code: text } = body else { return };
+                book.replace(Some(source), doc);
+                if let Some((text, _)) = text {
+                    code.grow(text);
+                }
+                self.facts = Some(facts);
+                return self.told(cx);
+            }
+            _ => {}
+        }
         match (&mut self.content, body) {
+            (Content::Book(book), Body::Book { source, doc, .. }) => {
+                book.replace(Some(source), doc);
+                self.facts = Some(facts);
+                self.read_whole(cx);
+                self.told(cx);
+            }
             (Content::Code(code), Body::Text { text, whole, .. }) => {
                 // a long one is there to its end already: that stays until the new end is read
                 let cut = code.whole && !whole;
@@ -757,6 +866,60 @@ impl Preview {
                 self.told(cx);
             }
             (_, body) => self.place(cx, Looked { facts, body }),
+        }
+    }
+
+    /// Reads the rest of a book of which the first screen is there.
+    fn read_whole<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        self.whole_read.cancel();
+        let Content::Book(book) = &self.content else { return };
+        if book.is_whole() {
+            return;
+        }
+        let (source, part) = (Arc::clone(book.source()), self.part);
+        self.whole_read = cx.ui.spawn(move |cancel| {
+            // a book that can't be read on stays as far as it is
+            let doc = source.read(0, true, cancel).unwrap_or_default();
+            Box::new(Said::Whole(part, Box::new(doc)))
+        });
+    }
+
+    /// The book or page, also while its source shows in its place.
+    fn book_mut(&mut self) -> Option<&mut Book> {
+        let both = [Some(&mut self.content), self.aside.as_mut()];
+        both.into_iter().flatten().find_map(|content| match content {
+            Content::Book(book) => Some(&mut **book),
+            _ => None,
+        })
+    }
+
+    /// Has the pictures drawn that a book shows.
+    fn illustrate<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        let rect = cx.ui.rect();
+        let area = self.areas(Size::new(rect.w, rect.h)).content;
+        let colors = cx.ui.pictures_can().colors;
+        let cell = picture_cell(colors, cx.ui.cell_pixels());
+        let Content::Book(book) = &mut self.content else { return };
+        if area.h < 1 || area.w < 4 {
+            return;
+        }
+        book.fit(area, cell);
+        for wanted in book.wants() {
+            let (source, part) = (Arc::clone(book.source()), self.part);
+            let thumbs = self.thumbs.clone();
+            self.illustrating.push(cx.ui.spawn(move |cancel| {
+                // a screen of pictures is a screen of ffmpegs: they take turns as thumbnails do
+                let turn = thumbs.turn(cancel);
+                let bytes = turn.as_ref().and_then(|_| source.picture(&wanted.name));
+                let pixels = bytes.and_then(|bytes| doc::pixels(bytes, wanted.size, cancel).ok());
+                Box::new(Said::Illustration(part, wanted.name, wanted.size, pixels))
+            }));
         }
     }
 
@@ -807,8 +970,10 @@ impl Preview {
     where
         A::Msg: Send,
     {
-        let is_text =
-            matches!(self.content, Content::Code(_) | Content::Prose(_) | Content::Pages(_));
+        let is_text = matches!(
+            self.content,
+            Content::Code(_) | Content::Prose(_) | Content::Pages(_) | Content::Book(_)
+        );
         if is_text {
             self.find.get_or_insert_default().select_all();
             self.need_words(cx);
@@ -826,6 +991,7 @@ impl Preview {
         let words = self.find.as_ref().map_or(String::new(), |find| find.words().to_owned());
         match &mut self.content {
             Content::Prose(prose) => prose.find(&words),
+            Content::Book(book) => book.find(&words),
             Content::Code(code) if words.is_empty() => {
                 self.searching = false;
                 code.set_matches(Vec::new());
@@ -870,6 +1036,7 @@ impl Preview {
             Typed::Go(by) => match &mut self.content {
                 Content::Code(code) => code.next_match(by),
                 Content::Prose(prose) => prose.next_found(by),
+                Content::Book(book) => book.next_found(by),
                 Content::Pages(pages) => pages.next_found(by),
                 _ => {}
             },
@@ -904,6 +1071,7 @@ impl Preview {
         let percent = match &self.content {
             Content::Code(code) => code.rows().percent(),
             Content::Prose(prose) => prose.rows().percent(),
+            Content::Book(book) if book.is_whole() => book.rows().percent(),
             Content::Media(stage) if !stage.has_line() => {
                 return stage
                     .run()
@@ -972,6 +1140,10 @@ impl Preview {
             }
             Content::Code(code) => code.paint(canvas, area, bg),
             Content::Prose(prose) => prose.paint(canvas, area, bg),
+            Content::Book(book) => {
+                let cell = picture_cell(graphics.colors, graphics.cell);
+                book.paint(canvas, area, bg, cell);
+            }
             Content::Media(stage) => stage.paint(canvas, area, &set),
             Content::Pages(pages) => pages.paint(canvas, bg),
         }
@@ -980,6 +1152,7 @@ impl Preview {
             let found = match &self.content {
                 Content::Code(code) => (!self.searching).then(|| code.matches()),
                 Content::Prose(prose) => Some(prose.found()),
+                Content::Book(book) => Some(book.found()),
                 Content::Pages(pages) => (!self.searching).then(|| pages.found()),
                 _ => None,
             };
@@ -1025,6 +1198,12 @@ impl Preview {
 /// From this height on the caption has a gap under it, and its second line.
 const SPACIOUS: i32 = 12;
 
+/// A cell's pixels, for the pictures in a text; none where no picture shows at all.
+fn picture_cell(colors: Colors, cell: Size) -> Option<Size> {
+    let known = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
+    (colors != Colors::None).then_some(known)
+}
+
 struct Areas {
     /// Of the chapters, beside the content.
     list: Option<Rect>,
@@ -1052,6 +1231,7 @@ where
     fn prepare(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
         self.turn_pages(cx);
         self.dress(cx);
+        self.illustrate(cx);
     }
 
     fn paint(&mut self, cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
@@ -1079,10 +1259,22 @@ where
         if self.reading_key(cx, key) {
             return true;
         }
+        if key.key == Key::Char
+            && key.ch == 's'
+            && !key.ctrl
+            && !key.alt
+            && let Some(aside) = &mut self.aside
+        {
+            std::mem::swap(&mut self.content, aside);
+            self.find = None;
+            cx.ui.repaint();
+            return true;
+        }
         let arrows = !self.steps;
         let used = match &mut self.content {
             Content::Code(code) => code.key(key, arrows),
             Content::Prose(prose) => prose.key(key, arrows),
+            Content::Book(book) => book.key(key, arrows),
             Content::Pages(pages) => pages.key(key, arrows),
             _ => !key.ctrl && !key.alt && self.media_key(cx, key),
         };
@@ -1099,7 +1291,9 @@ where
             Key::Up | Key::Left if self.steps => PreviewEvent::Step(-1),
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
             // from the whole window back into the smaller view first
-            Key::Escape if self.whole => PreviewEvent::Whole,
+            Key::Escape if self.ahead.map_or(self.whole, |ahead| ahead.whole) => {
+                PreviewEvent::Whole
+            }
             Key::Space | Key::Escape => PreviewEvent::Close,
             Key::Char if key.ch == 'q' => PreviewEvent::Quit,
             Key::Char if key.ch == '/' => return self.open_find(cx),
@@ -1153,6 +1347,7 @@ where
         match &mut self.content {
             Content::Code(code) => code.mouse(event, origin, cell.h),
             Content::Prose(prose) => prose.mouse(event, origin, cell.h),
+            Content::Book(book) => book.mouse(event, origin, cell.h),
             Content::Media(_) => self.media_mouse(cx, event),
             Content::Pages(pages) => {
                 let used = pages.mouse(event, origin, cell);
@@ -1187,6 +1382,7 @@ where
         }
         match &mut self.content {
             Content::Code(code) => code.select_word(at),
+            Content::Book(book) => book.select_word(at),
             Content::Pages(pages) => {
                 pages.select_word(at);
                 if pages.needs_words() {
@@ -1202,6 +1398,11 @@ where
         if self.pointer_left_list() {
             cx.ui.repaint();
         }
+        if let Content::Book(book) = &mut self.content
+            && book.pointer_left()
+        {
+            cx.ui.repaint();
+        }
         if let Content::Media(stage) = &mut self.content {
             stage.left();
             cx.ui.repaint();
@@ -1215,6 +1416,7 @@ where
         }
         match &mut self.content {
             Content::Code(code) => code.select_all(),
+            Content::Book(book) => book.select_all(),
             Content::Pages(pages) => pages.select_all(),
             _ => false,
         }
@@ -1226,6 +1428,7 @@ where
         }
         match &self.content {
             Content::Code(code) => code.selected_text(),
+            Content::Book(book) => book.selected_text(),
             Content::Pages(pages) => pages.selected_text().map(Cow::Owned),
             _ => None,
         }
@@ -1236,6 +1439,7 @@ where
             Content::Code(code) => code.rows().is_long(),
             Content::Prose(prose) => prose.rows().is_long(),
             Content::Pages(pages) => pages.rows().is_long(),
+            Content::Book(book) => book.rows().is_long(),
             _ => false,
         }
     }
@@ -1255,6 +1459,7 @@ where
                 self.go_over(cx);
             }
             WHEELED => self.wheeled = None,
+            HELD => self.filled(cx),
             RESTED => {
                 self.rests = None;
                 self.tell();
@@ -1295,6 +1500,8 @@ where
         if let Some(timer) = self.refit.take() {
             cx.ui.cancel(timer);
         }
+        // the room that was to come isn't as it was
+        self.filled(cx);
         if matches!(self.content, Content::Media(_) | Content::Pages(_)) {
             self.refit = Some(cx.ui.after(RESIZED, REFIT));
         }
@@ -1321,6 +1528,41 @@ where
                 }
                 return;
             }
+            Said::Whole(part, doc) => {
+                if let Content::Book(book) = &mut self.content
+                    && part == self.part
+                    && !doc.blocks.is_empty()
+                {
+                    book.replace(None, *doc);
+                    if let Some(find) = &self.find {
+                        book.find(find.words());
+                    }
+                    cx.ui.repaint();
+                }
+                return;
+            }
+            Said::Illustration(part, name, size, pixels) => {
+                if part != self.part {
+                    return;
+                }
+                match pixels {
+                    Some(pixels) => {
+                        let colors = cx.ui.pictures_can().colors;
+                        let cell = picture_cell(colors, cx.ui.cell_pixels()).unwrap_or(size);
+                        let cells = Size::new(size.w / cell.w.max(1), size.h / cell.h.max(1));
+                        let still = Still::pixels(size, Pixels::Rgba, pixels);
+                        self.bring_read(cx, still, cells, move |picture| {
+                            Read::Illustration(name, picture)
+                        });
+                    }
+                    None => {
+                        if let Some(book) = self.book_mut() {
+                            book.drawn(&name, None);
+                        }
+                    }
+                }
+                return;
+            }
             Said::Read(part, read) => {
                 if part == self.part {
                     self.was_read(cx, read);
@@ -1329,16 +1571,8 @@ where
             }
             Said::Playing(number, note) => return self.playing(cx, number, note),
             Said::There(number, seen) => return self.there(cx, number, seen),
-            Said::Drawn(part) | Said::Sharp(part, _) | Said::Letters(part, _)
-                if part != self.part =>
-            {
-                return;
-            }
-            Said::Drawn(_) => {
-                self.drawn();
-                self.go_over(cx);
-                return self.wake(cx);
-            }
+            Said::Drawn(loupe) => return self.seen(cx, &loupe),
+            Said::Sharp(part, _) | Said::Letters(part, _) if part != self.part => return,
             Said::Sharp(_, levels) => return self.sharp(levels),
             Said::Letters(_, drawn) => {
                 self.letters(cx, drawn);

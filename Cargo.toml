@@ -7,6 +7,7 @@ publish = false
 
 [dependencies]
 libc = "0.2"
+miniz_oxide = "0.9.1"
 rustix = { version = "1", features = ["event", "fs", "process"] }
 qxtui = { git = "file:///home/pmp/source/projects/QxTuiRust", branch = "main" }
 
@@ -26,3 +27,7 @@ lto = "fat"
 codegen-units = 1
 panic = "abort"
 debug = "line-tables-only"
+
+# the tests unpack a lot
+[profile.dev.package.miniz_oxide]
+opt-level = 2
