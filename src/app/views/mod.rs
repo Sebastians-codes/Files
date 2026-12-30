@@ -313,7 +313,7 @@ impl Widget<Files> for Pane {
         let whole = placed && takes && under.is_none();
         if takes {
             let opens = over.map(|_| Some(self.right));
-            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens });
+            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens, marks: false });
         }
         cx.app.aside.set(false);
         if (self.over, self.whole) != (over, whole) {

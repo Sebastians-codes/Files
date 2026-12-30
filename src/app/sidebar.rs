@@ -209,6 +209,18 @@ impl Widget<Files> for Sidebar {
             }
             y += 1;
         }
+        // under the row, so that the names stay readable and nothing moves to make room
+        if let Some(under) = self.line {
+            let y = under - self.top;
+            for x in 0..width {
+                if let Some(cell) = canvas.cell(x, y)
+                    && cell.ch() == ' '
+                {
+                    cell.fg = theme.accent;
+                }
+            }
+            canvas.style(0, y, width, Style::UNDERLINE);
+        }
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
@@ -291,6 +303,22 @@ impl Widget<Files> for Sidebar {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.drop_effect(drag, &into);
         }
+        let slot = self.slot(cx, drag, at);
+        if drag.payload().downcast_ref::<Marked>().is_some() {
+            self.point(cx, slot.as_ref().map(|slot| slot.under));
+            return slot.map_or(DropEffect::None, |_| DropEffect::Move);
+        }
+        let carried = drag.payload().downcast_ref::<carry::Carried>();
+        let folders = carried.and_then(|carried| carried.only_folders());
+        if let Some((slot, first)) = slot.zip(folders.and_then(<[_]>::first)) {
+            let spot = carry::Spot { into: first.clone(), opens: None, marks: true };
+            *cx.app.spot.borrow_mut() = Some(spot);
+            self.over = None;
+            self.point(cx, Some(slot.under));
+            cx.ui.repaint();
+            return DropEffect::Link;
+        }
+        self.point(cx, None);
         let over = item_at(&cx.app.places, at.y + self.top).filter(|&at| holds(&cx.app.places[at]));
         let over = over.and_then(|at| match &cx.app.places[at] {
             Item::Place { path, .. } => Some((at, path.clone())),
@@ -300,7 +328,7 @@ impl Widget<Files> for Sidebar {
             over.as_ref().map_or(DropEffect::None, |(_, path)| cx.app.drop_effect(drag, path));
         let over = over.filter(|_| effect != DropEffect::None);
         if let Some((_, into)) = &over {
-            let spot = carry::Spot { into: into.clone(), opens: None };
+            let spot = carry::Spot { into: into.clone(), opens: None, marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
         let over = over.map(|over| over.0);
@@ -311,7 +339,7 @@ impl Widget<Files> for Sidebar {
     }
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
-        self.over = None;
+        (self.over, self.line) = (None, None);
         cx.ui.repaint();
     }
 
@@ -325,6 +353,18 @@ impl Widget<Files> for Sidebar {
         if drag.offer().is_some_and(Offer::is_pasted) {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.take_drop(&mut cx.ui, drag, into);
+        }
+        let slot = self.slot(cx, drag, at);
+        if let Some(marked) = drag.payload().downcast_ref::<Marked>() {
+            if let Some(slot) = slot {
+                let address = std::slice::from_ref(&marked.0);
+                cx.app.move_marks(&mut cx.ui, address, slot.before.as_deref());
+            }
+            return;
+        }
+        let carried = drag.payload().downcast_ref::<carry::Carried>();
+        if let Some((folders, slot)) = carried.and_then(|c| c.only_folders()).zip(slot) {
+            return cx.app.mark_at(&mut cx.ui, folders, slot.before.as_deref());
         }
         let Some(at) = item_at(&cx.app.places, at.y + self.top) else { return };
         if let Item::Place { path, .. } = &cx.app.places[at]
