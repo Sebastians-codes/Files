@@ -304,3 +304,123 @@ fn a_room_that_still_changes_is_not_drawn_for() {
     rig.settle();
     assert!(rig.pages().is_sharp(0));
 }
+
+#[test]
+fn chapters_that_take_longer_come_beside_the_pages_later() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-chapters");
+    rig.ui.resize(130, 14);
+    rig.frame();
+    let path = rig.book("book.pdf");
+    let looked = load::look(&path, &rig.widget().types, &rig.widget().thumbs, &Cancel::default());
+    let mut looked = looked.unwrap();
+    let Body::Paper { contents, unread, .. } = &mut looked.body else { panic!("a paper") };
+    (*contents, *unread) = (None, true);
+    rig.with(|preview, cx| preview.place(cx, looked));
+    rig.frame();
+    assert!(rig.foot().contains("1 / 5") && !rig.all().contains("On bees"), "{}", rig.all());
+    rig.settle();
+    assert!(rig.all().contains("On bees") && rig.pages().is_sharp(0), "{}", rig.all());
+}
+
+#[test]
+fn a_page_that_cannot_be_drawn_says_so() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-undrawn");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    assert!(!rig.all().contains("can't be drawn"));
+    fs::write(&book, "gone").unwrap();
+    rig.write("4");
+    rig.frame();
+    assert!(!rig.all().contains("can't be drawn"), "it is still being drawn");
+    rig.settle();
+    assert!(rig.all().contains("This page can't be drawn"), "{}", rig.all());
+}
+
+/// The same book with another page after the first one, one more chapter and a bee less.
+fn anew(rig: &Rig, name: &str) {
+    let mut pages = BOOK.to_vec();
+    pages.insert(1, &["A new page"]);
+    pages[3] = &["A wasp"];
+    let chapters = [("Start", 0), ("News", 1), ("On bees", 2), ("Last words", 5)];
+    rig.file(name, &pdf(&pages, &chapters, ""));
+}
+
+#[test]
+fn a_paper_written_anew_stays_where_it_was_read() {
+    let (mut rig, _terminal) = Rig::with_pictures("paper-anew");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.write("/bee");
+    rig.settle();
+    assert!(rig.foot().ends_with("1 of 2"), "{}", rig.foot());
+    rig.press(KeyEvent::of(Key::Escape));
+    rig.write("t+3");
+    rig.settle();
+    let zoom = rig.pages().zoom();
+    assert!(rig.all().contains("On bees") && matches!(zoom, Zoom::By(_)), "{}", rig.all());
+    rig.write("/bee");
+    rig.settle();
+
+    let at = rig.pages().page();
+    anew(&rig, "book.pdf");
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.ui.run_held_jobs();
+    rig.frame();
+    assert!(rig.row(0).contains("6 pages") && rig.all().contains("News"), "{}", rig.all());
+    assert_eq!((rig.pages().page(), rig.pages().zoom()), (at, zoom));
+    assert!(rig.pages().has(at) && !rig.pages().is_sharp(at), "the old one stands in");
+    rig.settle();
+    assert!(rig.pages().is_sharp(at));
+    // the words are those of the new one
+    assert!(rig.foot().ends_with("1 of 1"), "{}", rig.foot());
+
+    // one that has less pages by now
+    rig.press(KeyEvent::of(Key::Escape));
+    rig.write("6");
+    rig.settle();
+    rig.file("book.pdf", &pdf(&BOOK[..2], &CHAPTERS[..2], ""));
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.settle();
+    assert!(rig.foot().contains("2 / 2") && rig.pages().is_sharp(1), "{}", rig.foot());
+}
+
+#[test]
+fn the_text_of_a_paper_written_anew_stays_where_it_was_read() {
+    let mut rig = Rig::new("paper-text-anew");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    // the number of a page may be typed before its text is there
+    rig.ui.run_held_jobs();
+    rig.frame();
+    rig.write("3");
+    rig.settle();
+    assert!(rig.words(2).contains("── 3 ──"), "{}", rig.all());
+    anew(&rig, "book.pdf");
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.ui.run_held_jobs();
+    rig.frame();
+    assert!(rig.words(2).contains("── 3 ──") && rig.all().contains("A bee"), "{}", rig.all());
+    rig.settle();
+    assert!(rig.words(2).contains("── 3 ──") && rig.foot().contains("3 / 6"), "{}", rig.all());
+    assert!(rig.all().contains("beans here") && rig.all().contains("A wasp"), "{}", rig.all());
+}
+
+#[test]
+fn a_paper_of_pictures_only_says_so_where_there_are_none() {
+    let mut rig = Rig::new("paper-scan");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    assert!(rig.all().contains("The first page"), "{}", rig.all());
+    rig.file("book.pdf", &pdf(&[&[], &[]], &[], ""));
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.settle();
+    assert!(rig.all().contains("Its pages have no text"), "{}", rig.all());
+    // and shows its text again once it has some
+    rig.book("book.pdf");
+    rig.with(|preview, cx| preview.look_again(cx));
+    rig.settle();
+    assert!(rig.all().contains("The first page"), "{}", rig.all());
+}

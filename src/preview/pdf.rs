@@ -1,11 +1,13 @@
 //! What poppler's programs tell of a PDF, and its pages as they look.
 
+use std::collections::BTreeSet;
 use std::ffi::OsStr;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::ops::Range;
 use std::path::Path;
 use std::process::Command;
+use std::time::Duration;
 
 use qxtui::Size;
 use qxtui::core::Cancel;
@@ -20,17 +22,28 @@ use super::tool::{self, Failed, Limits};
 const PAGES: usize = 20_000;
 /// How much of a file's beginning and end is looked at.
 const ENDS: u64 = 1 << 20;
+/// How long a program may take for a file, or for a page of it.
+pub const TIME: Duration = Duration::from_secs(20);
+/// The memory for drawing a page, and for reading what is written: a paper of hundreds of pages
+/// is read in 6 MB, but one of a few lines can ask for any amount.
+const DRAWING: u64 = 1 << 30;
+const READING: u64 = 256 << 20;
 
 #[derive(Clone, Debug, Default, PartialEq)]
 pub struct Paper {
     /// Each page's width and height as it is seen, in points.
     pub pages: Vec<[f32; 2]>,
+    /// The pages that lie on their side in the file and are turned to be read.
+    pub turned: BTreeSet<usize>,
+    /// Whether it has even more pages than those.
+    pub goes_on: bool,
     pub title: Option<String>,
 }
 
 /// How many pages it has, and how large they are.
 pub fn read(path: &Path, cancel: &Cancel) -> Result<Paper, Failed> {
-    let info = run("pdfinfo", path, cancel, |c| _ = c.args(["-f", "1", "-l", "-1"]));
+    let options = ["-f", "1", "-l", "-1"];
+    let info = run("pdfinfo", path, TIME, cancel, |c| _ = c.args(options));
     match info {
         Ok(info) => {
             let paper = paper(&String::from_utf8_lossy(&info));
@@ -48,6 +61,7 @@ pub fn read(path: &Path, cancel: &Cancel) -> Result<Paper, Failed> {
 fn run(
     program: &'static str,
     path: &Path,
+    time: Duration,
     cancel: &Cancel,
     options: impl FnOnce(&mut Command),
 ) -> Result<Vec<u8>, Failed> {
@@ -59,7 +73,8 @@ fn run(
             command.arg("-");
         }
     };
-    tool::output(program, arguments, Limits::default(), cancel)
+    let memory = if program == "pdftoppm" { DRAWING } else { READING };
+    tool::output(program, arguments, Limits { time, memory, ..Limits::default() }, cancel)
 }
 
 /// Whether it says so where that stands: at its end, or at its beginning if it was made to be
@@ -83,7 +98,11 @@ fn paper(info: &str) -> Option<Paper> {
         let mut words = name.split_whitespace();
         match (words.next(), words.next(), words.next()) {
             (Some("Title"), None, _) if !value.is_empty() => paper.title = Some(value.to_owned()),
-            (Some("Page"), Some(_), Some("size")) if paper.pages.len() < PAGES => {
+            (Some("Page"), _, Some("size")) if paper.pages.len() == PAGES => {
+                paper.goes_on = true;
+                break;
+            }
+            (Some("Page"), Some(_), Some("size")) => {
                 let mut sides = value.split_whitespace().filter_map(|word| word.parse().ok());
                 let side = |side: Option<f32>| side.filter(|side| (1.0..1e6).contains(side));
                 let sides = side(sides.next()).zip(side(sides.next()));
@@ -93,6 +112,7 @@ fn paper(info: &str) -> Option<Paper> {
             (Some("Page"), Some(_), Some("rot")) if matches!(value, "90" | "270") => {
                 if let Some(page) = paper.pages.last_mut() {
                     page.reverse();
+                    paper.turned.insert(paper.pages.len() - 1);
                 }
             }
             _ => {}
@@ -101,10 +121,12 @@ fn paper(info: &str) -> Option<Paper> {
     (!paper.pages.is_empty()).then_some(paper)
 }
 
-/// Its table of contents, each chapter with its page counted from 0.
-pub fn contents(path: &Path, cancel: &Cancel) -> Result<Vec<Chapter>, Failed> {
+/// Its table of contents, each chapter with its page counted from 0; [`Failed::Hindered`] when
+/// that takes more than `time`.
+pub fn contents(path: &Path, time: Duration, cancel: &Cancel) -> Result<Vec<Chapter>, Failed> {
+    // it goes through all of the first page to come to them, whatever that has on it
     let options = ["-xml", "-i", "-stdout", "-q", "-f", "1", "-l", "1"];
-    let xml = run("pdftohtml", path, cancel, |c| _ = c.args(options))?;
+    let xml = run("pdftohtml", path, time, cancel, |c| _ = c.args(options))?;
     Ok(outline(&String::from_utf8_lossy(&xml)))
 }
 
@@ -131,16 +153,21 @@ fn outline(xml: &str) -> Vec<Chapter> {
     chapters
 }
 
-/// The page with this number from 0, four bytes a pixel.
+/// The page of `paper` with this number from 0, four bytes a pixel.
 pub fn page(
     path: &Path,
+    paper: &Paper,
     number: usize,
     Print { size, long }: Print,
     cancel: &Cancel,
 ) -> Result<Vec<u8>, Failed> {
-    let [number, w, h] = [number as i32 + 1, size.w, long].map(|n| n.to_string());
-    let options = ["-q", "-cropbox", "-f", &number, "-l", &number, "-scale-to-x", &w];
-    let ppm = run("pdftoppm", path, cancel, |c| _ = c.args(options).args(["-scale-to-y", &h]))?;
+    // poppler wants the sides as they are before it turns the page
+    let (x, y) = if paper.turned.contains(&number) { (long, size.w) } else { (size.w, long) };
+    let [number, x, y] = [number as i32 + 1, x, y].map(|n| n.to_string());
+    let options = ["-q", "-cropbox", "-f", &number, "-l", &number, "-scale-to-x", &x];
+    let ppm = run("pdftoppm", path, TIME, cancel, |command| {
+        command.args(options).args(["-scale-to-y", &y]);
+    })?;
     let damaged = || Failed::Because(format!("Page {number} can't be drawn"));
     pixels(&ppm, size).ok_or_else(damaged)
 }
@@ -178,7 +205,11 @@ fn pixels(ppm: &[u8], size: Size) -> Option<Vec<u8>> {
 /// Its text with each paragraph as one line, and the line each page begins with: for a terminal
 /// that can't show the pages.
 pub fn text(path: &Path, cancel: &Cancel) -> Result<(String, Vec<usize>), Failed> {
-    let text = run("pdftotext", path, cancel, |c| _ = c.args(["-q", "-layout", "-cropbox"]))?;
+    let options = ["-q", "-layout", "-cropbox"];
+    let text = run("pdftotext", path, TIME, cancel, |c| _ = c.args(options))?;
+    if text.trim_ascii().is_empty() {
+        return Err(Failed::Because("Its pages have no text, only pictures".to_owned()));
+    }
     Ok(paged(&String::from_utf8_lossy(&text)))
 }
 
@@ -339,7 +370,7 @@ pub struct Words {
 /// Reads all its words.
 pub fn words(path: &Path, cancel: &Cancel) -> Result<Words, Failed> {
     let options = ["-q", "-bbox-layout", "-cropbox"];
-    let xml = run("pdftotext", path, cancel, |c| _ = c.args(options))?;
+    let xml = run("pdftotext", path, TIME, cancel, |c| _ = c.args(options))?;
     Ok(Words::parse(&String::from_utf8_lossy(&xml)))
 }
 
@@ -519,7 +550,22 @@ mod tests {
         let paper = paper(info).unwrap();
         assert_eq!(paper.title.as_deref(), Some("A paper: with a colon"));
         assert_eq!(paper.pages, [[595.276, 841.89], [842.0, 595.0], [595.0, 842.0]]);
+        assert_eq!(Vec::from_iter(paper.turned), [1]);
         assert_eq!(super::paper("Title: nothing\nPages: 0\n"), None);
+    }
+
+    #[test]
+    fn a_paper_with_too_many_pages_says_that_it_goes_on() {
+        let info = |pages: usize| {
+            let page = |page| {
+                let turn = if page > PAGES { 90 } else { 0 };
+                format!("Page {page} size: 100 x 200 pts\nPage {page} rot: {turn}\n")
+            };
+            paper(&(1..=pages).map(page).collect::<String>()).unwrap()
+        };
+        let (all, more) = (info(PAGES), info(PAGES + 1));
+        assert!(!all.goes_on && more.goes_on);
+        assert!(more.pages == all.pages && more.turned.is_empty());
     }
 
     #[test]
@@ -555,6 +601,49 @@ mod tests {
             [chapter("One & all", 0, 0), chapter("1.1 In it", 1, 3), chapter("Two", 0, 8)];
         assert_eq!(outline(xml), expected);
         assert!(outline("<page></page>").is_empty());
+    }
+
+    #[test]
+    fn a_page_is_drawn_as_it_is_turned() {
+        let folder = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/pdf-turned");
+        _ = std::fs::remove_dir_all(&folder);
+        std::fs::create_dir_all(&folder).unwrap();
+        // upright it is 300 by 400, with a black square in its lower left corner
+        for (turn, sides, corner) in [
+            (0, [300, 400], (0, 300)),
+            (90, [400, 300], (0, 0)),
+            (180, [300, 400], (200, 0)),
+            (270, [400, 300], (300, 200)),
+        ] {
+            let path = folder.join(format!("{turn}.pdf"));
+            let text = format!(
+                "%PDF-1.4\n1 0 obj<</Type/Catalog/Pages 2 0 R>>endobj\n\
+                 2 0 obj<</Type/Pages/Kids[3 0 R]/Count 1>>endobj\n\
+                 3 0 obj<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Rotate {turn}\
+                 /Contents 4 0 R>>endobj\n\
+                 4 0 obj<</Length 16>>stream\n0 0 100 100 re f\nendstream endobj\n\
+                 trailer<</Root 1 0 R>>\n%%EOF\n"
+            );
+            std::fs::write(&path, text).unwrap();
+            let paper = read(&path, &Cancel::default()).unwrap();
+            let [w, h] = sides;
+            assert_eq!(paper.pages, [[w as f32, h as f32]], "{turn}");
+            // twice as large, and a little paper under it
+            let print = Print { size: Size::new(2 * w, 2 * h + 6), long: 2 * h };
+            let pixels = page(&path, &paper, 0, print, &Cancel::default()).unwrap();
+            let is_black = |x: i32, y: i32| pixels[((y * 2 * w + x) * 4) as usize] < 128;
+            let black: Vec<(i32, i32)> = (0..2 * h)
+                .flat_map(|y| (0..2 * w).map(move |x| (x, y)))
+                .filter(|&(x, y)| is_black(x, y))
+                .collect();
+            let (first, last) = (black[0], black[black.len() - 1]);
+            let near = |(x, y): (i32, i32), (a, b): (i32, i32)| {
+                (x - 2 * a).abs() <= 1 && (y - 2 * b).abs() <= 1
+            };
+            assert!(near(first, corner), "{turn}: {first:?}");
+            assert!(near(last, (corner.0 + 100, corner.1 + 100)), "{turn}: {last:?}");
+            assert!((39_000..41_000).contains(&black.len()), "{turn}: {}", black.len());
+        }
     }
 
     #[test]

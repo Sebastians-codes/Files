@@ -15,7 +15,7 @@ impl App for Nobody {
 
 /// Ten pages in a room of 60 columns and 20 rows, their area 63 wide.
 fn pages(zoom: Zoom) -> Pages {
-    let paper = Paper { pages: vec![A4; 10], title: None };
+    let paper = Paper { pages: vec![A4; 10], ..Paper::default() };
     let mut pages = Pages::new(Arc::new(paper), zoom, None);
     pages.fit(Rect::new(0, 2, 63, 20), CELL);
     pages

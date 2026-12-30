@@ -6,4 +6,5 @@ pub mod ops;
 pub mod preview;
 pub mod read;
 pub mod settings;
+pub mod usage;
 pub mod zip;

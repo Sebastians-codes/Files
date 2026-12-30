@@ -178,7 +178,7 @@ enum Found {
 }
 
 enum Answer {
-    Looked(Result<Looked, Failed>),
+    Looked(Result<Box<Looked>, Failed>),
     Rest(Result<(Text, Vec<String>), Failed>),
     /// The file was opened, and decoded for this room if it doesn't move.
     Opened(Result<Opened, Failed>),
@@ -281,7 +281,9 @@ impl Preview {
     {
         let Some(path) = self.path.clone() else { return };
         let (types, thumbs) = (Arc::clone(&self.types), self.thumbs.clone());
-        self.start(cx, move |cancel| Answer::Looked(load::look(&path, &types, &thumbs, cancel)));
+        self.start(cx, move |cancel| {
+            Answer::Looked(load::look(&path, &types, &thumbs, cancel).map(Box::new))
+        });
     }
 
     /// The files likely to be asked for next, the likeliest first: they are made ready while
@@ -335,7 +337,7 @@ impl Preview {
                         let first =
                             pages::lay_out(&paper.pages, zoom, pages::room(area), room.cell);
                         let print = first[0].print;
-                        let page = pdf::page(&path, 0, print, cancel);
+                        let page = pdf::page(&path, paper, 0, print, cancel);
                         page.ok().map(|pixels| Ready::Page(print, pixels))
                     }
                     _ => None,
@@ -439,8 +441,8 @@ impl Preview {
     fn place<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked) {
         self.facts = Some(looked.facts);
         let content = match looked.body {
-            Body::Paper { paper, contents, small } => {
-                self.place_paper(cx, paper, contents, small);
+            Body::Paper { paper, contents, unread, small } => {
+                self.place_paper(cx, paper, contents, unread, small);
                 return self.told(cx);
             }
             Body::Nothing(why) => Content::Words(why.to_owned()),
@@ -504,6 +506,11 @@ impl Preview {
                 {
                     (stage.look, stage.picture, stage.fit) = old;
                 }
+            }
+            (_, Body::Paper { paper, contents, unread, .. }) if self.reading.is_some() => {
+                self.facts = Some(facts);
+                self.renew_paper(cx, paper, contents, unread);
+                self.told(cx);
             }
             (_, body) => self.place(cx, Looked { facts, body }),
         }
@@ -1235,7 +1242,7 @@ where
         self.busy = false;
         let failed = match answer {
             Answer::Looked(Ok(looked)) => {
-                self.looked(cx, looked);
+                self.looked(cx, *looked);
                 None
             }
             Answer::Rest(Ok((text, content))) => {
