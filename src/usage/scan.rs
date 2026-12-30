@@ -9,6 +9,10 @@ use crate::read::{At, Count, Counted, FolderState};
 
 use super::arcs::{LEVELS, Piece};
 
+/// The most rows the middle lists by themselves; a folder of more gathers the rest, so that
+/// no news names and sorts them all on the window's thread.
+const ROWS: usize = 1000;
+
 /// Turns a [`Count`] into pieces, and the view's keys back into paths. Clones are one.
 #[derive(Clone)]
 pub struct Scan {
@@ -100,12 +104,13 @@ impl Scan {
             size: if self.by_length { folder.size.bytes } else { folder.size.disk },
             files: folder.size.files,
             note,
+            folder: true,
             ..Piece::default()
         };
         if depth == 0 {
             return piece;
         }
-        // the folder in the middle lists everything; further out only what a ring can show
+        // the folder in the middle lists its largest; further out only what a ring can show
         let all = depth == LEVELS;
         let mut rest = Piece::default();
         let mut gather = |size: u64, files: u64| {
@@ -113,15 +118,14 @@ impl Scan {
             rest.size += size;
             rest.files += files;
         };
+        let mut shown = Vec::new();
         for below in look.folders_in(at) {
             let size = if self.by_length { below.size.bytes } else { below.size.disk };
             if !all && size <= least {
                 gather(size, below.size.files);
                 continue;
             }
-            let mut child = self.build(look, below.at, depth - 1, least, known);
-            child.key = known.folder(below.at);
-            piece.below.push(child);
+            shown.push((size, below.size.files, Child::Folder(below.at)));
         }
         for file in look.files_in(at) {
             let size = if self.by_length { file.bytes } else { file.disk };
@@ -131,10 +135,28 @@ impl Scan {
                 gather(size, 1);
                 continue;
             }
-            let mut child = Piece::file(file.name.to_string_lossy(), size);
-            child.key = known.file(at, file.name.to_os_string());
-            child.note = file.counted_elsewhere.then_some("counted under another name");
-            piece.below.push(child);
+            shown.push((size, 1, Child::File(file.name, file.counted_elsewhere)));
+        }
+        if shown.len() > ROWS {
+            shown.select_nth_unstable_by(ROWS, |a, b| b.0.cmp(&a.0));
+            for (size, files, _) in shown.drain(ROWS..) {
+                gather(size, files);
+            }
+        }
+        for (size, _, child) in shown {
+            piece.below.push(match child {
+                Child::Folder(below) => {
+                    let mut child = self.build(look, below, depth - 1, least, known);
+                    child.key = known.folder(below);
+                    child
+                }
+                Child::File(name, elsewhere) => {
+                    let mut child = Piece::file(name.to_string_lossy(), size);
+                    child.key = known.file(at, name.to_os_string());
+                    child.note = elsewhere.then_some("counted under another name");
+                    child
+                }
+            });
         }
         piece.below.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
         if rest.smaller > 0 {
@@ -144,6 +166,12 @@ impl Scan {
         }
         piece
     }
+}
+
+enum Child<'a> {
+    Folder(At),
+    /// Its name, and whether another of its names counted it.
+    File(&'a std::ffi::OsStr, bool),
 }
 
 #[cfg(test)]
@@ -195,5 +223,27 @@ mod tests {
         assert_eq!(scan.path(&[a.key]).unwrap(), root.join("a"));
         let small = in_a.below.iter().find(|p| p.name == "small").unwrap();
         assert_eq!(scan.path(&[a.key, small.key]).unwrap(), root.join("a/small"));
+    }
+
+    #[test]
+    fn folders_say_so_however_deep_and_a_long_one_gathers_its_tail() {
+        let root = place("deep");
+        fs::create_dir_all(root.join("a/b/c/d/e")).unwrap();
+        // large enough to have arcs of their own
+        fs::write(root.join("a/b/c/d/e/large"), vec![1; 4_000_000]).unwrap();
+        fs::create_dir(root.join("many")).unwrap();
+        for n in 0..ROWS + 5 {
+            fs::write(root.join(format!("many/{n:04}")), b"x").unwrap();
+        }
+        let scan = counted(&root);
+        let top = scan.piece(&[]).unwrap();
+        let step =
+            |p: &Piece, name: &str| p.below.iter().find(|p| p.name == name).cloned().unwrap();
+        let d = ["a", "b", "c", "d"].iter().fold(top.clone(), |p, name| step(&p, name));
+        assert!(d.folder && d.below.is_empty(), "the outermost ring");
+        let many = scan.piece(&[step(&top, "many").key]).unwrap();
+        assert_eq!(many.below.len(), ROWS + 1);
+        let rest = many.below.last().unwrap();
+        assert_eq!((rest.smaller, rest.files, many.files), (5, 5, ROWS as u64 + 5));
     }
 }

@@ -18,6 +18,8 @@ pub struct Piece {
     pub key: u64,
     /// How many small pieces this one is, gathered by its maker; 0 for a piece of its own.
     pub smaller: u32,
+    /// It can be gone into, whether or not pieces of it are here.
+    pub folder: bool,
     /// Why its size may not be all of it.
     pub note: Option<&'static str>,
 }
@@ -37,7 +39,7 @@ impl Piece {
         });
         let size = below.iter().map(|p| p.size).sum();
         let files = below.iter().map(|p| p.files).sum();
-        Self { name: name.into(), size, files, below, ..Self::default() }
+        Self { name: name.into(), size, files, below, folder: true, ..Self::default() }
     }
 
     /// The piece that `path` leads to, one index into [`below`](Self::below) a step.
@@ -45,6 +47,9 @@ impl Piece {
         path.iter().try_fold(self, |piece, &at| piece.below.get(at as usize))
     }
 }
+
+/// The step no piece has: where the smaller ones lie together.
+pub const GATHERED: u32 = u32::MAX;
 
 /// A piece's stretch of its ring.
 #[derive(Clone, Debug, PartialEq)]
@@ -54,7 +59,7 @@ pub struct Arc {
     pub to: f64,
     /// Its ring, the innermost is 0.
     pub ring: u32,
-    /// The way to it from the middle; the smaller ones together lead to the first of them.
+    /// The way to it from the middle; that of the smaller ones together ends in [`GATHERED`].
     pub path: Vec<u32>,
     /// How many pieces it stands for when it is "n smaller", else 0.
     pub smaller: u32,
@@ -84,7 +89,7 @@ fn spread(piece: &Piece, (from, to): (f64, f64), path: &mut Vec<u32>, arcs: &mut
             let size: u64 = rest.iter().map(|p| p.size).sum();
             if size as f64 * turns >= NARROW / 4.0 {
                 let mut path = path.clone();
-                path.push(n as u32);
+                path.push(GATHERED);
                 let files = rest.iter().map(|p| p.files).sum();
                 let smaller = rest.iter().map(|p| p.smaller.max(1)).sum();
                 let to = at + size as f64 * turns;
