@@ -152,11 +152,12 @@ impl Listing {
     }
 
     /// Selects nothing until `name` is there, so that no key acts on what the cursor was on
-    /// before: for one asked for by name whose rows are still to come.
+    /// before: for one asked for by name whose rows are still to come. It is on the disk, so a
+    /// reading without it is an old one and it is awaited until the user goes on.
     pub fn await_name(&mut self, name: OsString) {
         self.picked.clear();
         (self.held, self.bare) = (false, true);
-        self.seek(vec![name]);
+        self.seek_made(vec![name]);
     }
 
     fn find_sought(&mut self) {
@@ -578,6 +579,19 @@ mod tests {
         listing.pick_all();
         listing.update(new);
         assert_eq!(listing.targets(), [at.join("b")]);
+    }
+
+    #[test]
+    fn a_name_awaited_outlasts_a_reading_from_before_it_was_there() {
+        let at = made("app-await", &["b"]);
+        let old = read(&at, Look::default());
+        std::fs::write(at.join("c"), "").unwrap();
+        let mut listing = Listing::new(Look::default());
+        listing.await_name("c".into());
+        listing.update(old);
+        assert!(listing.targets().is_empty());
+        listing.update(read(&at, Look::default()));
+        assert_eq!(listing.targets(), [at.join("c")]);
     }
 
     #[test]
