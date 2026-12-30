@@ -4,8 +4,8 @@ use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{Cx, Flags, Styled, View, Widget};
-use qxtui::render::width;
+use qxtui::core::{Cx, Flags, Node, Styled, View, Widget};
+use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
@@ -21,13 +21,17 @@ enum Act {
     Grid,
     Size(isize),
     Search,
+    Two,
 }
 
 #[derive(Default)]
 pub struct PathBar {
+    /// The side it stands over; `None` for the one across the window.
+    side: Option<bool>,
     /// What was painted where: from a column, so many cells.
     spots: Vec<(i32, i32, Act)>,
     hover: Option<i32>,
+    calm: bool,
 }
 
 /// The path's parts from the root, the home folder standing for all above it.
@@ -51,6 +55,10 @@ fn parts(path: &Path, home: &Path) -> Vec<(String, PathBuf)> {
 impl Styled for PathBar {}
 
 impl PathBar {
+    pub fn of(right: bool) -> Node<PathBar> {
+        PathBar { side: Some(right), ..PathBar::default() }.into()
+    }
+
     fn spot(&self, x: i32) -> Option<&(i32, i32, Act)> {
         self.spots.iter().find(|(from, cells, _)| x >= *from && x < from + cells)
     }
@@ -66,7 +74,11 @@ impl PathBar {
             canvas.part(Part::Control(ground), area, state);
             canvas.fill_rect(area, ground);
         }
-        let tint = if on { theme.text } else { theme.faint };
+        let tint = match () {
+            () if !on => theme.faint,
+            () if self.calm => theme.dim,
+            () => theme.text,
+        };
         canvas.text(x + 1, 0, said, ink(tint, ground));
         if on {
             self.spots.push((x, cells, act));
@@ -89,6 +101,10 @@ impl Widget<Files> for PathBar {
         if !cx.hovered() {
             self.hover = None;
         }
+        if let Some(right) = self.side {
+            cx.app.look_at_side(right);
+        }
+        self.calm = cx.app.aside.get();
         let tab = cx.app.tab();
         let mut x = 1;
         x = self.chip(canvas, x, "‹", Act::Back, !tab.back.is_empty());
@@ -103,6 +119,8 @@ impl Widget<Files> for PathBar {
         self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
         right -= 4;
         self.chip(canvas, right, "⌕", Act::Search, true);
+        right -= 4;
+        self.chip(canvas, right, "◫", Act::Two, true);
         if grid {
             right -= 7;
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
@@ -126,6 +144,14 @@ impl Widget<Files> for PathBar {
             }
             x = self.chip(canvas, x, &name, Act::Go(path), true);
         }
+        // the folder of the half in use stands out from the other's
+        if let Some(&(from, cells, _)) = self.spots.last()
+            && self.side.is_some()
+            && !self.calm
+        {
+            canvas.style(from + 1, 0, cells - 2, Style::BOLD | Style::UNDERLINE);
+        }
+        cx.app.aside.set(false);
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
@@ -148,6 +174,7 @@ impl Widget<Files> for PathBar {
             Act::Grid => cx.app.toggle_grid(),
             Act::Size(by) => cx.app.resize_grid(by),
             Act::Search => cx.app.open_find(&mut cx.ui, Within::Names),
+            Act::Two => cx.app.toggle_two(&mut cx.ui),
         }
         cx.app.changed(&mut cx.ui);
     }
