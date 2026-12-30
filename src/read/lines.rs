@@ -9,6 +9,10 @@ use super::look::{find, spots};
 
 /// Most files are smaller than this and read in one go.
 const BLOCK: usize = 256 << 10;
+/// The longest line a program would write, more or less, and what is read twice of a longer one.
+const PIECE: usize = 4096;
+/// Of a file in UTF-16, which is read as a whole, no more than this.
+const WIDE: u64 = 16 << 20;
 /// Of one file, more lines than this are only counted.
 const KEEP: usize = 50;
 /// The longest a line is shown, in characters, and how many of them stand before what was found.
@@ -55,7 +59,11 @@ pub(super) fn lines_with(
 ) -> io::Result<Option<(Vec<Line>, usize)>> {
     let mut block = std::mem::take(&mut scratch.block);
     block.resize(BLOCK, 0);
-    let mut search = Lines { needle, scratch, number: 1, lines: Vec::new(), count: 0 };
+    let mut search =
+        Lines { needle, scratch, number: 1, lines: Vec::new(), count: 0, goes_on: false };
+    // whatever lies across the end of a piece is whole in the next: a letter has four bytes at
+    // most, and room for the accents that stand on their own
+    let twice = PIECE.max(needle.0.len() * 8).min(BLOCK / 2);
     let (mut kept, mut first) = (0, true);
     let whole = loop {
         if stop() {
@@ -67,8 +75,16 @@ pub(super) fn lines_with(
             Err(error) => break Err(error),
         };
         let filled = kept + new;
-        if std::mem::take(&mut first) && block[..filled.min(8 << 10)].contains(&0) {
-            break Ok(false);
+        if std::mem::take(&mut first) {
+            let wide = wide(&block[..filled], file)?;
+            let text = wide.as_ref().map_or(&block[..filled], |text| text.as_bytes());
+            if text[..text.len().min(8 << 10)].contains(&0) {
+                break Ok(false);
+            }
+            if wide.is_some() {
+                search.look_through(text);
+                break Ok(true);
+            }
         }
         let end = match block[kept..filled].iter().rposition(|&b| b == b'\n') {
             _ if new == 0 => filled,
@@ -81,8 +97,9 @@ pub(super) fn lines_with(
             }
         };
         search.look_through(&block[..end]);
-        block.copy_within(end..filled, 0);
-        kept = filled - end;
+        let from = if new > 0 && block[end - 1] != b'\n' { end - twice } else { end };
+        block.copy_within(from..filled, 0);
+        kept = filled - from;
         if new == 0 {
             break Ok(true);
         }
@@ -92,12 +109,27 @@ pub(super) fn lines_with(
     whole.map(|whole| whole.then_some(found))
 }
 
+/// The text of a file in UTF-16, as Windows writes some; None for one in anything else.
+fn wide(begin: &[u8], file: &mut File) -> io::Result<Option<String>> {
+    let unit = match begin {
+        [0xff, 0xfe, ..] => u16::from_le_bytes,
+        [0xfe, 0xff, ..] => u16::from_be_bytes,
+        _ => return Ok(None),
+    };
+    let mut bytes = begin[2..].to_vec();
+    file.take(WIDE).read_to_end(&mut bytes)?;
+    let units = bytes.as_chunks().0.iter().map(|&pair| unit(pair));
+    Ok(Some(char::decode_utf16(units).map(|c| c.unwrap_or('\u{fffd}')).collect()))
+}
+
 struct Lines<'a> {
     needle: &'a Needle,
     scratch: &'a mut Scratch,
     number: u32,
     lines: Vec<Line>,
     count: usize,
+    /// The line the last text ended in goes on in the next, and has been found already.
+    goes_on: bool,
 }
 
 impl Lines<'_> {
@@ -132,6 +164,11 @@ impl Lines<'_> {
             lines.sort_unstable_by_key(|line| line.start);
             lines.dedup();
         }
+        if self.goes_on && lines.first().is_some_and(|line| line.start == 0) {
+            lines.remove(0);
+        }
+        let last = lines.last().is_some_and(|line| line.end == text.len());
+        self.goes_on = last || self.goes_on && !text.contains(&b'\n');
         self.count += lines.len();
         let newlines = |text: &[u8]| text.iter().filter(|&&b| b == b'\n').count() as u32;
         let mut counted = 0;
@@ -179,7 +216,6 @@ impl Needle {
 
     /// Of a line of a megabyte, a few thousand bytes with the needle.
     fn piece<'a>(&self, line: &'a [u8]) -> &'a [u8] {
-        const PIECE: usize = 4096;
         if line.len() <= PIECE {
             return line;
         }

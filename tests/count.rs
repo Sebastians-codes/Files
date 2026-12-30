@@ -342,6 +342,82 @@ fn a_count_let_go_of_ends() {
     }
 }
 
+#[test]
+fn a_stopped_count_keeps_what_it_has_and_reads_only_what_it_is_asked_for() {
+    let place = place("stops");
+    for n in 0..3000 {
+        write(place.join(format!("{}/{}/{n}/file", n % 10, n % 100)), 100);
+    }
+    let whole = du(&place);
+    let waiting = |counted: &Counted<'_>| {
+        let mut waiting = 0;
+        let mut next = vec![Counted::ROOT];
+        while let Some(at) = next.pop() {
+            waiting += u32::from(counted.folder(at).state == FolderState::Waiting);
+            next.extend(counted.folders_in(at).map(|folder| folder.at));
+        }
+        waiting
+    };
+    let mut cut = 0;
+    for round in 0..30 {
+        let alive = Arc::new(());
+        let held = alive.clone();
+        let count = Count::files(&place, move |_| _ = &held);
+        std::thread::sleep(Duration::from_micros(150 * round));
+        count.stop();
+        let Progress { size, left } = count.look().progress();
+        // it says how much is missing, and that nothing more comes
+        assert_eq!(left, waiting(&count.look()));
+        std::thread::sleep(Duration::from_millis(5));
+        assert_eq!(count.look().progress().size, size);
+        if left == 0 {
+            continue;
+        }
+        cut += u32::from(size.files > 0);
+
+        let open = Open { count, news: channel().1 };
+        let wait = |left: u32| {
+            let until = Instant::now() + Duration::from_secs(20);
+            while open.count.look().progress().left != left {
+                assert!(Instant::now() < until, "{left} should be left");
+                std::thread::sleep(Duration::from_micros(200));
+            }
+        };
+        // a folder read before is read again, and what was left stays so
+        let known = {
+            let counted = open.count.look();
+            let of = |at| counted.folders_in(at).find(|below| below.state == FolderState::Read);
+            of(Counted::ROOT).and_then(|top| of(top.at)).map(|folder| counted.path(folder.at))
+        };
+        if let Some(known) = known {
+            write(known.join("new/file"), 7);
+            open.count.again(&known);
+            std::thread::sleep(Duration::from_millis(5));
+            wait(left);
+            let counted = open.count.look();
+            let new = counted.folder(counted.find(&known.join("new")).unwrap());
+            assert_eq!((new.state, new.size.bytes), (FolderState::Read, 7));
+            assert_eq!(counted.progress().size.files, size.files + 1);
+            drop(counted);
+            fs::remove_dir_all(known.join("new")).unwrap();
+        }
+        // asked for all at once after a stop, and stopped again in between
+        open.count.all_again(&place);
+        open.count.stop();
+        open.count.all_again(&place);
+        wait(0);
+        assert_eq!(every_folder(&open.count.look()), whole, "round {round}");
+        assert_eq!(waiting(&open.count.look()), 0);
+        drop(open);
+        let until = Instant::now() + Duration::from_secs(10);
+        while Arc::strong_count(&alive) > 1 {
+            assert!(Instant::now() < until, "its threads are still there");
+            std::thread::sleep(Duration::from_millis(1));
+        }
+    }
+    assert!(cut > 5, "only {cut} were stopped half way");
+}
+
 /// Folders and files come, go and move while it counts; what it was told of, it gets right.
 #[test]
 fn after_any_changes_it_says_what_a_new_count_says() {
@@ -352,6 +428,8 @@ fn after_any_changes_it_says_what_a_new_count_says() {
     };
     for round in 0..12 {
         let place = place(&format!("any-{round}"));
+        // what a stop leaves unread is read only when all is
+        let stops = round % 2 == 1;
         let mut folders = vec![place.clone()];
         let mut files = Vec::new();
         let open = Open::new(&place);
@@ -392,9 +470,19 @@ fn after_any_changes_it_says_what_a_new_count_says() {
                 _ => {}
             }
             told.iter().for_each(|path| open.count.again(path));
+            if stops && step % 7 == 3 {
+                open.count.stop();
+                told.iter().for_each(|path| open.count.again(path));
+            }
             if step % 50 == 20 {
+                if stops {
+                    open.count.all_again(&place);
+                }
                 open.done();
             }
+        }
+        if stops {
+            open.count.all_again(&place);
         }
         let size = open.done();
         let anew = Open::new(&place);

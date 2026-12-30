@@ -34,6 +34,7 @@ pub use folder::{Folder, Shown, State};
 pub use lines::Line;
 pub use look::{Filter, Look, Sort};
 pub use search::{Found, Hit, Query, Search, Within};
+pub(crate) use watch::{Watch, watch as watch_folder};
 
 /// A new empty folder for one test, beside the test program in the build folder.
 #[cfg(test)]

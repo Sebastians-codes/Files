@@ -711,7 +711,8 @@ impl<'a> Names<'a> {
 
     fn look_above(&mut self, dirs: &[Dir]) {
         let words: Vec<&Vec<u8>> = self.words.in_name().iter().chain(&self.words.above).collect();
-        if words.len() < 2 {
+        // a single word has to be in the name itself
+        if words.len() < 2 && self.words.above.is_empty() {
             return;
         }
         let new = &dirs[self.above.len()..];

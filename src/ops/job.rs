@@ -168,7 +168,8 @@ impl<'a> Job<'a> {
         }
     }
 
-    fn send_progress(&mut self) {
+    pub fn send_progress(&mut self) {
+        self.progress.noted = self.journal.is_some();
         let seconds = self.reported.elapsed().as_secs_f64();
         let bytes = self.progress.bytes_done.saturating_sub(self.reported_bytes);
         if seconds >= REPORT_EVERY.as_secs_f64() {

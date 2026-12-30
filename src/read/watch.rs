@@ -14,7 +14,7 @@ use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use super::stat::lock;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) enum Change {
+pub(crate) enum Change {
     /// Something of this name came or is another now.
     Touched(Vec<u8>),
     Deleted(Vec<u8>),
@@ -45,7 +45,7 @@ struct Calls {
 }
 
 /// Ends the calls when dropped.
-pub(super) struct Watch {
+pub(crate) struct Watch {
     watcher: &'static Watcher,
     wd: i32,
     number: u64,
@@ -68,7 +68,7 @@ fn watcher() -> io::Result<&'static Watcher> {
 
 /// `call` hears of every change among the names in `folder` that comes after this, on another
 /// thread. Read the names once this has returned: then nothing is missed in between.
-pub(super) fn watch(
+pub(crate) fn watch(
     folder: &Path,
     call: impl Fn(Change) + Send + Sync + 'static,
 ) -> io::Result<Watch> {
