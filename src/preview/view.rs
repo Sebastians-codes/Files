@@ -40,8 +40,9 @@ const SETTLE: Duration = Duration::from_millis(60);
 /// How long the room has to keep its size before a picture is decoded for it.
 const REFIT: Duration = Duration::from_millis(150);
 /// How long the file before stays when nothing can be shown of the next one yet, counted from
-/// when it is known what that is: until then there is nothing to go over to.
-const STAYS: Duration = Duration::from_millis(500);
+/// when it is known what that is: until then there is nothing to go over to. Decoding a large photo
+/// takes a second while the machine is busy.
+const STAYS: Duration = Duration::from_millis(2000);
 /// How often the time of what plays is painted.
 const TIME: Duration = Duration::from_millis(100);
 /// How far an arrow goes in something that plays, in seconds.
