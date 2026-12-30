@@ -36,7 +36,7 @@ pub const PICTURE: usize = 32 << 20;
 
 /// Where the text comes from, and with it the pictures in it.
 pub enum Source {
-    Book(Package),
+    Book(Box<Package>),
     /// A web page, and the folder it is in.
     Page(PathBuf),
 }
@@ -132,7 +132,7 @@ impl Source {
         if !is_book {
             return Ok(Source::Page(path.to_owned()));
         }
-        Package::open(path).map(Source::Book).map_err(said)
+        Package::open(path).map(|book| Source::Book(Box::new(book))).map_err(said)
     }
 
     /// The list of contents of a book, each entry's place as far as `doc` knows it.
