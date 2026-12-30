@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use qxtui::core::{Id, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
-use super::{Files, Msg, format};
+use super::{Files, Msg, format, model};
 use crate::ops::{self, Answer, Conflict, Control, Event, New, Op, Progress, Side, Step, Summary};
 
 pub struct Job {
@@ -21,6 +21,8 @@ pub struct Job {
     for_all: bool,
     /// The folder whose new names are picked once it is done.
     into: Option<PathBuf>,
+    /// A tab touched after this keeps its cursor and marks.
+    since: u64,
 }
 
 impl Job {
@@ -66,6 +68,7 @@ impl Files {
             }
             Op::Make { path, .. } => ("Making", path.parent().map(Path::to_owned)),
             Op::Replay(_) => ("Undoing", None),
+            Op::Resume(job) => ("Resuming", Some(job.into.clone())),
             _ => ("Working", None),
         };
         self.last_job += 1;
@@ -80,6 +83,7 @@ impl Files {
             answers: Vec::new(),
             for_all: false,
             into,
+            since: model::tick(),
         });
         let (sender, dirs) = (ui.sender(), self.env.ops.clone());
         // a thread of its own: a job may wait on a question for as long as it likes
@@ -142,6 +146,8 @@ impl Files {
     ) {
         let job = &mut self.jobs[at];
         let id = job.id;
+        // said of the question before, not of this one
+        job.for_all = false;
         let modal = ui.open(modal);
         ui.on(modal, move |event| match event {
             ModalEvent::Chip(chip) => Some(Msg::Answer(id, Some(chip))),
@@ -195,6 +201,7 @@ impl Files {
             if let Some((folder, names)) = &made
                 && tab.folder.path() == folder
                 && !names.is_empty()
+                && tab.listing.touched() < job.since
             {
                 tab.listing.seek(names.clone());
             }
@@ -206,6 +213,12 @@ impl Files {
     }
 
     pub fn undo(&mut self, ui: &mut Ui<Self>, again: bool) {
+        // the history's last is the job before the one on screen
+        if !self.jobs.is_empty() {
+            let what = if again { "redoing" } else { "undoing" };
+            ui.toast(format!("Wait for the job to end before {what}"));
+            return;
+        }
         let (name, op) = match again {
             false => (self.history.undo_name(), self.history.undo()),
             true => (self.history.redo_name(), self.history.redo()),
@@ -218,6 +231,63 @@ impl Files {
             }
             _ => ui.toast(if again { "Nothing to redo" } else { "Nothing to undo" }),
         }
+    }
+
+    /// Asks about the first of the jobs that were cut off.
+    pub fn offer(&mut self, ui: &mut Ui<Self>) {
+        let Some(job) = self.cut_off.first() else { return };
+        let what = if job.moving { "Moving" } else { "Copying" };
+        let items = match job.sources.as_slice() {
+            [one] => format!("“{}”", shown(one)),
+            many => format!("{} items", many.len()),
+        };
+        let modal = ui.open(
+            Modal::new(format!("{what} {items} was cut off"))
+                .line(format!("into {}", job.into.to_string_lossy()))
+                .chip("Finish it")
+                .chip("Later")
+                .chip("Forget it"),
+        );
+        ui.on(modal, move |event| match event {
+            ModalEvent::Chip(chip) => Some(Msg::Offered(modal, Some(chip))),
+            ModalEvent::Dismissed => Some(Msg::Offered(modal, None)),
+            ModalEvent::Moved => None,
+        });
+    }
+
+    pub fn offered(&mut self, ui: &mut Ui<Self>, modal: Id<Modal<Self>>, chip: Option<usize>) {
+        ui.close(modal);
+        if self.cut_off.is_empty() {
+            return;
+        }
+        let job = self.cut_off.remove(0);
+        match chip {
+            Some(0) => self.start(ui, Op::Resume(job)),
+            Some(2) => job.forget(),
+            _ => {}
+        }
+        self.offer(ui);
+    }
+
+    /// Quits, but asks first while a job runs: it would stop half way.
+    pub fn quit(&mut self, ui: &mut Ui<Self>) {
+        if self.jobs.is_empty() {
+            ui.quit();
+            return;
+        }
+        let jobs: Vec<String> = self.jobs.iter().map(Job::said).collect();
+        let modal = ui.open(
+            Modal::new("Quit while this is running?")
+                .line(jobs.join(", "))
+                .line("A copy or move can be finished at the next start.")
+                .chip("Stay")
+                .chip("Quit"),
+        );
+        ui.on(modal, move |event| match event {
+            ModalEvent::Chip(1) => Some(Msg::Quit),
+            ModalEvent::Chip(_) => Some(Msg::Close(modal)),
+            _ => None,
+        });
     }
 
     /// Cut or copy: held until pasted.

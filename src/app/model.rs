@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use crate::read::{Entry, Id, Look, Shown, Sort};
 
@@ -19,13 +20,20 @@ pub enum Take {
 
 /// Rows are numbers on the screen and [`Id`]s underneath: the folder changes and is sorted
 /// again under the cursor, which stays on its file.
+/// Orders the user's doings with the jobs started between them.
+static CLOCK: AtomicU64 = AtomicU64::new(0);
+
+pub fn tick() -> u64 {
+    CLOCK.fetch_add(1, Ordering::Relaxed) + 1
+}
+
 #[derive(Default)]
 pub struct Listing {
     pub shown: Option<Shown>,
     pub look: Look,
     picked: HashSet<Id>,
     pub cursor: usize,
-    /// The entry under the cursor, once somebody has put it there.
+    /// The entry under the cursor, from when the folder is first read.
     on: Option<Id>,
     /// Where a range begins.
     anchor: Option<Id>,
@@ -39,6 +47,7 @@ pub struct Listing {
     pub reveal: bool,
     /// Names to pick once they are there: what was just made, or left by going up.
     seek: Vec<OsString>,
+    touched: u64,
 }
 
 impl Listing {
@@ -81,6 +90,11 @@ impl Listing {
         }
         let picked = shown.iter().filter(|e| self.picked.contains(&e.id));
         picked.map(|e| shown.path_of(&e)).collect()
+    }
+
+    /// When the user last moved the cursor or marked something.
+    pub fn touched(&self) -> u64 {
+        self.touched
     }
 
     /// Picks `names` and goes to the first, now or when they appear.
@@ -133,6 +147,8 @@ impl Listing {
         }
         self.find_sought();
         if ready {
+            // or a file arriving above would put another one under the cursor
+            self.on = self.on.or_else(|| self.id_at(self.cursor));
             self.seek.clear();
         }
     }
@@ -148,6 +164,7 @@ impl Listing {
     fn put(&mut self, at: usize) {
         (self.cursor, self.on, self.reveal) = (at, self.id_at(at), true);
         self.seek.clear();
+        self.touched = tick();
     }
 
     /// Puts the cursor on `at`, taking it as `how` says.
@@ -197,6 +214,7 @@ impl Listing {
 
     /// `m`: marks or unmarks the cursor's row and goes on to the next.
     pub fn mark(&mut self) {
+        self.touched = tick();
         let Some(id) = self.id_at(self.cursor) else { return };
         if !self.picked.remove(&id) {
             self.picked.insert(id);
@@ -206,6 +224,7 @@ impl Listing {
     }
 
     pub fn toggle_visual(&mut self) {
+        self.touched = tick();
         self.visual = !self.visual;
         if self.visual {
             self.anchor = self.id_at(self.cursor);
@@ -215,6 +234,7 @@ impl Listing {
     }
 
     pub fn pick_all(&mut self) {
+        self.touched = tick();
         let Some(shown) = &self.shown else { return };
         self.picked = shown.iter().map(|e| e.id).collect();
         self.sticky = true;
@@ -308,6 +328,25 @@ mod tests {
         listing.update(read(&at, Look::default()));
         // another folder's ids mean nothing here: a fresh read keeps only the row
         assert!(listing.cursor < listing.len());
+    }
+
+    #[test]
+    fn a_file_arriving_above_leaves_the_cursor_on_its_own() {
+        let at = made("app-pinned", &["c", "d"]);
+        let (send, got) = mpsc::channel();
+        let folder = Folder::open(&at, Look::default(), move |shown| {
+            let _ = send.send(shown);
+        });
+        let mut listing = Listing::new(Look::default());
+        while listing.shown.as_ref().is_none_or(|s| !matches!(s.state, State::Ready)) {
+            listing.update(got.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        std::fs::write(at.join("a"), "x").unwrap();
+        folder.refresh();
+        while listing.len() < 3 {
+            listing.update(got.recv_timeout(Duration::from_secs(5)).unwrap());
+        }
+        assert_eq!(listing.targets(), [at.join("c")]);
     }
 
     #[test]

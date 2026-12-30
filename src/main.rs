@@ -1,6 +1,8 @@
 use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 
 use files::app::{self, Start};
 use files::desktop::{self, uri};
@@ -9,6 +11,14 @@ use files::desktop::{self, uri};
 fn path(word: &OsStr) -> io::Result<PathBuf> {
     let address = word.to_str().and_then(uri::to_path);
     std::path::absolute(address.as_deref().unwrap_or(Path::new(word)))
+}
+
+/// One that does not say is taken for a folder: the window opens and reads it in its own time.
+fn is_folder(path: &Path) -> bool {
+    let (say, hear) = mpsc::channel();
+    let path = path.to_owned();
+    std::thread::spawn(move || say.send(path.is_dir()));
+    hear.recv_timeout(Duration::from_millis(200)).unwrap_or(true)
 }
 
 fn start(words: &[OsString]) -> io::Result<Start> {
@@ -26,7 +36,7 @@ fn start(words: &[OsString]) -> io::Result<Start> {
         }
     }
     let Some(first) = paths.first() else { return Ok(Start::default()) };
-    if !select && first.is_dir() {
+    if !select && is_folder(first) {
         return Ok(Start { folder: Some(first.clone()), select: Vec::new() });
     }
     let folder = first.parent().unwrap_or(first).to_path_buf();

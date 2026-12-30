@@ -104,7 +104,15 @@ pub enum Msg {
     Job(u64, ops::Event),
     Done(u64, ops::Summary),
     Answer(u64, Option<usize>),
-    Drives(Vec<(drives::Volume, Option<drives::Usage>)>),
+    Drives(Vec<drives::Volume>),
+    Usage(PathBuf, drives::Usage),
+    Places(Vec<Item>),
+    CutOff(Vec<ops::Unfinished>),
+    Offered(Id<Modal<Files>>, Option<usize>),
+    Quit,
+    Go(String),
+    /// A path typed, and what turned out to be there.
+    Went(PathBuf, io::Result<bool>),
     Preview(PreviewEvent),
     Thumb(thumbs::Of, Option<Thumb>),
     Say(String),
@@ -121,6 +129,9 @@ pub struct Env {
 pub struct Files {
     env: Env,
     places: Vec<Item>,
+    drives: Vec<(drives::Volume, Option<drives::Usage>)>,
+    /// Copies and moves cut off, waiting to be asked about.
+    cut_off: Vec<ops::Unfinished>,
     tabs: Vec<Tab>,
     current: usize,
     strip: Id<TabStrip>,
@@ -289,6 +300,41 @@ impl Files {
         });
     }
 
+    fn ask_path(&mut self, ui: &mut Ui<Self>) {
+        let here = self.tab().folder.path().to_string_lossy().into_owned();
+        let prompt = ui.open(Prompt::new("Go to", "a folder or file").text(&here));
+        ui.on(prompt, move |event| match event {
+            PromptEvent::Submitted(path) if *path != here => Some(Msg::Go(path.clone())),
+            _ => None,
+        });
+    }
+
+    /// Looks at `typed` off the window's thread: it may be on a mount that does not answer.
+    fn go(&mut self, ui: &mut Ui<Self>, typed: &str) {
+        let path = match typed.strip_prefix('~') {
+            Some("") => self.home().to_owned(),
+            Some(under) if under.starts_with('/') => self.home().join(&under[1..]),
+            _ => self.tab().folder.path().join(typed),
+        };
+        let sender = ui.sender();
+        std::thread::spawn(move || {
+            let found = std::fs::metadata(&path).map(|found| found.is_dir());
+            sender.post(Msg::Went(path, found));
+        });
+    }
+
+    fn went(&mut self, ui: &mut Ui<Self>, path: PathBuf, found: io::Result<bool>) {
+        match found {
+            Ok(true) => self.open(ui, path.components().collect()),
+            Ok(false) => {
+                let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
+                self.open(ui, folder.components().collect());
+                self.listing_mut().seek(vec![name.to_owned()]);
+            }
+            Err(error) => ui.toast(format!("{}: {error}", path.to_string_lossy())),
+        }
+    }
+
     fn terminal_here(&mut self, ui: &mut Ui<Self>) {
         let dirs = &self.env.desktop;
         let done = desktop::terminal::here(dirs, self.tab().folder.path())
@@ -311,7 +357,7 @@ impl Files {
             return;
         }
         if self.tabs.len() == 1 {
-            ui.quit();
+            self.quit(ui);
             return;
         }
         self.tabs.remove(at);
@@ -491,7 +537,9 @@ impl Files {
             self.undo(ui, true);
         } else if key.is_ctrl('h') {
             self.toggle_hidden();
-        } else if key.is_ctrl('l') || key.is_ctrl('f') {
+        } else if key.is_ctrl('l') {
+            self.ask_path(ui);
+        } else if key.is_ctrl('f') {
             self.ask_filter(ui);
         } else if key.ctrl && key.shift && matches!(ch, 'n' | 'N') {
             self.make(ui, true);
@@ -560,7 +608,8 @@ impl Files {
                         let home = self.home().to_owned();
                         self.open(ui, home);
                     }
-                    'q' => ui.quit(),
+                    'q' => self.quit(ui),
+                    ':' => self.ask_path(ui),
                     _ => return false,
                 },
                 _ => return false,
@@ -633,7 +682,30 @@ impl App for Files {
             Msg::Job(id, event) => self.job_news(ui, id, event),
             Msg::Done(id, summary) => self.job_done(ui, id, summary),
             Msg::Answer(id, chip) => self.answer(ui, id, chip),
-            Msg::Drives(drives) => sidebar::set_drives(&mut self.places, drives),
+            Msg::Drives(drives) => {
+                self.drives = drives.into_iter().map(|volume| (volume, None)).collect();
+                sidebar::set_drives(&mut self.places, self.drives.clone());
+            }
+            Msg::Usage(at, usage) => {
+                for drive in &mut self.drives {
+                    if drive.0.mounted.as_ref() == Some(&at) {
+                        drive.1 = Some(usage);
+                    }
+                }
+                sidebar::set_drives(&mut self.places, self.drives.clone());
+            }
+            Msg::Places(places) => {
+                self.places = places;
+                sidebar::set_drives(&mut self.places, self.drives.clone());
+            }
+            Msg::CutOff(jobs) => {
+                self.cut_off = jobs;
+                self.offer(ui);
+            }
+            Msg::Offered(modal, chip) => self.offered(ui, modal, chip),
+            Msg::Quit => ui.quit(),
+            Msg::Go(typed) => self.go(ui, &typed),
+            Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::Preview(event) => self.previewed(ui, event),
             Msg::Thumb(of, thumb) => {
@@ -651,20 +723,34 @@ impl App for Files {
     }
 }
 
-fn places(env: &Env) -> Vec<Item> {
+/// What the sidebar can show without looking at the disk.
+fn first_places(env: &Env) -> Vec<Item> {
     let theme = Theme::default();
-    type Look = (Sign, &'static str, Color);
-    let place = |name: String, path: PathBuf, (sign, letter, tint): Look| Item::Place {
-        name,
-        path,
-        sign,
-        letter,
-        tint,
-        full: None,
-    };
+    let home = env.desktop.home.clone();
+    vec![
+        Item::Head("PLACES"),
+        place("Home".to_owned(), home, (Sign::Folder, "⌂", theme.accent)),
+        trash_place(&env.ops.data),
+    ]
+}
+
+type PlaceLook = (Sign, &'static str, Color);
+
+fn place(name: String, path: PathBuf, (sign, letter, tint): PlaceLook) -> Item {
+    Item::Place { name, path, sign, letter, tint, full: None }
+}
+
+fn trash_place(data: &Path) -> Item {
+    let look = (Sign::Delete, "×", Theme::default().dim);
+    place("Trash".to_owned(), data.join("Trash/files"), look)
+}
+
+/// The user's folders and bookmarks. Looks at each, and one may be on a mount that is gone.
+fn places(dirs: &desktop::Dirs, data: &Path) -> Vec<Item> {
+    let theme = Theme::default();
     let folder = (Sign::Folder, "■", theme.dim);
     let mut items = vec![Item::Head("PLACES")];
-    for found in desktop::places::places(&env.desktop) {
+    for found in desktop::places::places(dirs) {
         let look = match found.kind {
             PlaceKind::Home => (Sign::Folder, "⌂", theme.accent),
             PlaceKind::Documents => (Sign::File, "≡", theme.text),
@@ -677,16 +763,14 @@ fn places(env: &Env) -> Vec<Item> {
         let name = found.name.to_string_lossy().into_owned();
         items.push(place(name, found.path, look));
     }
-    let bookmarks = desktop::bookmarks::load(&env.desktop).unwrap_or_default();
-    for mark in bookmarks {
+    for mark in desktop::bookmarks::load(dirs).unwrap_or_default() {
         let Some(path) = mark.path() else { continue };
         let name = mark
             .label
             .unwrap_or_else(|| path.file_name().unwrap_or_default().to_string_lossy().into_owned());
         items.push(place(name, path, folder));
     }
-    let trash = env.ops.data.join("Trash/files");
-    items.push(place("Trash".to_owned(), trash, (Sign::Delete, "×", theme.dim)));
+    items.push(trash_place(data));
     items
 }
 
@@ -739,7 +823,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let width = ui.size().w.max(1);
     Split::set_ratio(ui, split, (SIDEBAR as f32 / width as f32).min(0.4));
     let mut files = Files {
-        places: places(&env),
+        places: first_places(&env),
+        drives: Vec::new(),
+        cut_off: Vec::new(),
         env,
         tabs: Vec::new(),
         current: 0,
@@ -761,6 +847,14 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     files.tabs.push(tab);
     files.titles(ui);
     files.status(ui);
+    let (desktop, ops, sender) = (files.env.desktop.clone(), files.env.ops.clone(), ui.sender());
+    std::thread::spawn(move || {
+        sender.post(Msg::Places(places(&desktop, &ops.data)));
+        let cut_off = ops::unfinished(&ops);
+        if !cut_off.is_empty() {
+            sender.post(Msg::CutOff(cut_off));
+        }
+    });
     files
 }
 
@@ -790,11 +884,17 @@ pub fn run(start: Start) -> io::Result<()> {
     // asking for the drives takes as long as the slowest of them
     std::thread::spawn(move || {
         let Ok(volumes) = drives::list(&tools) else { return };
-        let used = volumes.into_iter().map(|volume| {
-            let usage = volume.mounted.as_deref().and_then(|at| drives::usage(at).ok());
-            (volume, usage)
-        });
-        sender.post(Msg::Drives(used.collect()));
+        let mounted: Vec<PathBuf> = volumes.iter().filter_map(|v| v.mounted.clone()).collect();
+        sender.post(Msg::Drives(volumes));
+        // each on its own: one that does not answer must not hold the others
+        for at in mounted {
+            let sender = sender.clone();
+            std::thread::spawn(move || {
+                if let Ok(usage) = drives::usage(&at) {
+                    sender.post(Msg::Usage(at, usage));
+                }
+            });
+        }
     });
     let mut files = build(&mut ui, env, folder);
     files.listing_mut().seek(start.select);
@@ -873,5 +973,30 @@ mod tests {
         press(&mut ui, &mut app, 'D', false);
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && app.listing().len() == 1);
         assert!(home.parent().unwrap().join("data/Trash/files/note").exists());
+    }
+
+    #[test]
+    fn a_job_that_ends_leaves_the_marks_made_while_it_ran() {
+        let (mut ui, mut app, home) = window("app-marks-kept");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        std::fs::write(home.join("box/more"), "x").unwrap();
+        app.start(
+            &mut ui,
+            ops::Op::Copy { sources: vec![home.join("box/more")], into: home.clone() },
+        );
+        press(&mut ui, &mut app, 'j', false);
+        press(&mut ui, &mut app, 'u', false);
+        assert_eq!(app.jobs.len(), 1);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && app.listing().len() == 3);
+        assert_eq!(app.listing().targets(), [home.join("note")]);
+    }
+
+    #[test]
+    fn a_typed_path_goes_to_a_file_in_its_folder() {
+        let (mut ui, mut app, home) = window("app-path");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        std::fs::write(home.join("box/deep"), "x").unwrap();
+        app.go(&mut ui, "box/deep");
+        until(&mut ui, &mut app, |app| app.listing().targets() == [home.join("box/deep")]);
     }
 }
