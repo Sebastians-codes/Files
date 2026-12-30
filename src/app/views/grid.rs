@@ -13,10 +13,8 @@ use super::super::paint::{ink, row_colors};
 use super::{Files, Flow, cut, lit};
 use crate::preview::Edge;
 use crate::read::Entry;
-use crate::settings::GridSize;
+use crate::settings::{Choice, GridSize};
 
-const SIZES: [GridSize; 5] =
-    [GridSize::Tiny, GridSize::Small, GridSize::Medium, GridSize::Large, GridSize::Huge];
 /// Fewer tiles beside each other than this are no grid to speak of.
 const FEWEST: i32 = 3;
 
@@ -43,18 +41,18 @@ fn across(size: GridSize, width: i32) -> i32 {
 }
 
 /// `size`, or the largest below it that still puts a few beside each other.
-pub fn fitting(size: GridSize, width: i32) -> GridSize {
-    let mut at = SIZES.iter().position(|&one| one == size).unwrap_or(0);
-    while at > 0 && across(SIZES[at], width) < FEWEST {
-        at -= 1;
+pub fn fitting(mut size: GridSize, width: i32) -> GridSize {
+    while across(size, width) < FEWEST && stepped(size, -1) != size {
+        size = stepped(size, -1);
     }
-    SIZES[at]
+    size
 }
 
 /// The size `by` steps up or down from `size`.
 pub fn stepped(size: GridSize, by: isize) -> GridSize {
-    let at = SIZES.iter().position(|&one| one == size).unwrap_or(0);
-    SIZES[at.saturating_add_signed(by).min(SIZES.len() - 1)]
+    let sizes = GridSize::ALL;
+    let at = sizes.iter().position(|one| one.0 == size).unwrap_or(0);
+    sizes[at.saturating_add_signed(by).min(sizes.len() - 1)].0
 }
 
 pub fn flow(size: GridSize, width: i32) -> Flow {

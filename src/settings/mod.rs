@@ -26,30 +26,31 @@ pub trait Choice: Copy + PartialEq + 'static {
     }
 }
 
-/// An enum that is a [`Choice`]; the first is the default.
+/// An enum that is a [`Choice`], its values in the order the page offers them.
 macro_rules! choice {
-    ($(#[$doc:meta])* $name:ident {
-        $first:ident = $first_word:literal $first_said:literal,
+    ($(#[$doc:meta])* $name:ident($default:ident) {
         $($variant:ident = $word:literal $said:literal,)+
     }) => {
         $(#[$doc])*
-        #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+        #[derive(Clone, Copy, Debug, PartialEq, Eq)]
         pub enum $name {
-            #[default]
-            $first,
             $($variant,)+
         }
 
+        impl Default for $name {
+            fn default() -> $name {
+                $name::$default
+            }
+        }
+
         impl Choice for $name {
-            const ALL: &'static [($name, &'static str, &'static str)] = &[
-                ($name::$first, $first_word, $first_said),
-                $(($name::$variant, $word, $said),)+
-            ];
+            const ALL: &'static [($name, &'static str, &'static str)] =
+                &[$(($name::$variant, $word, $said),)+];
         }
     };
 }
 
-choice!(View {
+choice!(View(Details) {
     Details = "details" "Details",
     Compact = "compact" "Compact",
     Grid = "grid" "Grid",
@@ -57,76 +58,76 @@ choice!(View {
     Columns = "columns" "Columns",
     Tree = "tree" "Tree",
 });
-choice!(GridSize {
-    Medium = "medium" "Medium",
+choice!(GridSize(Medium) {
     Tiny = "tiny" "Tiny",
     Small = "small" "Small",
+    Medium = "medium" "Medium",
     Large = "large" "Large",
     Huge = "huge" "Huge",
 });
-choice!(Rows {
-    Normal = "normal" "Normal",
+choice!(Rows(Normal) {
     Tight = "tight" "Tight",
+    Normal = "normal" "Normal",
     Roomy = "roomy" "Roomy",
 });
-choice!(Preview {
+choice!(Preview(Off) {
     Off = "off" "Off",
     Right = "right" "Right",
     Below = "below" "Below",
 });
-choice!(Group {
+choice!(Group(None) {
     None = "none" "Not grouped",
     Kind = "kind" "Kind",
     Date = "date" "Date",
     Size = "size" "Size",
     Letter = "letter" "First letter",
 });
-choice!(Sizes {
+choice!(Sizes(Decimal) {
     Decimal = "decimal" "1.2 MB",
     Binary = "binary" "1.2 MiB",
     Bytes = "bytes" "Bytes",
 });
-choice!(Dates {
+choice!(Dates(Friendly) {
     Friendly = "friendly" "Today 12:44",
     Full = "full" "In full",
     Ago = "ago" "How long ago",
 });
-choice!(Clicks {
+choice!(Clicks(Two) {
     Two = "double" "Two clicks",
     One = "single" "One click",
 });
-choice!(Enter {
+choice!(Enter(Open) {
     Open = "open" "Open",
     Rename = "rename" "Rename",
 });
-choice!(Space {
+choice!(Space(Preview) {
     Preview = "preview" "Preview",
     Mark = "mark" "Mark",
 });
-choice!(Backspace {
+choice!(Backspace(Up) {
     Up = "up" "Folder above",
     Back = "back" "Folder before",
 });
-choice!(Middle {
+choice!(Middle(Tab) {
     Tab = "tab" "Open in a new tab",
     Open = "open" "Open",
     Nothing = "nothing" "Nothing",
 });
-choice!(Opens {
+choice!(Opens(Here) {
     Here = "here" "Here",
     Tab = "tab" "In a new tab",
 });
-choice!(Start {
+choice!(Start(Home) {
     Home = "home" "Home",
     Last = "last" "The last tabs",
     Folder = "folder" "A folder",
 });
-choice!(Drag {
+choice!(Drag(Ask) {
     Ask = "ask" "Ask",
     Move = "move" "Move",
     Copy = "copy" "Copy",
 });
-choice!(Keys {
+choice!(Keys(Files) {
     Files = "files" "files' own",
     Vi = "vi" "Like vi",
 });
@@ -298,11 +299,11 @@ pub const OPTIONS: &[Setting] = &[
     setting!(choice "Views", "rows", "Row height", rows: Rows),
     setting!(choice "Views", "preview", "Preview", preview: Preview),
     setting!(switch "Views", "cursor-details", "Details of the file under the cursor", cursor_details),
-    setting!(switch "Views", "thumbnails", "Small pictures of files", thumbnails),
+    setting!(switch "Views", "thumbnails", "Thumbnails", thumbnails),
     Setting {
         name: "thumbnail-limit",
         group: "Views",
-        title: "No small picture of files over (MB, 0: no limit)",
+        title: "No thumbnail for files over (MB, 0: no limit)",
         values: || Values::Number,
         get: |s| s.thumbnail_limit.to_string(),
         set: |s, word| put(&mut s.thumbnail_limit, word.parse().ok()),
