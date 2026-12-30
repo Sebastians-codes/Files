@@ -141,6 +141,8 @@ pub enum Msg {
     Permissions,
     Permit(u16, bool),
     Deep(bool),
+    /// The permissions files have after a change.
+    Modes(Vec<(PathBuf, u16)>),
     RenameRule(rename_many::Field, String),
     RenameChip(usize),
     RenamePlanned(u64, Result<Vec<ops::Renaming>, String>),
@@ -923,6 +925,7 @@ impl App for Files {
             Msg::Permissions => self.open_permissions(ui),
             Msg::Permit(bit, on) => self.permit(ui, bit, on),
             Msg::Deep(deep) => self.set_deep(deep),
+            Msg::Modes(modes) => self.modes_are(modes),
             Msg::RenameRule(field, text) => self.rename_rule(ui, field, text),
             Msg::RenameChip(chip) => self.rename_chip(ui, chip),
             Msg::RenamePlanned(serial, plan) => self.rename_planned(serial, plan),
@@ -940,6 +943,10 @@ impl App for Files {
             }
         }
         self.changed(ui);
+    }
+
+    fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        self.rename_key(ui, key)
     }
 
     fn on_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) {
@@ -1259,6 +1266,7 @@ pub fn run(start: Start) -> io::Result<()> {
 #[cfg(test)]
 mod tests {
     use qxtui::terminal::{MouseEvent, MouseKind};
+    use std::os::unix::fs::PermissionsExt;
     use std::time::{Duration, Instant};
 
     use super::*;
@@ -1430,6 +1438,64 @@ mod tests {
         until(&mut ui, &mut app, |app| {
             app.jobs.is_empty() && home.join("box/both/n1.txt").exists()
         });
+    }
+
+    #[test]
+    fn rename_many_is_worked_with_the_keyboard_alone() {
+        let (mut ui, mut app, home) = window("app-rename-keys");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.rename_many(&mut ui, vec![home.join("note")]);
+        ui.frame(&mut app, &mut Vec::new());
+        let find = ui.focused();
+        key(&mut ui, &mut app, Key::Tab);
+        press(&mut ui, &mut app, 'x', false);
+        assert!(ui.focused() != find);
+        key(&mut ui, &mut app, Key::Up);
+        assert_eq!(ui.focused(), find);
+        // past the last field a digit presses a button: 4 is Cancel
+        for _ in 0..3 {
+            key(&mut ui, &mut app, Key::Tab);
+        }
+        press(&mut ui, &mut app, '4', false);
+        assert!(app.renaming.is_none());
+    }
+
+    #[test]
+    fn a_locked_archive_asks_for_its_passphrase_at_once() {
+        let (mut ui, mut app, home) = window("app-locked");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let made = std::process::Command::new("7z")
+            .args(["a", "-psecret", "enc.zip", "note"])
+            .current_dir(&home)
+            .output()
+            .unwrap();
+        assert!(made.status.success());
+        app.extract(&mut ui, home.join("enc.zip"), home.join("box"), None);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        ui.frame(&mut app, &mut Vec::new());
+        for ch in "secret".chars() {
+            press(&mut ui, &mut app, ch, false);
+        }
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/note").exists());
+    }
+
+    #[test]
+    fn permissions_asked_for_in_a_burst_end_as_the_switches_say() {
+        let (mut ui, mut app, home) = window("app-burst");
+        std::fs::create_dir(home.join("pack.zip")).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        press(&mut ui, &mut app, 'a', true);
+        assert!(app.archives().is_empty(), "a folder is no archive");
+        app.open_permissions(&mut ui);
+        for (bit, on) in [(0o400, false), (0o040, false), (0o400, true), (0o100, false)] {
+            app.permit(&mut ui, bit, on);
+        }
+        until(&mut ui, &mut app, |app| app.jobs.is_empty());
+        let mode =
+            |name: &str| std::fs::metadata(home.join(name)).unwrap().permissions().mode() & 0o540;
+        assert_eq!((mode("note"), mode("box")), (0o400, 0o400));
+        std::fs::set_permissions(home.join("box"), PermissionsExt::from_mode(0o755)).unwrap();
     }
 
     #[test]

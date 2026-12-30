@@ -3,8 +3,9 @@
 use std::path::PathBuf;
 
 use qxtui::core::canvas::Canvas;
-use qxtui::core::{Flags, Id, Styled, Ui, View, Widget};
+use qxtui::core::{Flags, Id, Styled, Ui, View, Widget, WidgetId};
 use qxtui::render::TextStyle;
+use qxtui::terminal::{Key, KeyEvent};
 use qxtui::widgets::{Container, Label, Modal, ModalEvent, TextEvent, TextField};
 
 use super::jobs::shown;
@@ -20,6 +21,8 @@ pub struct RenameMany {
     serial: u64,
     planned: u64,
     modal: Id<Modal<Files>>,
+    /// The fields, once they are there.
+    fields: Vec<Id<TextField>>,
 }
 
 #[derive(Clone, Copy)]
@@ -111,12 +114,12 @@ impl Files {
             (Field::Replace, "Replace", ""),
             (Field::Template, "Name as", "{name}{ext}   {n} numbers them"),
         ];
-        let mut first = None;
+        let mut texts = Vec::new();
         for (field, label, hint) in fields {
             let row = ui.add(body, Container::row().height(1));
             ui.add(row, Label::new(label).width(10));
             let text = ui.add(row, TextField::new().placeholder(hint).grow(1.0));
-            first.get_or_insert(text);
+            texts.push(text);
             ui.on(text, move |event| match event {
                 TextEvent::Changed(text) => Some(Msg::RenameRule(field, text.clone())),
                 TextEvent::Submitted(_) => Some(Msg::RenameChip(0)),
@@ -124,12 +127,34 @@ impl Files {
         }
         ui.add(body, Label::new("").height(1));
         ui.add(body, Plan.grow(1.0));
-        if let Some(first) = first {
-            ui.focus(first);
+        if let Some(first) = texts.first() {
+            ui.focus(*first);
         }
-        self.renaming =
-            Some(RenameMany { paths, rule, plan: Ok(Vec::new()), serial: 0, planned: 0, modal });
+        let (plan, serial, planned, fields) = (Ok(Vec::new()), 0, 0, texts);
+        self.renaming = Some(RenameMany { paths, rule, plan, serial, planned, modal, fields });
         self.replan(ui);
+    }
+
+    /// Moves the keyboard round the fields and then the buttons, where digits and arrows choose.
+    /// A modal keeps Tab to itself, so it is taken before it gets there.
+    pub fn rename_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        let Some(renaming) = &self.renaming else { return false };
+        let stops: Vec<WidgetId> = renaming
+            .fields
+            .iter()
+            .map(|&field| field.into())
+            .chain([renaming.modal.into()])
+            .collect();
+        let Some(at) = ui.focused().and_then(|id| stops.iter().position(|&stop| stop == id)) else {
+            return false;
+        };
+        let by = match key.key {
+            Key::Tab | Key::Down => 1,
+            Key::BackTab | Key::Up => stops.len() - 1,
+            _ => return false,
+        };
+        ui.focus(stops[(at + by) % stops.len()]);
+        true
     }
 
     pub fn rename_rule(&mut self, ui: &mut Ui<Self>, field: Field, text: String) {
