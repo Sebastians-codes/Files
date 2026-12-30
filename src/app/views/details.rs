@@ -1,20 +1,22 @@
 //! The folder as rows under sortable column heads.
 
 use std::ops::Range;
+use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qxtui::core::View;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::render::Style;
+use qxtui::render::{Style, TextStyle, width};
 use qxtui::{Rect, Size};
 
 use super::super::format;
 use super::super::kind::Kind;
+use super::super::model::Listing;
 use super::super::paint::{ink, row_colors};
 use super::super::place_look;
 use super::{Files, Flow, Shape, cut};
 use crate::desktop::places::PlaceKind;
-use crate::read::{Entry, Sort};
+use crate::read::{Entry, Hit, Line, Sort};
 
 /// The row of the column heads and the rule under them.
 const HEAD: i32 = 2;
@@ -198,6 +200,12 @@ fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartStat
     canvas.fill_rect(area, bg);
 }
 
+/// The rows the entry `at` covers: two where a line of its contents stands under its name.
+fn lines(listing: &Listing, at: usize) -> i32 {
+    let found = listing.entry(at).and_then(|entry| listing.shown.as_ref()?.hit(&entry));
+    if found.is_some_and(|hit| !hit.lines.is_empty()) { 2 } else { 1 }
+}
+
 /// What a folder that is known for something is marked with.
 fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
     let shown = cx.app.listing().shown.as_ref();
@@ -213,6 +221,7 @@ fn row(
     (lit, cursor, hover, cut): (bool, bool, bool, bool),
     c: &Columns,
     known: Option<PlaceKind>,
+    found: Option<(&Hit, &Path)>,
 ) {
     let theme = canvas.theme();
     let (fg, bg) = row_colors(canvas, lit);
@@ -243,6 +252,20 @@ fn row(
     let wrote = canvas.text_fit(5, y, room, &name, strong);
     if entry.link {
         canvas.text(5 + wrote + 1, y, "↗", ink(theme.dim, ground));
+    }
+    if let Some((hit, root)) = found {
+        let marked = ink(theme.accent, ground);
+        mark(canvas, (5, y), wrote, &name, &hit.spots, marked);
+        let after = 5 + wrote + 2 + if entry.link { 2 } else { 0 };
+        // where a name alone does not tell which of several it is
+        let below = hit.folder_below(root);
+        if !below.as_os_str().is_empty() && c.name_end - after > 4 {
+            let said = end_of(&below.to_string_lossy(), c.name_end - after);
+            canvas.text(after, y, &said, quiet);
+        }
+        if let Some(line) = hit.lines.first() {
+            content(canvas, y + 1, canvas.width() - 3, line, hit.line_count, (quiet, marked));
+        }
     }
     // where the cursor's row is not selected, a line under its name and no ground
     if cursor {
@@ -278,6 +301,73 @@ fn row(
     }
 }
 
+/// A path in `columns`: where it does not fit, its end, which says the most.
+fn end_of(path: &str, columns: i32) -> String {
+    if width::of_text(path) <= columns {
+        return path.to_owned();
+    }
+    let mut from = path.len();
+    for (at, _) in path.char_indices().rev() {
+        if width::of_text(&path[at..]) >= columns {
+            break;
+        }
+        from = at;
+    }
+    format!("…{}", &path[from..])
+}
+
+/// Draws again, lit, the parts of a name or line that were found, as far as `wrote` shows them.
+fn mark(
+    canvas: &mut Canvas<'_>,
+    (x, y): (i32, i32),
+    wrote: i32,
+    said: &str,
+    spots: &[Range<usize>],
+    style: TextStyle,
+) {
+    for spot in spots {
+        let (Some(before), Some(part)) = (said.get(..spot.start), said.get(spot.clone())) else {
+            continue;
+        };
+        let from = width::of_text(before);
+        if from + width::of_text(part) < wrote {
+            canvas.text(x + from, y, part, style);
+            canvas.style(x + from, y, width::of_text(part), Style::BOLD);
+        }
+    }
+}
+
+/// The first line with the text, under the name: its number, and the line from a little before
+/// what was found.
+fn content(
+    canvas: &mut Canvas<'_>,
+    y: i32,
+    end: i32,
+    line: &Line,
+    count: usize,
+    (quiet, marked): (TextStyle, TextStyle),
+) {
+    let mut head = format!("{}: ", line.number);
+    if count > 1 {
+        head = format!("{count} lines · {head}");
+    }
+    let first = line.spots.first().map_or(0, |spot| spot.start);
+    let text = line.text.replace(['\t', '\r'], " ");
+    // the blank before the words is of no use, and a far match would be cut off
+    let from = text.char_indices().rev().filter(|&(at, _)| at < first).nth(20).map_or(0, |c| c.0);
+    let from = from.max(text.len() - text.trim_start().len()).min(first);
+    let cut = &text[from..];
+    let x = 5 + canvas.text_fit(5, y, end - 5, &head, quiet);
+    let wrote = canvas.text_fit(x, y, end - x, cut, quiet);
+    let spots: Vec<Range<usize>> = line
+        .spots
+        .iter()
+        .filter(|s| s.start >= from)
+        .map(|s| s.start - from..s.end - from)
+        .collect();
+    mark(canvas, (x, y), wrote, cut, &spots, marked);
+}
+
 /// The permission bits as `ls` writes them.
 fn permissions(mode: u16) -> String {
     let bit = |shift: u32, letter| if mode & (1 << shift) != 0 { letter } else { '-' };
@@ -305,22 +395,24 @@ pub fn paint(
             let rows = (at..shown.end).take_while(joined).count();
             let state = PartState { focus: true, ..PartState::default() };
             // picked neighbours are one block, the air between them too
-            band(canvas, y(at), (rows as i32 - 1) * step + 1, true, state);
+            let tall = (rows as i32 - 1) * step + lines(listing, at + rows - 1);
+            band(canvas, y(at), tall, true, state);
             at += rows;
             continue;
         }
         if hover == Some(at) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
-            band(canvas, y(at), 1, false, state);
+            band(canvas, y(at), lines(listing, at), false, state);
         }
         at += 1;
     }
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
+        let found = listing.shown.as_ref().and_then(|s| Some((s.hit(&entry)?, s.path())));
         let state =
             (lit(at), listing.cursor_row() == Some(at), hover == Some(at), cut(cx.app, &entry));
         let known = known(cx, &entry);
-        row(canvas, y(at), &entry, state, &columns, known);
+        row(canvas, y(at), &entry, state, &columns, known, found);
     }
 }
 

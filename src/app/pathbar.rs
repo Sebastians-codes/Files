@@ -10,6 +10,7 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 
 use super::Files;
 use super::paint::ink;
+use crate::read::Within;
 
 #[derive(Clone, PartialEq, Eq)]
 enum Act {
@@ -19,6 +20,7 @@ enum Act {
     Go(PathBuf),
     Grid,
     Size(isize),
+    Search,
 }
 
 #[derive(Default)]
@@ -97,6 +99,8 @@ impl Widget<Files> for PathBar {
         let grid = cx.app.is_grid();
         let mut right = canvas.width() - 4;
         self.chip(canvas, right, if grid { "≡" } else { "▦" }, Act::Grid, true);
+        right -= 4;
+        self.chip(canvas, right, "⌕", Act::Search, true);
         if grid {
             right -= 7;
             let next = self.chip(canvas, right, "−", Act::Size(-1), true);
@@ -140,6 +144,7 @@ impl Widget<Files> for PathBar {
             Act::Go(path) => cx.app.open(&mut cx.ui, path),
             Act::Grid => cx.app.toggle_grid(),
             Act::Size(by) => cx.app.resize_grid(by),
+            Act::Search => cx.app.open_find(&mut cx.ui, Within::Names),
         }
         cx.app.changed(&mut cx.ui);
     }

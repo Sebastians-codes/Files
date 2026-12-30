@@ -73,7 +73,7 @@ impl Files {
     pub fn open_settings(&mut self, ui: &mut Ui<Self>) {
         let mut sections: Vec<(&str, Vec<Setting<Files>>)> = Vec::new();
         for (at, option) in OPTIONS.iter().enumerate() {
-            if NOT_YET.contains(&option.name) {
+            if option.group.is_empty() || NOT_YET.contains(&option.name) {
                 continue;
             }
             let item = row(self, at);
@@ -113,7 +113,7 @@ impl Files {
             let side = now.preview != Preview::Off;
             if side {
                 self.beside = now.preview;
-                place_preview(ui, self.panes, now.preview);
+                place_preview(ui, self.panes, &now, now.preview);
             }
             self.set_shows(ui, Shows { side, ..self.shows });
         }

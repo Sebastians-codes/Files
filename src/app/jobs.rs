@@ -232,17 +232,27 @@ impl Files {
             let names = put_in(&folder, summary.record.steps());
             (folder, names)
         });
+        let moved: Vec<(PathBuf, PathBuf)> = summary
+            .record
+            .steps()
+            .iter()
+            .filter_map(|step| match step {
+                Step::Moved { from, to } => Some((from.clone(), to.clone())),
+                _ => None,
+            })
+            .collect();
         self.history.add(summary.record);
+        self.find_changed(ui, &moved);
         for tab in &mut self.tabs {
             if let Some((folder, names)) = &made
                 && tab.folder.path() == folder
                 && !names.is_empty()
-                && tab.listing.touched() < job.since
+                && tab.folder_listing().touched() < job.since
             {
-                tab.listing.seek(names.clone());
+                tab.folder_listing().seek(names.clone());
             }
             // where the disk doesn't tell of changes itself
-            if tab.listing.shown.as_ref().is_some_and(|shown| !shown.live) {
+            if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {
                 tab.folder.refresh();
             }
         }
@@ -347,6 +357,10 @@ impl Files {
     }
 
     pub fn paste(&mut self, ui: &mut Ui<Self>) {
+        if self.tab().find.is_some() {
+            ui.toast("Paste into a folder, not among search results");
+            return;
+        }
         if self.held.is_empty() {
             ui.toast("Nothing to paste");
             return;
@@ -428,6 +442,10 @@ impl Files {
     }
 
     pub fn make(&mut self, ui: &mut Ui<Self>, folder: bool) {
+        if self.tab().find.is_some() {
+            ui.toast("Make it in a folder, not among search results");
+            return;
+        }
         let into = self.tab().folder.path().to_owned();
         let title = if folder { "New folder" } else { "New file (end with / for a folder)" };
         let prompt = ui.open(Prompt::new(title, "name"));
