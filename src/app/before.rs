@@ -17,7 +17,7 @@ use super::places::ShelfKind;
 use super::views::{self, Mode, Wanted};
 use super::{Files, Msg};
 use crate::read::State;
-use crate::settings::FolderView;
+use crate::settings::{FolderView, View as ViewKind};
 use crate::usage::UsageView;
 
 /// How long what was left may stay. After this the new one shows as far as it has come.
@@ -45,6 +45,8 @@ struct Left {
     view: FolderView,
     step: i32,
     shelf: Option<ShelfKind>,
+    depth: Option<usize>,
+    walk: Vec<views::Pillar>,
     note: Option<String>,
     back: bool,
     forward: bool,
@@ -63,6 +65,9 @@ pub struct Seen<'a> {
     pub step: i32,
     /// The shelf it is, where it shows no folder.
     pub shelf: Option<ShelfKind>,
+    /// How many folders it lies in, and those shown beside it in columns.
+    pub depth: Option<usize>,
+    pub walk: views::Walk<'a>,
     /// Its disk use, which is then painted in place of the listing.
     pub usage: Option<Id<UsageView>>,
     /// Whether there is a folder to go back to, and one to go forward to.
@@ -102,6 +107,8 @@ impl Files {
                 view: left.view,
                 step: left.step,
                 shelf: left.shelf,
+                depth: left.depth,
+                walk: views::Walk::Kept(&left.walk),
                 usage: left.usage,
                 back: left.back,
                 forward: left.forward,
@@ -115,6 +122,8 @@ impl Files {
             view: tab.view,
             step: self.step_of(tab),
             shelf: tab.shelf.as_ref().map(|shelf| shelf.kind),
+            depth: tab.depth(),
+            walk: views::Walk::Live(&tab.walk),
             usage: tab.usage.as_ref().map(|usage| usage.view()),
             back: !tab.back.is_empty(),
             forward: !tab.forward.is_empty(),
@@ -165,6 +174,8 @@ impl Files {
                 view: seen.view,
                 step: seen.step,
                 shelf: seen.shelf,
+                depth: seen.depth,
+                walk: seen.walk.iter().cloned().collect(),
                 note: views::note(self.half(right)),
                 back: seen.back,
                 forward: seen.forward,
@@ -184,7 +195,8 @@ impl Files {
 
     /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
     pub fn moving(&mut self) -> &mut Listing {
-        if self.is_grid() && self.before.is_none() {
+        let waits = self.tab().view.view != ViewKind::Details;
+        if waits && self.before.is_none() {
             self.leave();
             if let Some(before) = &mut self.before {
                 before.moved = true;
@@ -313,6 +325,7 @@ impl Files {
         self.tab_mut().laid = Some((room.w, room.h, seen));
         let listing = self.listing();
         let shown = flow.shown(listing.offset, room.h);
+        self.walk(ui, mode);
         // the rows of a search are not the folder's
         if self.tab().find.is_none() {
             self.tab().folder.in_view(shown.clone());
@@ -327,7 +340,11 @@ impl Files {
     /// in a moment. A picture that has yet to be made doesn't count.
     fn is_ready(&self, rows: Range<usize>) -> bool {
         let listing = self.listing();
+        let walked = self.tab().walk.iter().all(|held| held.pillar.is_read());
         if self.before.as_ref().is_some_and(|before| before.moved) {
+            if self.tab().view.view == ViewKind::Columns {
+                return walked;
+            }
             let left = self.left(self.looked_at());
             return left.is_none_or(|left| left.listing.offset == listing.offset)
                 || views::has_pictures(self, rows);
@@ -340,6 +357,7 @@ impl Files {
             State::Reading => shown.settled && rows.clone().all(known),
             _ => true,
         };
-        whole && (self.tab().mode() == Mode::Details || views::has_pictures(self, rows))
+        let pictured = !matches!(self.tab().mode(), Mode::Grid(_));
+        whole && walked && (pictured || views::has_pictures(self, rows))
     }
 }

@@ -22,13 +22,7 @@ const NOT_YET: &[&str] = &[
 /// Choices of the others that do nothing yet.
 const NOT_YET_CHOICES: &[(&str, &str)] =
     // a cell has no half rows to take from the normal height
-    &[
-        ("rows", "tight"),
-        ("view", "compact"),
-        ("view", "gallery"),
-        ("view", "columns"),
-        ("view", "tree"),
-    ];
+    &[("rows", "tight"), ("view", "compact"), ("view", "gallery"), ("view", "tree")];
 
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)

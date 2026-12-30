@@ -268,7 +268,7 @@ fn sign<'a>(app: &'a Files, path: &Path, size: Size, tones: Tones) -> Option<&'a
 pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
     let seen = app.seen();
     let pane = ui.rect(app.panes.folder[usize::from(app.sides().right)]);
-    let super::Mode::Grid(size) = super::mode(seen.view, pane.w) else {
+    let super::Mode::Grid(size) = super::mode(seen.view, pane.w, seen.depth) else {
         return Vec::new();
     };
     let (size, tones) = (pixels(size, ui.cell_pixels()), Tones::of(ui.theme()));
