@@ -45,8 +45,18 @@ impl Job<'_> {
             };
             let meta = match fs::symlink_metadata(source) {
                 Ok(meta) => meta,
-                // moved before the job was cut off
-                Err(error) if self.resuming && error.kind() == io::ErrorKind::NotFound => continue,
+                Err(error) if self.resuming && error.kind() == io::ErrorKind::NotFound => {
+                    // gone because it was moved, or because its drive is away
+                    let target = self.chosen(source).map(|choice| choice.target.clone());
+                    let target = target.unwrap_or_else(|| real_into.join(name));
+                    let moved = moving
+                        && fs::symlink_metadata(target).is_ok()
+                        && parent_of(source).is_dir();
+                    if !moved {
+                        self.fail(source, "not there now: is its drive plugged in?");
+                    }
+                    continue;
+                }
                 Err(error) => {
                     self.fail(source, error);
                     continue;
