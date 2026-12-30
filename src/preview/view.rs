@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::borrow::Cow;
+use std::ops::Range;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::{Duration, SystemTime};
@@ -9,7 +10,7 @@ use std::time::{Duration, SystemTime};
 use qxtui::anim::AnimId;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::ThemeRole;
-use qxtui::core::{App, Cancel, Cx, Flags, View, Widget};
+use qxtui::core::{App, Cancel, Cx, Flags, View, Widget, WidgetId};
 use qxtui::render::{TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format as Pixels, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
@@ -17,15 +18,22 @@ use qxtui::{Point, Rect, Size};
 
 use super::code::{self, Code, Match};
 use super::find::{self, Find, Typed};
+use super::foot::Foot;
 use super::kind::{Format, Kind};
 use super::load::{self, Body, Looked};
 use super::media::{self, Fit, Info, Look};
+use super::pages::{self, Pages, Print, Zoom};
+use super::pdf;
 use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
 use super::prose::Prose;
 use super::stage::{LOUDER, Pointed, Stage, clock, margins, natural};
 use super::text::Text;
 use super::thumbs::Thumbs;
 use super::tool::Failed;
+
+use paper::{Read, Reading};
+
+mod paper;
 
 /// Somebody who walks on within this time doesn't want the file decoded.
 const SETTLE: Duration = Duration::from_millis(60);
@@ -41,6 +49,7 @@ const AHEAD: usize = 4;
 const SETTLED: u32 = 0;
 const RESIZED: u32 = 1;
 const CLOCK: u32 = 2;
+const READING: u32 = 3;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -85,7 +94,13 @@ pub struct Preview {
     path: Option<PathBuf>,
     facts: Option<Facts>,
     content: Content,
+    /// Counts what was on the screen, for the jobs that belong to it.
+    part: u64,
     find: Option<Find>,
+    reading: Option<Reading>,
+    foot: Foot,
+    /// How large the next paper is shown.
+    zoom: Zoom,
 
     job: Cancel,
     /// Counts the jobs: what an earlier one answers is no longer wanted.
@@ -118,13 +133,21 @@ enum Content {
     Code(Code),
     Prose(Prose),
     Media(Stage),
+    Pages(Pages),
 }
 
 /// A file made ready before it is asked for.
 struct Near {
     path: PathBuf,
     looked: Looked,
-    opened: Option<Opened>,
+    ready: Option<Ready>,
+}
+
+/// What takes longest of it.
+enum Ready {
+    Media(Opened),
+    /// The first page of a paper.
+    Page(Print, Vec<u8>),
 }
 
 struct Opened {
@@ -136,10 +159,19 @@ struct Opened {
 enum Said {
     /// What the job of this turn found.
     Job(u64, Answer),
-    Found(u64, Vec<Match>),
+    Found(u64, Found),
     /// Of the run with this number.
     Playing(u64, Result<Note, Failed>),
     Near(PathBuf, Option<Box<Near>>),
+    /// Of the content with this number.
+    Read(u64, Read),
+}
+
+enum Found {
+    /// In a text.
+    Lines(Vec<Match>),
+    /// Among the words of a paper.
+    Words(Vec<Range<usize>>),
 }
 
 enum Answer {
@@ -172,7 +204,11 @@ impl Preview {
             path: None,
             facts: None,
             content: Content::None,
+            part: 0,
             find: None,
+            reading: None,
+            foot: Foot::default(),
+            zoom: Zoom::Fit,
             job: Cancel::default(),
             turn: 0,
             busy: false,
@@ -208,10 +244,14 @@ impl Preview {
         }
         self.settling = Some(cx.ui.after(SETTLED, SETTLE));
         if let Some(at) = self.near.iter().position(|near| near.path == path) {
-            let Near { looked, opened, .. } = self.near.swap_remove(at);
+            let Near { looked, ready, .. } = self.near.swap_remove(at);
             self.place(cx, looked);
-            if let Some(opened) = opened {
-                self.open_up(cx, opened);
+            match (ready, &mut self.content) {
+                (Some(Ready::Media(opened)), _) => self.open_up(cx, opened),
+                (Some(Ready::Page(print, pixels)), Content::Pages(pages)) => {
+                    pages.drawn(0, print, Some(pixels), |still| cx.ui.picture(still));
+                }
+                _ => {}
             }
         }
         // also what was ready is looked at again: it may have been written since
@@ -237,7 +277,7 @@ impl Preview {
     {
         let Some(path) = self.path.clone() else { return };
         let (types, thumbs) = (Arc::clone(&self.types), self.thumbs.clone());
-        self.start(cx, move |_| Answer::Looked(load::look(&path, &types, &thumbs)));
+        self.start(cx, move |cancel| Answer::Looked(load::look(&path, &types, &thumbs, cancel)));
     }
 
     /// The files likely to be asked for next, the likeliest first: they are made ready while
@@ -251,7 +291,7 @@ impl Preview {
         if self.prepared.as_ref().is_some_and(|path| !paths.contains(path)) {
             self.leave_off_preparing();
         }
-        self.prepare(cx);
+        self.make_ready(cx);
     }
 
     fn leave_off_preparing(&mut self) {
@@ -261,7 +301,7 @@ impl Preview {
     }
 
     /// Makes the next of the likely files ready, unless something is to do for this one.
-    fn prepare<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    fn make_ready<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
     where
         A::Msg: Send,
     {
@@ -274,16 +314,29 @@ impl Preview {
         let Some(path) = next.cloned() else { return };
         let (types, thumbs) = (Arc::clone(&self.types), self.thumbs.clone());
         let room = self.room(cx);
+        let rect = cx.ui.rect();
+        let sheet = self.paper_areas(Size::new(rect.w, rect.h), 0).content;
+        let is_full = cx.ui.pictures_can().colors == Colors::Full;
+        let (zoom, whole) = (self.zoom, rect.w);
         self.prepared = Some(path.clone());
         self.preparing = cx.ui.spawn(move |cancel| {
-            let near = load::look(&path, &types, &thumbs).ok().map(|looked| {
-                let opened = match looked.body {
+            let near = load::look(&path, &types, &thumbs, cancel).ok().map(|looked| {
+                let ready = match &looked.body {
                     Body::Media { format, .. } if room.cells.w > 0 && room.cells.h > 0 => {
-                        open(&path, format, None, room, cancel).ok()
+                        open(&path, *format, None, room, cancel).ok().map(Ready::Media)
+                    }
+                    Body::Paper { paper, contents, .. } if is_full && sheet.h > 0 => {
+                        let list = contents.as_ref().map_or(0, |list| list.columns(whole));
+                        let area = Rect { w: sheet.w - list, ..sheet };
+                        let first =
+                            pages::lay_out(&paper.pages, zoom, pages::room(area), room.cell);
+                        let print = first[0].print;
+                        let page = pdf::page(&path, 0, print, cancel);
+                        page.ok().map(|pixels| Ready::Page(print, pixels))
                     }
                     _ => None,
                 };
-                Box::new(Near { path: path.clone(), looked, opened })
+                Box::new(Near { path: path.clone(), looked, ready })
             });
             Box::new(Said::Near(path, near))
         });
@@ -359,7 +412,10 @@ impl Preview {
     }
 
     fn set_content<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
-        for timer in [self.clock.take(), self.refit.take()].into_iter().flatten() {
+        self.keep_zoom();
+        self.part += 1;
+        let timers = [self.clock.take(), self.refit.take(), self.close_reading()];
+        for timer in timers.into_iter().flatten() {
             cx.ui.cancel(timer);
         }
         self.search.cancel();
@@ -379,6 +435,10 @@ impl Preview {
     fn place<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked) {
         self.facts = Some(looked.facts);
         let content = match looked.body {
+            Body::Paper { paper, contents, small } => {
+                self.place_paper(cx, paper, contents, small);
+                return self.told(cx);
+            }
             Body::Nothing(why) => Content::Words(why.to_owned()),
             Body::Prose(document) => Content::Prose(Prose::new(document)),
             Body::Text { text, language, whole } => {
@@ -676,10 +736,15 @@ impl Preview {
 
     // ---- finding ---------------------------------------------------------------------------
 
-    fn open_find(&mut self) -> bool {
-        let is_text = matches!(self.content, Content::Code(_) | Content::Prose(_));
+    fn open_find<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) -> bool
+    where
+        A::Msg: Send,
+    {
+        let is_text =
+            matches!(self.content, Content::Code(_) | Content::Prose(_) | Content::Pages(_));
         if is_text {
             self.find.get_or_insert_default().select_all();
+            self.need_words(cx);
         }
         is_text
     }
@@ -703,8 +768,24 @@ impl Preview {
                 let (text, turn) = (Arc::clone(code.text()), self.search_turn);
                 self.search = cx.ui.spawn(move |cancel| {
                     let stop = || cancel.is_cancelled();
-                    Box::new(Said::Found(turn, code::find(&text, &words, find::MOST, stop)))
+                    let found = code::find(&text, &words, find::MOST, stop);
+                    Box::new(Said::Found(turn, Found::Lines(found)))
                 });
+            }
+            Content::Pages(pages) => {
+                self.searching = !words.is_empty();
+                match pages.words() {
+                    _ if words.is_empty() => pages.set_found(Vec::new()),
+                    // it goes on once they are read
+                    None => self.need_words(cx),
+                    Some(all) => {
+                        let (all, turn) = (Arc::clone(all), self.search_turn);
+                        self.search = cx.ui.spawn(move |_| {
+                            let found = all.find(&words, find::MOST);
+                            Box::new(Said::Found(turn, Found::Words(found)))
+                        });
+                    }
+                }
             }
             _ => {}
         }
@@ -722,6 +803,7 @@ impl Preview {
             Typed::Go(by) => match &mut self.content {
                 Content::Code(code) => code.next_match(by),
                 Content::Prose(prose) => prose.next_found(by),
+                Content::Pages(pages) => pages.next_found(by),
                 _ => {}
             },
             Typed::Paste => {
@@ -746,7 +828,12 @@ impl Preview {
     // ---- painting --------------------------------------------------------------------------
 
     /// Where in its content it is, for the end of the caption.
-    fn position(&self) -> Option<String> {
+    fn position(&self, size: Size) -> Option<String> {
+        if self.reading.is_some() {
+            // the row under it says so, if there is one
+            let rows = self.areas(size).foot.filter(|_| self.find.is_none());
+            return self.place_in_paper().filter(|_| rows.is_none());
+        }
         let percent = match &self.content {
             Content::Code(code) => code.rows().percent(),
             Content::Prose(prose) => prose.rows().percent(),
@@ -767,7 +854,7 @@ impl Preview {
         let bg = canvas.color(ThemeRole::PanelBg);
         let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
         let mut right = canvas.width() - 1;
-        if let Some(position) = self.position() {
+        if let Some(position) = self.position(Size::new(canvas.width(), canvas.height())) {
             right -= canvas.text_right(0, &position, dim, 1) + 2;
         }
         let name = path.file_name().unwrap_or(path.as_os_str()).to_string_lossy();
@@ -786,18 +873,36 @@ impl Preview {
     fn areas(&self, size: Size) -> Areas {
         let spacious = size.h >= 12;
         let top = if self.caption { 1 + i32::from(spacious) } else { 0 };
+        if let Some(reading) = &self.reading {
+            return self.paper_areas(size, reading.columns(size.w));
+        }
         let bar = matches!(&self.content, Content::Media(stage) if stage.has_bar());
         let foot = (self.find.is_some() || bar) && size.h > top + 2;
         // what plays keeps a free row over its bar, as it has one under the caption
         let under = i32::from(foot) + i32::from(foot && bar && spacious);
         Areas {
+            list: None,
             content: Rect::new(0, top, size.w, (size.h - top - under).max(0)),
+            foot: foot.then_some(size.h - 1),
+        }
+    }
+
+    /// The same for a paper, with `columns` for the list of its chapters.
+    fn paper_areas(&self, size: Size, columns: i32) -> Areas {
+        let top = if self.caption { 1 + i32::from(size.h >= 12) } else { 0 };
+        let foot = size.h > top + 2;
+        let high = (size.h - top - i32::from(foot)).max(0);
+        Areas {
+            list: (columns > 0).then_some(Rect::new(0, top, columns, high)),
+            content: Rect::new(columns, top, size.w - columns, high),
             foot: foot.then_some(size.h - 1),
         }
     }
 }
 
 struct Areas {
+    /// Of the chapters, beside the content.
+    list: Option<Rect>,
     content: Rect,
     foot: Option<i32>,
 }
@@ -847,13 +952,18 @@ where
         Flags { focusable: true, captures_mouse: true, ..Flags::default() }
     }
 
+    fn prepare(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        self.turn_pages(cx);
+    }
+
     fn paint(&mut self, cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
         let bg = canvas.color(ThemeRole::PanelBg);
         canvas.fill(bg);
         if self.caption {
             self.paint_caption(canvas);
         }
-        let Areas { content: area, foot } = self.areas(Size::new(canvas.width(), canvas.height()));
+        let Areas { list, content: area, foot } =
+            self.areas(Size::new(canvas.width(), canvas.height()));
         if area.h < 1 || area.w < 4 {
             return;
         }
@@ -872,11 +982,14 @@ where
                     stage.paint_bar(canvas, y, self.volume, self.muted);
                 }
             }
+            Content::Pages(pages) => pages.paint(canvas, bg),
         }
+        self.paint_reading(canvas, list, foot.filter(|_| self.find.is_none()));
         if let (Some(find), Some(y)) = (&mut self.find, foot) {
             let found = match &self.content {
                 Content::Code(code) => (!self.searching).then(|| code.matches()),
                 Content::Prose(prose) => Some(prose.found()),
+                Content::Pages(pages) => (!self.searching).then(|| pages.found()),
                 _ => None,
             };
             find.paint(canvas, y, found);
@@ -885,25 +998,28 @@ where
 
     fn watch(&self, cx: &View<'_, A>) -> u64 {
         let graphics = cx.graphics();
-        let shows = u64::from(graphics.colors == Colors::None);
-        (graphics.cell.w as u64) << 32 | (graphics.cell.h as u64) << 1 | shows
+        (graphics.cell.w as u64) << 32 | (graphics.cell.h as u64) << 2 | graphics.colors as u64
     }
 
     fn key(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: &KeyEvent) -> bool {
         if self.find.is_some() && self.find_key(cx, key) {
             return true;
         }
+        if self.reading_key(cx, key) {
+            return true;
+        }
         let arrows = !self.steps;
         let used = match &mut self.content {
             Content::Code(code) => code.key(key, arrows),
             Content::Prose(prose) => prose.key(key, arrows),
+            Content::Pages(pages) => pages.key(key, arrows),
             _ => !key.ctrl && !key.alt && self.media_key(cx, key),
         };
         if used {
             return true;
         }
         if key.is_ctrl('f') {
-            return self.open_find();
+            return self.open_find(cx);
         }
         if key.ctrl || key.alt {
             return false;
@@ -913,7 +1029,7 @@ where
             Key::Down | Key::Right if self.steps => PreviewEvent::Step(1),
             Key::Space | Key::Escape => PreviewEvent::Close,
             Key::Char if key.ch == 'q' => PreviewEvent::Close,
-            Key::Char if key.ch == '/' => return self.open_find(),
+            Key::Char if key.ch == '/' => return self.open_find(cx),
             _ => return false,
         };
         cx.ui.emit(event);
@@ -943,10 +1059,20 @@ where
             find.press(Point::new(event.x - origin.x, 0));
             return true;
         }
+        if self.reading_mouse(cx, event, Point::new(event.x - origin.x, event.y - origin.y)) {
+            return true;
+        }
         let pointed = match &mut self.content {
             Content::Code(code) => return code.mouse(event, origin, cell.h),
             Content::Prose(prose) => return prose.mouse(event, origin, cell.h),
             Content::Media(stage) => stage.mouse(event, origin, cell),
+            Content::Pages(pages) => {
+                let used = pages.mouse(event, origin, cell);
+                if pages.needs_words() {
+                    self.need_words(cx);
+                }
+                return used;
+            }
             _ => return false,
         };
         match pointed {
@@ -961,8 +1087,16 @@ where
     }
 
     fn double_click(&mut self, _cx: &mut Cx<'_, A, PreviewEvent>, at: Point) {
-        if let Content::Code(code) = &mut self.content {
-            code.select_word(at);
+        match &mut self.content {
+            Content::Code(code) => code.select_word(at),
+            Content::Pages(pages) => pages.select_word(at),
+            _ => {}
+        }
+    }
+
+    fn pointer_left(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, _to: WidgetId) {
+        if self.pointer_left_list() {
+            cx.ui.repaint();
         }
     }
 
@@ -973,6 +1107,7 @@ where
         }
         match &mut self.content {
             Content::Code(code) => code.select_all(),
+            Content::Pages(pages) => pages.select_all(),
             _ => false,
         }
     }
@@ -981,14 +1116,18 @@ where
         if let Some(selected) = self.find.as_ref().and_then(Find::selected_text) {
             return Some(selected.into());
         }
-        let Content::Code(code) = &self.content else { return None };
-        code.selected_text()
+        match &self.content {
+            Content::Code(code) => code.selected_text(),
+            Content::Pages(pages) => pages.selected_text().map(Cow::Owned),
+            _ => None,
+        }
     }
 
     fn scrollable(&self, _cx: &View<'_, A>) -> bool {
         match &self.content {
             Content::Code(code) => code.rows().is_long(),
             Content::Prose(prose) => prose.rows().is_long(),
+            Content::Pages(pages) => pages.rows().is_long(),
             _ => false,
         }
     }
@@ -1000,12 +1139,17 @@ where
                 if std::mem::take(&mut self.hurried) && self.is_shown() && !self.busy {
                     self.decode(cx);
                 }
-                self.prepare(cx);
+                self.make_ready(cx);
+            }
+            READING => {
+                self.waited();
+                self.need_words(cx);
             }
             RESIZED => {
                 self.refit = None;
                 // what is ready was made for another room
                 self.near.clear();
+                cx.ui.repaint();
                 if self.is_shown() && !self.busy {
                     self.decode(cx);
                 }
@@ -1018,7 +1162,7 @@ where
         if let Some(timer) = self.refit.take() {
             cx.ui.cancel(timer);
         }
-        if matches!(self.content, Content::Media(_)) {
+        if matches!(self.content, Content::Media(_) | Content::Pages(_)) {
             self.refit = Some(cx.ui.after(RESIZED, REFIT));
         }
     }
@@ -1028,12 +1172,21 @@ where
         let answer = match *said {
             Said::Job(turn, answer) if turn == self.turn => answer,
             Said::Job(..) => return,
-            Said::Found(turn, matches) => {
-                if let Content::Code(code) = &mut self.content
-                    && turn == self.search_turn
-                {
-                    self.searching = false;
-                    code.set_matches(matches);
+            Said::Found(turn, found) => {
+                if turn != self.search_turn {
+                    return;
+                }
+                self.searching = false;
+                match (&mut self.content, found) {
+                    (Content::Code(code), Found::Lines(found)) => code.set_matches(found),
+                    (Content::Pages(pages), Found::Words(found)) => pages.set_found(found),
+                    _ => {}
+                }
+                return;
+            }
+            Said::Read(part, read) => {
+                if part == self.part {
+                    self.was_read(cx, read);
                 }
                 return;
             }
@@ -1048,7 +1201,7 @@ where
                     // it can't be read, and is not to be tried for ever
                     None => self.likely.retain(|likely| *likely != path),
                 }
-                return self.prepare(cx);
+                return self.make_ready(cx);
             }
         };
         self.busy = false;
@@ -1084,7 +1237,7 @@ where
         if self.stale && !self.busy {
             self.look_again(cx);
         }
-        self.prepare(cx);
+        self.make_ready(cx);
     }
 }
 

@@ -4,12 +4,15 @@ use std::fs::{self, File};
 use std::io::Read;
 use std::path::Path;
 use std::sync::Arc;
+use std::thread;
 
 use qxtui::core::Cancel;
 use qxtui::text::markdown::Document;
 use qxtui::text::syntax::Language;
 
+use super::contents::Contents;
 use super::kind::{self, Format, HEAD, Kind};
+use super::pdf::{self, Paper};
 use super::prose;
 use super::text::{MOST, Text};
 use super::thumbs::{Edge, Thumb, Thumbs};
@@ -37,10 +40,21 @@ pub enum Body {
         format: Format,
         small: Option<Thumb>,
     },
+    Paper {
+        paper: Paper,
+        contents: Option<Contents>,
+        /// The small picture there is of its first page already.
+        small: Option<Thumb>,
+    },
     Nothing(&'static str),
 }
 
-pub fn look(path: &Path, types: &Types, thumbs: &Thumbs) -> Result<Looked, Failed> {
+pub fn look(
+    path: &Path,
+    types: &Types,
+    thumbs: &Thumbs,
+    cancel: &Cancel,
+) -> Result<Looked, Failed> {
     let about = fs::metadata(path)?;
     let mime = types(path);
     let mut facts = Facts {
@@ -79,14 +93,29 @@ pub fn look(path: &Path, types: &Types, thumbs: &Thumbs) -> Result<Looked, Faile
             }
         }
         Kind::Picture(format) | Kind::Video(format) | Kind::Sound(format) => {
-            let small = [Edge::Large, Edge::Normal].into_iter();
-            Body::Media { format, small: small.filter_map(|e| thumbs.cached(path, e)).next() }
+            Body::Media { format, small: small(path, thumbs) }
         }
-        Kind::Pdf | Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => {
+        Kind::Pdf => {
+            let (paper, chapters) = thread::scope(|scope| {
+                let chapters = scope.spawn(|| pdf::contents(path, cancel));
+                (pdf::read(path, cancel), chapters.join())
+            });
+            let paper = paper?;
+            facts.content = vec![counted(paper.pages.len(), "page")];
+            facts.content.extend(paper.title.clone());
+            // without its chapters it is as good to read
+            let chapters = chapters.ok().and_then(Result::ok).unwrap_or_default();
+            Body::Paper { paper, contents: Contents::new(chapters), small: small(path, thumbs) }
+        }
+        Kind::Epub | Kind::Archive | Kind::Font | Kind::Binary => {
             Body::Nothing("No preview for this kind of file")
         }
     };
     Ok(Looked { facts, body })
+}
+
+fn small(path: &Path, thumbs: &Thumbs) -> Option<Thumb> {
+    [Edge::Large, Edge::Normal].into_iter().find_map(|edge| thumbs.cached(path, edge))
 }
 
 /// All of a long text, or as much of it as is ever shown, and what to say of it.
@@ -106,12 +135,13 @@ pub fn rest(path: &Path, cancel: &Cancel) -> Result<(Text, Vec<String>), Failed>
 }
 
 fn said(text: &Text, whole: bool) -> Vec<String> {
-    let lines = match text.len() {
-        1 => "1 line".to_owned(),
-        many => format!("{many} lines"),
-    };
+    let lines = counted(text.len(), "line");
     let first = if whole { lines } else { format!("the first {lines}") };
     std::iter::once(first).chain(text.encoding.map(str::to_owned)).collect()
+}
+
+fn counted(number: usize, what: &str) -> String {
+    format!("{number} {what}{}", if number == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]
@@ -129,8 +159,8 @@ mod tests {
 
     fn looked(path: &Path, mime: &'static str) -> Looked {
         let cache = path.parent().unwrap().join("cache");
-        look(path, &(Arc::new(move |_: &Path| mime.to_owned()) as Types), &Thumbs::new(&cache))
-            .unwrap()
+        let types: Types = Arc::new(move |_: &Path| mime.to_owned());
+        look(path, &types, &Thumbs::new(&cache), &Cancel::default()).unwrap()
     }
 
     #[test]

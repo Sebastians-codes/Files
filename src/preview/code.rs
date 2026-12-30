@@ -423,7 +423,7 @@ pub fn find(text: &Text, what: &str, most: usize, stop: impl Fn() -> bool) -> Ve
     out
 }
 
-fn find_in(line: &str, what: &str, exact: bool) -> Option<Range<usize>> {
+pub(super) fn find_in(line: &str, what: &str, exact: bool) -> Option<Range<usize>> {
     if exact {
         return line.find(what).map(|at| at..at + what.len());
     }
