@@ -127,11 +127,13 @@ pub struct Pane {
     /// The scrollbar's thumb is held.
     grab: Option<Grab>,
     width: i32,
+    /// The tab, width and height it was last laid out in, and whether the cursor showed.
+    laid: Option<(usize, i32, i32, bool)>,
 }
 
 impl Pane {
     pub fn on(right: bool) -> Pane {
-        Pane { right, hover: None, grab: None, width: 0 }
+        Pane { right, hover: None, grab: None, width: 0, laid: None }
     }
 
     fn scroll_to(app: &mut Files, flow: &Flow, height: i32, offset: i32) {
@@ -223,12 +225,20 @@ impl Pane {
             return;
         }
         cx.app.tab_mut().across = flow.shape.across as isize;
+        let tab = cx.app.current;
+        // a line dragged or a smaller window takes no row from sight that was in it
+        let squeezed = self
+            .laid
+            .is_some_and(|(was, w, h, seen)| seen && was == tab && (w, h) != (rect.w, rect.h));
         let listing = cx.app.listing_mut();
         let mut offset = listing.offset;
-        if std::mem::take(&mut listing.reveal) {
+        if std::mem::take(&mut listing.reveal) || squeezed {
             offset = flow.reveal(offset, listing.cursor, rect.h);
         }
         Pane::scroll_to(cx.app, &flow, rect.h, offset);
+        let listing = cx.app.listing();
+        let seen = flow.sees(listing.offset, listing.cursor, rect.h);
+        self.laid = Some((tab, rect.w, rect.h, seen));
         let shown = flow.shown(cx.app.listing().offset, rect.h);
         if cx.app.tab().find.is_none() {
             cx.app.tab().folder.in_view(shown.clone());

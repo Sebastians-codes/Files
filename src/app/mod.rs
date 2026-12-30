@@ -2457,6 +2457,33 @@ mod tests {
         }
     }
 
+    #[test]
+    fn a_smaller_window_keeps_the_chosen_row_in_sight() {
+        let (mut ui, mut app, home) = window("app-squeezed");
+        for n in 0..60 {
+            std::fs::write(home.join(format!("file{n:02}")), "y").unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 62);
+        let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+        for mode in ["details", "grid"] {
+            app.set(&mut ui, view, mode);
+            ui.resize(100, 40);
+            frames(&mut ui, &mut app);
+            key(&mut ui, &mut app, Key::Home);
+            for _ in 0..3 {
+                key(&mut ui, &mut app, Key::Down);
+            }
+            frames(&mut ui, &mut app);
+            let entry = app.listing().entry(app.listing().cursor).unwrap();
+            let name = entry.name.to_str().unwrap().to_owned();
+            let shows = |ui: &Ui<Files>, h| (0..h).any(|y| ui.screen().row_text(y).contains(&name));
+            assert!(shows(&ui, 40), "{mode}: {name}");
+            ui.resize(100, 14);
+            frames(&mut ui, &mut app);
+            assert!(shows(&ui, 14), "{mode}: {name}");
+        }
+    }
+
     fn click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
         for kind in [MouseKind::Press, MouseKind::Release] {
             let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
