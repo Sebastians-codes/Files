@@ -260,7 +260,8 @@ fn row(
         let after = 5 + wrote + 2 + if entry.link { 2 } else { 0 };
         // where a name alone does not tell which of several it is
         let below = hit.folder_below(root);
-        if !below.as_os_str().is_empty() && c.name_end - after > 4 {
+        let worded = hit.lines.first().is_some_and(|line| line.number == 0);
+        if !worded && !below.as_os_str().is_empty() && c.name_end - after > 4 {
             let said = end_of(&below.to_string_lossy(), c.name_end - after);
             canvas.text(after, y, &said, quiet);
         }
@@ -341,7 +342,11 @@ fn mark(
 /// A matched line as it is shown: what stands before it, the line with no tabs, and where
 /// in it to start so that the first match is in sight.
 pub(crate) fn excerpt(line: &Line, count: usize) -> (String, String, usize) {
-    let mut head = format!("{}: ", line.number);
+    // line 0 is said of the file, and is none of its lines
+    let mut head = match line.number {
+        0 => String::new(),
+        number => format!("{number}: "),
+    };
     if count > 1 {
         head = format!("{count} lines · {head}");
     }
