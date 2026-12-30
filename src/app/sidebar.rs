@@ -3,7 +3,7 @@
 use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
-use qxtui::core::{Cx, Flags, View, Widget};
+use qxtui::core::{Cx, Drag, DropEffect, Flags, View, Widget};
 use qxtui::render::width;
 use qxtui::terminal::{MouseEvent, MouseKind};
 
@@ -29,6 +29,8 @@ pub enum Item {
 #[derive(Default)]
 pub struct Sidebar {
     hover: Option<usize>,
+    /// The place that what is dragged over the window would go into.
+    over: Option<usize>,
 }
 
 impl Widget<Files> for Sidebar {
@@ -51,7 +53,7 @@ impl Widget<Files> for Sidebar {
                 }
                 Item::Place { name, path, sign, letter, tint, full } => {
                     let current = *path == cx.app.tab().folder.path();
-                    let hover = cx.hovered() && self.hover == Some(at);
+                    let hover = self.over == Some(at) || cx.hovered() && self.hover == Some(at);
                     let (fg, lit) = row_colors(canvas, current);
                     let bg = if current || hover { lit } else { theme.panel_bg };
                     let band = Rect::new(0, y, width, 1);
@@ -123,6 +125,40 @@ impl Widget<Files> for Sidebar {
                 cx.app.open(&mut cx.ui, path);
             }
             cx.app.changed(&mut cx.ui);
+        }
+    }
+
+    fn drag_over(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &mut Drag,
+        at: qxtui::Point,
+    ) -> DropEffect {
+        let over = item_at(&cx.app.places, at.y);
+        let effect = over.map_or(DropEffect::None, |_| cx.app.drop_effect(drag));
+        let over = over.filter(|_| effect != DropEffect::None);
+        if std::mem::replace(&mut self.over, over) != over {
+            cx.ui.repaint();
+        }
+        effect
+    }
+
+    fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
+        self.over = None;
+        cx.ui.repaint();
+    }
+
+    fn dropped(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &Drag,
+        at: qxtui::Point,
+        _effect: DropEffect,
+    ) {
+        let Some(at) = item_at(&cx.app.places, at.y) else { return };
+        if let Item::Place { path, .. } = &cx.app.places[at] {
+            let path = path.clone();
+            cx.app.take_drop(&mut cx.ui, drag, path);
         }
     }
 

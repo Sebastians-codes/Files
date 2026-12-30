@@ -9,9 +9,11 @@ mod grid;
 
 pub use grid::STEPS;
 
+use std::path::PathBuf;
+
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, PartState};
-use qxtui::core::{Cx, Flags, View, Widget};
+use qxtui::core::{Cx, Drag, DropEffect, Flags, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
@@ -77,9 +79,18 @@ fn cut(app: &Files, entry: &Entry<'_>) -> bool {
     shown.is_some_and(|shown| app.is_cut(&shown.path_of(entry)))
 }
 
+/// The folder among the entries at `at`, and its row.
+fn folder_under(app: &Files, width: i32, at: qxtui::Point) -> Option<(usize, PathBuf)> {
+    let at = Pane::index(app, width, at.x, at.y)?;
+    let entry = app.listing().entry(at).filter(Entry::is_folder)?;
+    Some((at, app.listing().shown.as_ref()?.path_of(&entry)))
+}
+
 #[derive(Default)]
 pub struct Pane {
     hover: Option<usize>,
+    /// The folder that what is dragged over the window would go into.
+    over: Option<usize>,
     /// The scrollbar's thumb is held.
     grab: Option<Grab>,
     width: i32,
@@ -174,7 +185,7 @@ impl Widget<Files> for Pane {
         let height = (canvas.height() - head).max(0);
         canvas.scrolls(Rect::new(0, head, canvas.width() - 1, height), flow.scrolled(view.offset));
         let shown = flow.shown(view.offset, canvas.height());
-        let hover = self.hover.filter(|_| cx.hovered());
+        let hover = self.over.or_else(|| self.hover.filter(|_| cx.hovered()));
         match mode {
             Mode::Details => details::paint(cx, canvas, &flow, shown, hover),
             Mode::Grid(size) => grid::paint(cx, canvas, size, &flow, shown, hover),
@@ -251,6 +262,39 @@ impl Widget<Files> for Pane {
 
     fn click_element(&self, cx: &View<'_, Files>, at: qxtui::Point) -> u64 {
         Pane::index(cx.app, self.width, at.x, at.y).map_or(u64::MAX, |at| at as u64)
+    }
+
+    fn drag_over(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &mut Drag,
+        at: qxtui::Point,
+    ) -> DropEffect {
+        let effect = cx.app.drop_effect(drag);
+        let over = folder_under(cx.app, self.width, at).filter(|_| effect != DropEffect::None);
+        if std::mem::replace(&mut self.over, over.map(|(at, _)| at)) != self.over {
+            cx.ui.repaint();
+        }
+        effect
+    }
+
+    fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
+        self.over = None;
+        cx.ui.repaint();
+    }
+
+    fn dropped(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &Drag,
+        at: qxtui::Point,
+        _effect: DropEffect,
+    ) {
+        let into = match folder_under(cx.app, self.width, at) {
+            Some((_, folder)) => folder,
+            None => cx.app.tab().folder.path().to_owned(),
+        };
+        cx.app.take_drop(&mut cx.ui, drag, into);
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {

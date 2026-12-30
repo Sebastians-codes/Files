@@ -2,6 +2,7 @@
 
 mod actions;
 mod disk;
+mod drop;
 mod find;
 mod folder_art;
 mod format;
@@ -1418,6 +1419,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     if let Some(problem) = loaded.problems.first() {
         ui.toast(format!("Settings: {problem}"));
     }
+    ui.accept_drops(true);
     let page = ui.root(Container::column());
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
@@ -1663,6 +1665,8 @@ mod tests {
 
     use super::*;
     use crate::settings::GridSize;
+    use qxtui::Size;
+    use qxtui::terminal::{HeadlessTerminal, Terminal, Waker};
 
     /// The window on a home of the test's own, with no terminal.
     fn window(test: &str) -> (Ui<Files>, Files, PathBuf) {
@@ -1754,6 +1758,80 @@ mod tests {
                 && app.listing().targets() == [home.join("box/deep/needle2.txt")]
         });
         assert_eq!(app.tab().folder.path(), home.join("box/deep"));
+    }
+
+    /// A test terminal that shares this machine's files, as the user's own does.
+    struct Local(HeadlessTerminal);
+
+    impl Terminal for Local {
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn size(&self) -> Size {
+            self.0.size()
+        }
+        fn enter(&mut self) -> io::Result<()> {
+            self.0.enter()
+        }
+        fn exit(&mut self, keep_screen: bool) -> io::Result<()> {
+            self.0.exit(keep_screen)
+        }
+        fn writer(&self) -> Box<dyn io::Write + Send> {
+            self.0.writer()
+        }
+        fn read(&mut self, into: &mut [u8]) -> usize {
+            self.0.read(into)
+        }
+        fn wait(&mut self, limit: Option<Duration>) {
+            self.0.wait(limit);
+        }
+        fn waker(&self) -> Waker {
+            self.0.waker()
+        }
+        fn take_resize(&mut self) -> bool {
+            self.0.take_resize()
+        }
+        fn resize_pending(&self) -> bool {
+            self.0.resize_pending()
+        }
+    }
+
+    #[test]
+    fn files_dropped_on_a_folder_a_place_or_the_view_are_copied_there() {
+        let (mut ui, mut app, home) = window("app-drop");
+        let from = home.parent().unwrap().join("from");
+        std::fs::create_dir_all(&from).unwrap();
+        for name in ["a b", "c"] {
+            std::fs::write(from.join(name), name).unwrap();
+        }
+        let terminal = HeadlessTerminal::new(Size::new(100, 30)).unwrap();
+        let input = terminal.handle();
+        ui.connect(Local(terminal)).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        // a terminal without the drag protocol pastes what is dropped, under the pointer
+        let drop_on = |ui: &mut Ui<Files>, app: &mut Files, row: &str, path: &Path| {
+            ui.turn(app);
+            let screen: Vec<String> = (0..30).map(|y| ui.screen().row_text(y)).collect();
+            let y = screen.iter().position(|line| line.contains(row)).unwrap();
+            let x = screen[y].find(row).map(|at| screen[y][..at].chars().count()).unwrap();
+            input.input(format!("\x1b[<35;{};{}M", x + 1, y + 1).as_bytes());
+            input.input(format!("\x1b[200~'{}'\x1b[201~", path.display()).as_bytes());
+            ui.turn(app);
+        };
+        drop_on(&mut ui, &mut app, "box", &from.join("a b"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/a b").exists());
+        drop_on(&mut ui, &mut app, "note", &from.join("c"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+        // copied, never moved
+        assert!(from.join("a b").exists() && from.join("c").exists());
+        assert!(!home.join("a b").exists());
+
+        app.settings.ask_trash = false;
+        std::fs::write(from.join("d"), "d").unwrap();
+        drop_on(&mut ui, &mut app, "Trash", &from.join("d"));
+        let trashed = home.parent().unwrap().join("data/Trash/files/d");
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && trashed.exists());
+        assert!(!from.join("d").exists());
     }
 
     #[test]
