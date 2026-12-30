@@ -3238,6 +3238,9 @@ mod tests {
         let note = at(&mut ui, &mut app, "note");
         mouse(&mut ui, &mut app, MouseKind::Press, note, false);
         assert_eq!(app.listing().targets().len(), 3);
+        // a hand that shook without leaving the cell drags nothing
+        mouse(&mut ui, &mut app, MouseKind::Motion, note, false);
+        assert!(ui.drag().is_none());
         mouse(&mut ui, &mut app, MouseKind::Release, note, false);
         assert_eq!(app.listing().targets().len(), 1);
     }
