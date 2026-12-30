@@ -26,6 +26,7 @@ use qxtui::Point;
 use qxtui::core::canvas::Sign;
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Sender, Styled, Ui};
+use qxtui::layout::Direction;
 use qxtui::terminal::{Key, KeyEvent, PosixTerminal};
 use qxtui::widgets::{Container, Label, Modal, Prompt, PromptEvent, Split, TabStrip, TabsEvent};
 
@@ -42,13 +43,17 @@ use thumbs::Pictures;
 use views::{Mode, Pane};
 
 const SIDEBAR: i32 = 24;
+/// The most a preview takes beside the folder, in cells, and under it, in rows.
 const PREVIEW: i32 = 38;
+const BELOW: i32 = 16;
 
 /// The widgets that show or hide.
 #[derive(Clone, Copy)]
 struct Panes {
     split: Id<Split>,
     folder: Id<Pane>,
+    /// Holds the folder and the preview beside or under it.
+    content: Id<Container>,
     /// The preview beside the folder, and the one that takes the whole window.
     side: Id<Preview>,
     big: Id<Preview>,
@@ -184,6 +189,8 @@ pub struct Files {
     across: isize,
     folders: Folders,
     saver: Saver,
+    /// Where the preview goes when it shows: beside the folder or under it.
+    beside: settings::Preview,
     /// The settings and folder views as this window last had them written or read.
     written: (Settings, Folders),
     /// The folder's width as last drawn.
@@ -581,8 +588,7 @@ impl Files {
     fn toggle_side(&mut self, ui: &mut Ui<Self>) {
         let side = !self.shows.side;
         self.set_shows(ui, Shows { side, ..self.shows });
-        self.settings.preview =
-            if side { settings::Preview::Right } else { settings::Preview::Off };
+        self.settings.preview = if side { self.beside } else { settings::Preview::Off };
         self.save();
     }
 
@@ -985,6 +991,20 @@ fn types(dirs: &desktop::Dirs) -> Types {
 }
 
 /// The window on `home`, without a terminal yet.
+/// Puts the preview under the folder or beside it. They get half each, so that a small window
+/// keeps its names; a large one gives the folder the rest.
+fn place_preview(ui: &mut Ui<Files>, panes: Panes, at: settings::Preview) {
+    let below = at == settings::Preview::Below;
+    if let Some(style) = ui.style_mut(panes.content) {
+        style.direction = if below { Direction::Column } else { Direction::Row };
+    }
+    if let Some(style) = ui.style_mut(panes.side) {
+        style.grow = 1.0;
+        (style.max_width, style.max_height) =
+            if below { (None, Some(BELOW)) } else { (Some(PREVIEW), None) };
+    }
+}
+
 fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let loaded = Settings::load(&env.settings);
     let said = loaded.settings;
@@ -1009,15 +1029,11 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let folder = ui.add(content, Pane::default());
     let side = ui.add(content, preview());
     let big = ui.add(page, preview());
-    let panes = Panes { split, folder, side, big };
+    let panes = Panes { split, content, folder, side, big };
     for id in [folder.raw(), big.raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.grow = 1.0;
         }
-    }
-    // half each, so that a narrow window keeps its names; a wide one gives the folder the rest
-    if let Some(style) = ui.style_mut(side) {
-        (style.grow, style.max_width) = (1.0, Some(PREVIEW));
     }
     for id in [folder.raw(), side.raw()] {
         if let Some(style) = ui.style_mut(id) {
@@ -1031,6 +1047,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         ui.set_collapsed(id, true);
     }
     let shows = Shows { side: said.preview != settings::Preview::Off, ..Shows::default() };
+    place_preview(ui, panes, said.preview);
     ui.set_collapsed(side, !shows.side);
     let pictures = Pictures::default();
     let sender = ui.sender();
@@ -1049,6 +1066,10 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         drives: Vec::new(),
         cut_off: Vec::new(),
         saver: Saver::start(env.settings.clone(), ui.sender()),
+        beside: match said.preview {
+            settings::Preview::Off => settings::Preview::Right,
+            at => at,
+        },
         folders: Folders::load(&env.settings),
         written: (said.clone(), Folders::load(&env.settings)),
         env,
@@ -1387,6 +1408,22 @@ mod tests {
             assert!(app.shows.big);
             key(&mut ui, &mut app, Key::Space);
             assert!(!app.shows.big && !app.shows.side);
+        }
+    }
+
+    #[test]
+    fn the_preview_goes_below_and_comes_back_there() {
+        let (mut ui, mut app, _) = window("app-below");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let at = settings::OPTIONS.iter().position(|option| option.name == "preview").unwrap();
+        app.set(&mut ui, at, "below");
+        for _ in 0..2 {
+            ui.frame(&mut app, &mut Vec::new());
+            let (folder, side) = (ui.rect(app.panes.folder), ui.rect(app.panes.side));
+            assert!(side.y >= folder.y + folder.h && side.w == folder.w, "{folder:?} {side:?}");
+            press(&mut ui, &mut app, 'i', false);
+            ui.frame(&mut app, &mut Vec::new());
+            press(&mut ui, &mut app, 'i', false);
         }
     }
 

@@ -4,7 +4,7 @@
 use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
-use super::{Files, Msg, Shows, format};
+use super::{Files, Msg, Shows, format, place_preview};
 use crate::settings::{OPTIONS, Preview, Values};
 
 /// Options that do nothing yet: each comes back with what it does.
@@ -26,13 +26,8 @@ const NOT_YET: &[&str] = &[
 ];
 
 /// Choices of the others that do nothing yet.
-const NOT_YET_CHOICES: &[(&str, &str)] = &[
-    ("view", "compact"),
-    ("view", "gallery"),
-    ("view", "columns"),
-    ("view", "tree"),
-    ("preview", "below"),
-];
+const NOT_YET_CHOICES: &[(&str, &str)] =
+    &[("view", "compact"), ("view", "gallery"), ("view", "columns"), ("view", "tree")];
 
 fn value(app: &Files, at: usize) -> String {
     (OPTIONS[at].get)(&app.settings)
@@ -112,6 +107,10 @@ impl Files {
         self.look_again();
         if before.preview != now.preview {
             let side = now.preview != Preview::Off;
+            if side {
+                self.beside = now.preview;
+                place_preview(ui, self.panes, now.preview);
+            }
             self.set_shows(ui, Shows { side, ..self.shows });
         }
         self.save();
