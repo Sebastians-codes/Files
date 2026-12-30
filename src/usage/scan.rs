@@ -2,7 +2,7 @@
 
 use std::collections::HashMap;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::read::{At, Count, Counted, FolderState};
@@ -70,6 +70,26 @@ impl Scan {
         let mut piece = self.build(&look, at, LEVELS, total / 180, &mut known);
         piece.key = keys.last().copied().unwrap_or(0);
         Some(piece)
+    }
+
+    /// The way the view takes from the root to the folder at `path`. None where this count has
+    /// not got it: outside, not found yet, or on another drive.
+    pub fn way(&self, path: &Path) -> Option<Vec<(u64, String)>> {
+        let below = path.strip_prefix(self.count.root()).ok()?;
+        let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
+        let look = self.count.look();
+        let mut at = self.count.root().to_path_buf();
+        let mut way = Vec::new();
+        for part in below.components() {
+            at.push(part);
+            let found = look.find(&at)?;
+            let folder = look.folder(found);
+            if matches!(folder.state, FolderState::Gone | FolderState::Mount) {
+                return None;
+            }
+            way.push((known.folder(found), folder.name.to_string_lossy().into_owned()));
+        }
+        Some(way)
     }
 
     /// Where the piece of the last of `keys` is on the disk.
@@ -179,7 +199,6 @@ enum Child<'a> {
 mod tests {
     use std::fs;
     use std::os::unix::fs::MetadataExt;
-    use std::path::Path;
     use std::sync::mpsc;
     use std::time::Duration;
 

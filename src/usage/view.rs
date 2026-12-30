@@ -274,6 +274,45 @@ impl UsageView {
         keys
     }
 
+    /// The keys on the way from the root to the folder in the middle.
+    pub fn way(&self) -> Vec<u64> {
+        self.way.iter().map(|(key, _)| *key).collect()
+    }
+
+    /// Shows the folder at the end of `way`, each step's key and name; a glide leads to one a
+    /// step away. Nothing is said of it: whoever asked knows.
+    pub fn go(&mut self, way: Vec<(u64, String)>) {
+        let keys: Vec<u64> = way.iter().map(|(key, _)| *key).collect();
+        let now = self.way();
+        if keys == now {
+            return;
+        }
+        if keys.len() + 1 == now.len() && now.starts_with(&keys) {
+            self.leave();
+            return;
+        }
+        if keys.len() == now.len() + 1 && keys.starts_with(&now) {
+            let below = self.middle.below.iter().position(|p| p.folder && p.key == keys[now.len()]);
+            if let Some(n) = below {
+                self.enter(&[n as u32]);
+                return;
+            }
+        }
+        if let Some(middle) = (self.source)(&keys) {
+            self.way = way;
+            self.start_over();
+            self.show(middle, None);
+        }
+    }
+
+    /// The keys of the piece that stands out, the one a key would act on. None for the rows
+    /// that stand for several.
+    pub fn on(&self) -> Option<Vec<u64>> {
+        let lit = self.lit();
+        let one = self.middle.get(&lit).is_some_and(|p| p.smaller == 0);
+        (!lit.is_empty() && one).then(|| self.keys(&lit))
+    }
+
     /// Looks at the piece `path` leads to from the folder in the middle, if it has pieces.
     fn enter(&mut self, path: &[u32]) -> Option<UsageEvent> {
         if path == [MORE] {
@@ -446,7 +485,9 @@ impl UsageView {
     /// Moves the keys' place `by` pieces along those beside it.
     fn step(&mut self, by: isize) {
         let Some(mut path) = self.chosen.take() else {
-            self.chosen = self.rows.first().map(|&n| vec![n]);
+            // End asks for the last, every other key starts at the first
+            let row = if by == isize::MAX { self.rows.last() } else { self.rows.first() };
+            self.chosen = row.map(|&n| vec![n]);
             return;
         };
         let last = path.len() - 1;
@@ -879,7 +920,11 @@ impl<A: App> Widget<A> for UsageView {
                         let share = share_text(a.size as f64 / total);
                         lines.push((middle::SHARE, share, plain(text)));
                         let row = middle::FILES + middle::SETTLE;
-                        lines.push((row, files_text(a.files), plain(dim)));
+                        let files = files_text(a.files);
+                        // a long count stays whole without its word
+                        let fits = columns(&files) <= room(row);
+                        let files = if fits { files } else { count_text(a.files) };
+                        lines.push((row, files, plain(dim)));
                     }
                     None => {
                         let (name, bytes) =
@@ -995,7 +1040,11 @@ impl<A: App> Widget<A> for UsageView {
                 }
                 None => {
                     let (count, size, _) = self.folded();
-                    (format!("{} more, each under 0.1 %", count_text(count as u64)), size, dull)
+                    let more = format!("{} more", count_text(count as u64));
+                    let said = format!("{more}, each under 0.1 %");
+                    // whole or not at all, never cut
+                    let fits = columns(&said) <= name_wide + bar_wide;
+                    (if fits { said } else { more }, size, dull)
                 }
             };
             canvas.text(list.x, y, "▌", on(hue, false));
@@ -1097,6 +1146,8 @@ impl<A: App> Widget<A> for UsageView {
                 self.chosen.as_mut().and_then(Vec::pop);
                 None
             }
+            // at the top the app has somewhere to go out to
+            Key::Left | Key::Backspace if self.way.is_empty() => return false,
             Key::Left | Key::Backspace => self.leave(),
             Key::Char if key.ch == 't' && self.pictures => {
                 self.switch();
