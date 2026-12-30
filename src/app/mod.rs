@@ -3421,6 +3421,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn nothing_is_dragged_out_of_a_drives_trash() {
+        let (mut ui, mut app, home) = carrying("app-carry-drive-trash");
+        let uid = rustix::process::getuid().as_raw();
+        let files = home.join(format!(".Trash-{uid}/files"));
+        std::fs::create_dir_all(files.join("kept")).unwrap();
+        std::fs::write(files.join("thrown"), "x").unwrap();
+        app.open(&mut ui, files.clone());
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        let onto = at(&mut ui, &mut app, "kept");
+        carry(&mut ui, &mut app, "thrown", onto, false);
+        assert!(ui.drag().is_none());
+        mouse(&mut ui, &mut app, MouseKind::Release, onto, false);
+        assert!(files.join("thrown").exists() && app.jobs.is_empty());
+    }
+
+    #[test]
     fn a_drag_dropped_on_a_tab_goes_into_its_folder_and_resting_shows_it() {
         let (mut ui, mut app, home) = carrying("app-carry-tab");
         press(&mut ui, &mut app, 't', true);

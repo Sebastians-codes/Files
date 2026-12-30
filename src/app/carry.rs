@@ -11,7 +11,7 @@ use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
 use super::{Files, Msg, peek};
-use crate::ops::Op;
+use crate::ops::{Op, in_drive_trash};
 use crate::settings::Drag as Rule;
 
 /// How long a drag rests on a folder before it is opened.
@@ -97,7 +97,7 @@ impl Press {
 
 impl Files {
     pub fn is_trash(&self, path: &Path) -> bool {
-        path.starts_with(self.env.ops.data.join("Trash"))
+        path.starts_with(self.env.ops.data.join("Trash")) || in_drive_trash(path)
     }
 
     /// A press on the entry `at` of the pane in use. `None`: it is no beginning of a drag,
