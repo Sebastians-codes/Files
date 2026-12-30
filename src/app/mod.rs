@@ -6,6 +6,7 @@ mod folder_art;
 mod format;
 mod jobs;
 mod kind;
+mod lanes;
 mod model;
 mod open;
 mod paint;
@@ -779,7 +780,7 @@ impl Files {
         look: peek::Look,
         image: folder_art::Image,
     ) {
-        if let Some(held) = self.peeks.held.get_mut(path) {
+        if let Some(held) = self.peeks.with_photos(path) {
             let still = Still::pixels(look.size, Format::Rgba, image.rgba);
             held.made = Some((look, ui.picture(still)));
         }
@@ -1274,8 +1275,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     let db = MimeDb::default();
     let by_name = types_by_name(&env.desktop, &db);
     let types = types(&env.desktop, &db);
+    let thumbs = Thumbs::new(&env.cache);
     let preview = || {
-        let mut preview = Preview::new(Arc::clone(&types), Thumbs::new(&env.cache));
+        let mut preview = Preview::new(Arc::clone(&types), thumbs.clone());
         preview.detail = Some(detail);
         preview
     };
@@ -1305,10 +1307,10 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
     ui.set_collapsed(side, !shows.side);
     let pictures = Pictures::default();
     let sender = ui.sender();
-    pictures.start(&env.cache, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
+    pictures.start(&thumbs, &types, move |of, thumb| sender.post(Msg::Thumb(of, thumb)));
     let peeks = Peeks::default();
     let sender = ui.sender();
-    peeks.start(&env.cache, &by_name, move |news| {
+    peeks.start(&thumbs, &by_name, move |news| {
         sender.post(match news {
             News::Found(of, found) => Msg::Peek(of, found),
             News::Stirred(path) => Msg::Stir(path),
