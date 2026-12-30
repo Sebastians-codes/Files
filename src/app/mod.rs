@@ -2238,6 +2238,22 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_pasted_path_with_the_pointer_on_a_tab_goes_to_the_folder_shown() {
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-tab");
+        press(&mut ui, &mut app, 't', true);
+        until(&mut ui, &mut app, |app| app.tabs.len() == 2);
+        app.open(&mut ui, home.join("box"));
+        until(&mut ui, &mut app, |app| app.listing().len() == 0);
+        app.go_to_tab(0);
+        app.titles(&mut ui);
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        assert_eq!(cell_of(&mut ui, &mut app, "box").1, 0, "the tab is what the pointer is on");
+        paste_on(&mut ui, &mut app, &input, "box", &from.join("c"));
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
+        assert!(!home.join("box/c").exists());
+    }
+
+    #[test]
     fn a_pasted_path_is_trashed_from_the_open_trash_only_after_a_question() {
         let (mut ui, mut app, home, from, input) = dropping("app-paste-trash");
         let trash = home.parent().unwrap().join("data/Trash/files");
