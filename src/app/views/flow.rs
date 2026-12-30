@@ -1,0 +1,336 @@
+//! Where the entries of a view lie: in lines of `across`, each section on lines of its own
+//! under a heading. The scrolling counts lines, a heading being one.
+
+use std::ops::Range;
+
+use qxtui::widgets::vscroll::Scroll;
+use qxtui::{Rect, Size};
+
+#[derive(Clone, Copy)]
+struct Section {
+    /// Its first entry.
+    start: usize,
+    /// The line of its heading, or of its first entries when it has none.
+    line: usize,
+    /// The row its first line begins on, from the top of the first.
+    top: i32,
+}
+
+/// What stands on a line.
+#[derive(Debug, PartialEq, Eq)]
+pub enum Line {
+    /// The heading of the section with this number.
+    Head(usize),
+    Entries(Range<usize>),
+}
+
+/// Which entries stand on which line.
+pub struct Lines {
+    /// Never empty.
+    sections: Vec<Section>,
+    headed: bool,
+    len: usize,
+    across: usize,
+    /// Rows of a heading and of a line of entries.
+    high: (i32, i32),
+}
+
+impl Lines {
+    /// `starts`: the first entry of each section, none where there are no headings.
+    pub fn new(starts: impl IntoIterator<Item = usize>, len: usize, across: usize) -> Lines {
+        Lines::sized(starts, len, across, (1, 1))
+    }
+
+    fn sized(
+        starts: impl IntoIterator<Item = usize>,
+        len: usize,
+        across: usize,
+        high: (i32, i32),
+    ) -> Lines {
+        let mut starts: Vec<usize> = starts.into_iter().filter(|&start| start < len).collect();
+        let headed = !starts.is_empty();
+        if !headed {
+            starts.push(0);
+        }
+        let (mut line, mut top) = (0, 0);
+        let ends = starts.iter().skip(1).copied().chain([len]);
+        let sections = (starts.iter().copied().zip(ends))
+            .map(|(start, end)| {
+                let section = Section { start, line, top };
+                let rows = (end - start).div_ceil(across);
+                line += usize::from(headed) + rows;
+                top += i32::from(headed) * high.0 + rows as i32 * high.1;
+                section
+            })
+            .collect();
+        Lines { sections, headed, len, across, high }
+    }
+
+    fn end(&self, section: usize) -> usize {
+        self.sections.get(section + 1).map_or(self.len, |next| next.start)
+    }
+
+    /// How many lines there are.
+    pub fn count(&self) -> usize {
+        let last = self.sections.len() - 1;
+        let rows = (self.end(last) - self.sections[last].start).div_ceil(self.across);
+        self.sections[last].line + usize::from(self.headed) + rows
+    }
+
+    fn section_of_line(&self, line: usize) -> usize {
+        self.sections.partition_point(|section| section.line <= line).saturating_sub(1)
+    }
+
+    /// The line the entry `at` stands on.
+    pub fn line_of(&self, at: usize) -> usize {
+        let index = self.sections.partition_point(|section| section.start <= at).saturating_sub(1);
+        let section = self.sections[index];
+        section.line + usize::from(self.headed) + (at - section.start) / self.across
+    }
+
+    pub fn line(&self, line: usize) -> Line {
+        let index = self.section_of_line(line);
+        let section = self.sections[index];
+        let Some(row) = (line - section.line).checked_sub(usize::from(self.headed)) else {
+            return Line::Head(index);
+        };
+        let start = section.start + row * self.across;
+        Line::Entries(start.min(self.len)..self.end(index).min(start + self.across))
+    }
+
+    /// The row `line` begins on; past the last line, the row behind it.
+    pub fn top(&self, line: usize) -> i32 {
+        let line = line.min(self.count());
+        let index = self.section_of_line(line);
+        let section = self.sections[index];
+        let past = (line - section.line) as i32;
+        match self.headed && past > 0 {
+            true => section.top + self.high.0 + (past - 1) * self.high.1,
+            false => section.top + past * self.high.1,
+        }
+    }
+
+    /// The line on the row `row`, which may be past the last.
+    pub fn line_at(&self, row: i32) -> usize {
+        let index = self.sections.partition_point(|section| section.top <= row).saturating_sub(1);
+        let section = self.sections[index];
+        let mut past = (row - section.top).max(0);
+        if self.headed {
+            if past < self.high.0 {
+                return section.line;
+            }
+            past -= self.high.0;
+        }
+        section.line + usize::from(self.headed) + (past / self.high.1) as usize
+    }
+
+    /// The entry a line above or below `at`, as near its column as that line allows. From
+    /// the first and the last line it is the first and the last entry.
+    pub fn beside(&self, at: usize, down: bool) -> usize {
+        let line = self.line_of(at);
+        let column = match self.line(line) {
+            Line::Entries(entries) => at - entries.start,
+            Line::Head(_) => 0,
+        };
+        let count = self.count();
+        let mut next = line;
+        loop {
+            next = match down {
+                true if next + 1 < count => next + 1,
+                false if next > 0 => next - 1,
+                true => return self.len.saturating_sub(1),
+                false => return 0,
+            };
+            if let Line::Entries(entries) = self.line(next) {
+                return (entries.start + column).min(entries.end - 1);
+            }
+        }
+    }
+}
+
+/// How large a view draws what it shows.
+#[derive(Clone, Copy)]
+pub struct Shape {
+    /// Rows above the entries that stay as they scroll.
+    pub head: i32,
+    pub left: i32,
+    pub pitch: Size,
+    /// The part of `pitch` between entries, where a click is on none.
+    pub gap: Size,
+    pub across: usize,
+    /// Rows of a section's heading.
+    pub heading: i32,
+}
+
+impl Shape {
+    pub fn lay(self, starts: impl IntoIterator<Item = usize>, len: usize) -> Flow {
+        let lines = Lines::sized(starts, len, self.across, (self.heading, self.pitch.h));
+        Flow { shape: self, lines }
+    }
+}
+
+/// Where a view's entries go.
+pub struct Flow {
+    pub shape: Shape,
+    pub lines: Lines,
+}
+
+impl Flow {
+    /// The row of the widget that `line` begins on, scrolled by `offset` lines.
+    pub fn y(&self, line: usize, offset: i32) -> i32 {
+        self.shape.head + self.lines.top(line) - self.scrolled(offset)
+    }
+
+    /// The row of all there is that is first to show.
+    pub fn scrolled(&self, offset: i32) -> i32 {
+        self.lines.top(usize::try_from(offset).unwrap_or(0))
+    }
+
+    /// The room of the entry `at`.
+    pub fn rect(&self, at: usize, offset: i32) -> Rect {
+        let line = self.lines.line_of(at);
+        let column = match self.lines.line(line) {
+            Line::Entries(entries) => (at - entries.start) as i32,
+            Line::Head(_) => 0,
+        };
+        let Shape { left, pitch, gap, .. } = self.shape;
+        let x = left + column * pitch.w;
+        Rect::new(x, self.y(line, offset), pitch.w - gap.w, pitch.h - gap.h)
+    }
+
+    /// The entry on the widget's cell (x, y).
+    pub fn at(&self, x: i32, y: i32, offset: i32) -> Option<usize> {
+        let Shape { head, left, pitch, gap, across, .. } = self.shape;
+        let (x, y) = (x - left, y - head);
+        if x < 0 || y < 0 {
+            return None;
+        }
+        let column = x / pitch.w;
+        if column >= across as i32 || x % pitch.w >= pitch.w - gap.w {
+            return None;
+        }
+        let row = y + self.scrolled(offset);
+        let line = self.lines.line_at(row);
+        if line >= self.lines.count() || (row - self.lines.top(line)) >= pitch.h - gap.h {
+            return None;
+        }
+        let Line::Entries(entries) = self.lines.line(line) else { return None };
+        let at = entries.start + column as usize;
+        (at < entries.end).then_some(at)
+    }
+
+    /// The scrolling, in lines.
+    pub fn scroll(&self, offset: i32, height: i32) -> Scroll {
+        let total = self.lines.count();
+        let room = height - self.shape.head;
+        // as many as show at the end, so that the end is as far as it goes
+        let visible = total - self.first_reaching(self.lines.top(total) - room);
+        let lines = |n: usize| i32::try_from(n).unwrap_or(i32::MAX);
+        Scroll { offset, visible: lines(visible).max(1), total: lines(total) }
+    }
+
+    /// The first line that begins on `row` or below it, or the count of them.
+    fn first_reaching(&self, row: i32) -> usize {
+        if row <= 0 {
+            return 0;
+        }
+        let line = self.lines.line_at(row);
+        (line + usize::from(self.lines.top(line) < row)).min(self.lines.count())
+    }
+
+    /// The scrolling that has all of the entry `at` in view, from `offset`.
+    pub fn reveal(&self, offset: i32, at: usize, height: i32) -> i32 {
+        let line = self.lines.line_of(at);
+        // a section's first entries bring its heading along
+        let from = match line.checked_sub(1).map(|above| self.lines.line(above)) {
+            Some(Line::Head(_)) => line - 1,
+            _ => line,
+        };
+        let room = height - self.shape.head;
+        let least = self.first_reaching(self.lines.top(line + 1) - room).min(line);
+        offset.min(from as i32).max(least as i32)
+    }
+
+    /// The lines that show, one cut off at the bottom among them.
+    pub fn showing(&self, offset: i32, height: i32) -> Range<usize> {
+        let first = usize::try_from(offset).unwrap_or(0).min(self.lines.count());
+        let room = height - self.shape.head;
+        let end = self.first_reaching(self.scrolled(offset) + room).min(self.lines.count());
+        first..end.max(first)
+    }
+
+    /// The entries that show.
+    pub fn shown(&self, offset: i32, height: i32) -> Range<usize> {
+        let mut entries =
+            self.showing(offset, height).filter_map(|line| match self.lines.line(line) {
+                Line::Entries(entries) => Some(entries),
+                Line::Head(_) => None,
+            });
+        let Some(first) = entries.next() else { return 0..0 };
+        let end = entries.next_back().map_or(first.end, |last| last.end);
+        first.start..end
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn grid() -> Flow {
+        let pitch = Size::new(10, 4);
+        let gap = Size::new(1, 1);
+        let shape = Shape { head: 0, left: 1, pitch, gap, across: 3, heading: 1 };
+        // two sections: five entries and two
+        shape.lay([0, 5], 7)
+    }
+
+    #[test]
+    fn each_section_has_its_own_lines_under_a_heading() {
+        let flow = grid();
+        let lines: Vec<Line> = (0..flow.lines.count()).map(|n| flow.lines.line(n)).collect();
+        use Line::{Entries, Head};
+        assert_eq!(lines, [Head(0), Entries(0..3), Entries(3..5), Head(1), Entries(5..7)]);
+        assert_eq!([0, 1, 2, 3, 4, 5].map(|n| flow.lines.top(n)), [0, 1, 5, 9, 10, 14]);
+        for row in 0..14 {
+            let line = flow.lines.line_at(row);
+            assert!(flow.lines.top(line) <= row && row < flow.lines.top(line + 1), "{row}");
+        }
+        assert_eq!(flow.rect(6, 0), Rect::new(11, 10, 9, 3));
+        assert_eq!(flow.rect(6, 1), Rect::new(11, 9, 9, 3));
+        assert_eq!(flow.at(11, 10, 0), Some(6));
+        assert_eq!(flow.at(11, 9, 1), Some(6));
+        // a heading, the air under a tile, the empty rest of a line, past the end
+        for (x, y) in [(1, 0), (1, 4), (21, 5), (21, 10), (1, 14), (1, 30)] {
+            assert_eq!(flow.at(x, y, 0), None, "{x} {y}");
+        }
+    }
+
+    #[test]
+    fn scrolling_goes_to_the_end_and_brings_a_heading_along() {
+        let flow = grid();
+        // eight rows show the last heading and tile, and the three rows above them no line
+        let scroll = flow.scroll(0, 8);
+        assert_eq!((scroll.visible, scroll.total), (2, 5));
+        assert_eq!(flow.scroll(0, 40).visible, 5);
+        // no room at all is still one line
+        assert_eq!(flow.scroll(0, -3).visible, 1);
+        assert_eq!(flow.shown(0, 8), 0..5);
+        assert_eq!(flow.shown(2, 8), 3..7);
+        assert_eq!(flow.reveal(0, 6, 8), 3);
+        // the first of a section, from below
+        assert_eq!(flow.reveal(4, 5, 8), 3);
+        assert_eq!(flow.reveal(4, 0, 8), 0);
+        assert_eq!(flow.reveal(0, 1, 8), 0);
+    }
+
+    #[test]
+    fn up_and_down_step_over_headings() {
+        let lines = Lines::new([0, 5], 7, 3);
+        assert_eq!([0, 2, 4, 6].map(|at| lines.beside(at, true)), [3, 4, 6, 6]);
+        assert_eq!([0, 4, 5, 6].map(|at| lines.beside(at, false)), [0, 1, 3, 4]);
+        let flat = Lines::new([], 7, 3);
+        assert_eq!([1, 5, 6].map(|at| flat.beside(at, true)), [4, 6, 6]);
+        assert_eq!([1, 5].map(|at| flat.beside(at, false)), [0, 2]);
+        assert_eq!(Lines::new([], 0, 1).beside(0, true), 0);
+    }
+}

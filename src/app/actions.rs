@@ -219,7 +219,10 @@ impl Files {
             Msg::Deep,
         );
         sections.push(SettingsSection::new("Folders", vec![deep]));
-        ui.open(SettingsView::new(title, sections));
+        let mut page = SettingsView::new(title, sections);
+        // a handful of switches: nothing to search for
+        page.search = false;
+        ui.open(page);
     }
 
     pub fn set_deep(&mut self, deep: bool) {

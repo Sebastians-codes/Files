@@ -20,6 +20,7 @@
 mod count;
 mod entry;
 mod folder;
+mod group;
 mod key;
 mod lines;
 mod look;
@@ -31,6 +32,7 @@ mod watch;
 pub use count::{At, Count, Counted, CountedFile, CountedFolder, FolderState, Progress, Size};
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
+pub use group::{Category, Group};
 pub use lines::Line;
 pub use look::{Filter, Look, Sort};
 pub use search::{Found, Hit, Query, Search, Within};
