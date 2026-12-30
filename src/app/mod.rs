@@ -604,6 +604,8 @@ impl Files {
                     '/' | 'f' => self.ask_filter(ui),
                     't' => self.terminal_here(ui),
                     'b' => self.back(ui),
+                    // Alt and the arrows are hyq's own
+                    'B' => self.forward(ui),
                     '~' => {
                         let home = self.home().to_owned();
                         self.open(ui, home);
