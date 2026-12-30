@@ -187,6 +187,75 @@ fn a_folder_that_goes_says_so_and_can_be_read_when_it_is_back() {
 }
 
 #[test]
+fn a_folder_closed_to_us_says_so_and_comes_back_when_it_is_open_again() {
+    use std::os::unix::fs::PermissionsExt;
+    // a run that failed leaves it closed
+    let old = Path::new(env!("CARGO_TARGET_TMPDIR")).join("read-closed");
+    let _ = fs::set_permissions(old, fs::Permissions::from_mode(0o700));
+    let place = place("closed");
+    fs::write(place.join("a"), "").unwrap();
+    let mut open = Open::new(&place, Look::default());
+    open.ready();
+    let mode = |mode| fs::set_permissions(&place, fs::Permissions::from_mode(mode)).unwrap();
+    mode(0o000);
+    if fs::read_dir(&place).is_ok() {
+        return; // root may read everything
+    }
+    let shown = open.until(|shown| matches!(shown.state, State::Failed(_)));
+    assert_eq!(names(shown), "a");
+    mode(0o700);
+    open.until_names("a");
+    fs::write(place.join("b"), "").unwrap();
+    open.until_names("a b");
+}
+
+#[test]
+fn a_rotated_log_keeps_its_id_on_its_own_file() {
+    let place = place("rotate");
+    for name in ["log", "log.1", "log.2"] {
+        fs::write(place.join(name), "").unwrap();
+    }
+    let mut open = Open::new(&place, Look::default());
+    let shown = open.ready();
+    let ids = [0, 1, 2].map(|row| shown.get(row).unwrap().id);
+    fs::remove_file(place.join("log.2")).unwrap();
+    fs::rename(place.join("log.1"), place.join("log.2")).unwrap();
+    fs::rename(place.join("log"), place.join("log.1")).unwrap();
+    let shown = open.until_names("log.1 log.2");
+    let now = ids.map(|id| shown.entry(id).map(|entry| entry.name.to_str().unwrap()));
+    assert_eq!(now, [Some("log.1"), Some("log.2"), None]);
+}
+
+#[test]
+fn links_and_other_names_of_a_file_show_what_changed_beside_them() {
+    let place = place("beside");
+    fs::create_dir(place.join("folder")).unwrap();
+    std::os::unix::fs::symlink("folder", place.join("link")).unwrap();
+    fs::write(place.join("one"), "1").unwrap();
+    fs::hard_link(place.join("one"), place.join("two")).unwrap();
+    let mut open = Open::new(&place, Look::default());
+    open.ready();
+    let two = |shown: &Shown| {
+        let two = shown.get(shown.row_named(OsStr::new("two")).unwrap()).unwrap();
+        two.facts.map(|facts| (facts.size, facts.links))
+    };
+    fs::remove_dir(place.join("folder")).unwrap();
+    open.until(|shown| {
+        let link = shown.row_named(OsStr::new("link")).unwrap();
+        shown.get(link).unwrap().kind == Kind::Broken
+    });
+    fs::write(place.join("one"), "longer").unwrap();
+    open.until(|shown| two(shown) == Some((6, 2)));
+    fs::hard_link(place.join("one"), place.join("three")).unwrap();
+    open.until(|shown| two(shown) == Some((6, 3)));
+    fs::remove_file(place.join("three")).unwrap();
+    open.until(|shown| two(shown) == Some((6, 2)));
+    fs::write(place.join("new"), "").unwrap();
+    fs::rename(place.join("new"), place.join("one")).unwrap();
+    open.until(|shown| two(shown) == Some((6, 1)));
+}
+
+#[test]
 fn what_cannot_be_read_says_why() {
     let place = place("cannot");
     fs::write(place.join("file"), "").unwrap();

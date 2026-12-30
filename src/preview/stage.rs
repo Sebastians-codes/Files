@@ -129,7 +129,10 @@ impl Stage {
             canvas.text_centered(area.y + area.h / 2, "This terminal can't show pictures", dim);
             return;
         }
-        self.paint_picture(canvas, area, margins(area), cell);
+        // right under the name and details, whatever room is left below
+        let room = margins(area);
+        let high = self.look.map_or(area.h, |look| self.takes(&look, room, cell).h.min(area.h));
+        self.paint_picture(canvas, Rect { h: high, ..area }, room, cell);
     }
 
     /// The cells the picture takes in `room`.

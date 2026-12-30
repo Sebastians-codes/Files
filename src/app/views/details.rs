@@ -11,7 +11,9 @@ use qxtui::{Rect, Size};
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
+use super::super::place_look;
 use super::{Files, Flow, cut};
+use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Sort};
 
 /// The row of the column heads and the rule under them.
@@ -196,6 +198,13 @@ fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartStat
     canvas.fill_rect(area, bg);
 }
 
+/// What a folder that is known for something is marked with.
+fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
+    let shown = cx.app.listing().shown.as_ref();
+    let shown = shown.filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder)?;
+    cx.app.known.get(&shown.path_of(entry)).copied()
+}
+
 /// `lit`: the row lies on the selection's band. `cursor`: it is the one keys act on.
 fn row(
     canvas: &mut Canvas<'_>,
@@ -203,6 +212,7 @@ fn row(
     entry: &Entry<'_>,
     (lit, cursor, hover, cut): (bool, bool, bool, bool),
     c: &Columns,
+    known: Option<PlaceKind>,
 ) {
     let theme = canvas.theme();
     let (fg, bg) = row_colors(canvas, lit);
@@ -218,9 +228,13 @@ fn row(
     };
     let kind = Kind::of(entry.kind, entry.name);
     let tint = if cut { theme.dim } else { kind.colour(theme) };
-    let mark = Part::Mark { sign: kind.sign(), ink: tint, ground };
-    canvas.part(mark, Rect::new(2, y, 2, 1), PartState::default());
-    canvas.text(2, y, kind.letter(), ink(tint, ground));
+    let at = Rect::new(2, y, 2, 1);
+    let (sign, letter) = match known.and_then(|known| place_look(known, theme)) {
+        Some((sign, letter, _)) => (sign, letter),
+        None => (kind.sign(), kind.letter()),
+    };
+    canvas.part(Part::Mark { sign, ink: tint, ground }, at, PartState::default());
+    canvas.text(2, y, letter, ink(tint, ground));
     if lit && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
@@ -300,7 +314,8 @@ pub fn paint(
         let Some(entry) = listing.entry(at) else { continue };
         let state =
             (lit(at), listing.cursor_row() == Some(at), hover == Some(at), cut(cx.app, &entry));
-        row(canvas, y(at), &entry, state, &columns);
+        let known = known(cx, &entry);
+        row(canvas, y(at), &entry, state, &columns, known);
     }
 }
 

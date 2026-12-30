@@ -14,12 +14,15 @@ use rustix::fs::inotify::{self, CreateFlags, ReadFlags, WatchFlags};
 use super::stat::lock;
 
 #[derive(Clone, PartialEq, Eq, Debug)]
-pub(super) enum Change {
-    /// Something of this name came, went or is another now.
+pub(crate) enum Change {
+    /// Something of this name came or is another now.
     Touched(Vec<u8>),
+    Deleted(Vec<u8>),
     /// The two halves of a rename bear the same number.
     MovedFrom(u32, Vec<u8>),
     MovedTo(u32, Vec<u8>),
+    /// The folder's own mode or owner: what is in it may be closed to us now, or open again.
+    Itself,
     /// The folder isn't at its place any more.
     Gone,
     /// More changed than could be told.
@@ -42,7 +45,7 @@ struct Calls {
 }
 
 /// Ends the calls when dropped.
-pub(super) struct Watch {
+pub(crate) struct Watch {
     watcher: &'static Watcher,
     wd: i32,
     number: u64,
@@ -63,9 +66,9 @@ fn watcher() -> io::Result<&'static Watcher> {
     Ok(watcher)
 }
 
-/// `call` hears of every change among the names in `folder` from when this returns, on another
-/// thread.
-pub(super) fn watch(
+/// `call` hears of every change among the names in `folder` that comes after this, on another
+/// thread. Read the names once this has returned: then nothing is missed in between.
+pub(crate) fn watch(
     folder: &Path,
     call: impl Fn(Change) + Send + Sync + 'static,
 ) -> io::Result<Watch> {
@@ -139,8 +142,10 @@ impl Watcher {
                 Some(name) if what.contains(ReadFlags::MOVED_TO) => {
                     Change::MovedTo(event.cookie(), name)
                 }
+                Some(name) if what.contains(ReadFlags::DELETE) => Change::Deleted(name),
                 Some(name) => Change::Touched(name),
-                // the folder's own times and mode, or the end of the watch
+                None if what.contains(ReadFlags::ATTRIB) => Change::Itself,
+                // the end of the watch
                 None => continue,
             };
             let calls: Vec<Call> = {
@@ -155,5 +160,40 @@ impl Watcher {
             };
             calls.iter().for_each(|call| call(change.clone()));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::mpsc::channel;
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn a_watch_begun_while_another_of_the_folder_ends_still_hears() {
+        let place = super::super::place("watch-ends");
+        let done = AtomicBool::new(false);
+        thread::scope(|scope| {
+            scope.spawn(|| {
+                while !done.load(Ordering::Relaxed) {
+                    drop(watch(&place, |_| {}));
+                }
+            });
+            let deaf = (0..2000).find(|_| {
+                let (send, heard) = channel();
+                let _watch = watch(&place, move |change| _ = send.send(change)).unwrap();
+                // Linux itself may lose what happens in the instant a watch begins while
+                // another one ends: what counts is that this one doesn't stay deaf.
+                !(0..100).any(|_| {
+                    std::fs::write(place.join("a"), "").unwrap();
+                    let heard = heard.recv_timeout(Duration::from_millis(20));
+                    heard == Ok(Change::Touched(b"a".to_vec()))
+                })
+            });
+            done.store(true, Ordering::Relaxed);
+            assert_eq!(deaf, None);
+        });
     }
 }
