@@ -358,8 +358,8 @@ mod tests {
     fn what_the_viewer_cannot_show_goes_to_the_desktops_program() {
         let bad = [&DOT[..30], b"nothing of a picture"].concat();
         let files: [(&str, &[u8]); 3] =
-            [("a.png", DOT), ("bad.png", &bad), ("c.zip", b"PK\x03\x04 and more")];
-        let (mut ui, mut app, _) = among("open-other", &files, "c.zip");
+            [("a.png", DOT), ("bad.png", &bad), ("c.odt", b"PK\x03\x04 and more")];
+        let (mut ui, mut app, _) = among("open-other", &files, "c.odt");
         key(&mut ui, &mut app, Key::Enter);
         says(&mut ui, &mut app, "No program opens application/");
         assert!(app.open.is_none());
