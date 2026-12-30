@@ -16,6 +16,7 @@
 
 mod entry;
 mod folder;
+mod group;
 mod key;
 mod look;
 mod stat;
@@ -23,4 +24,5 @@ mod watch;
 
 pub use entry::{Entry, Facts, Id, Kind};
 pub use folder::{Folder, Shown, State};
+pub use group::{Category, Group};
 pub use look::{Filter, Look, Sort};

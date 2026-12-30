@@ -12,7 +12,6 @@ const NOT_YET: &[&str] = &[
     "cursor-details",
     "git",
     "grid-for-pictures",
-    "group",
     "endings",
     "drag",
     "split",

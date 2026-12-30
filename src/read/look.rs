@@ -6,7 +6,8 @@ use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::thread;
 
-use super::entry::{Entries, Facts, Kind, extension};
+use super::entry::{Entries, Entry, Facts, Kind, extension};
+use super::group::{self, Days, Group};
 use super::key::{Keys, fold, fold_char};
 
 #[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Default)]
@@ -28,6 +29,8 @@ pub struct Look {
     /// Biggest, newest or last in the alphabet first. What isn't known stays at the end.
     pub descending: bool,
     pub folders_first: bool,
+    /// The sections the entries stand in; the sort orders each.
+    pub group: Group,
     /// Also names that start with a dot and those listed in the folder's `.hidden`.
     pub hidden: bool,
     /// What [`Filter`] makes of it; empty shows everything.
@@ -40,6 +43,7 @@ impl Default for Look {
             sort: Sort::Name,
             descending: false,
             folders_first: true,
+            group: Group::None,
             hidden: false,
             filter: String::new(),
         }
@@ -152,11 +156,13 @@ pub(super) struct Order<'a> {
     pub look: &'a Look,
     pub entries: &'a Entries,
     pub keys: &'a Keys,
+    pub days: Days,
 }
 
 /// An entry with the first of what it is sorted by, so that few comparisons look further.
 #[derive(Clone, Copy)]
 struct Place {
+    section: u32,
     group: u8,
     rank: u64,
     slot: u32,
@@ -178,10 +184,35 @@ impl Order<'_> {
             Sort::Extension => Some(0),
             _ => entry.facts.and_then(|facts| self.rank(facts)),
         };
-        let group = u8::from(self.look.folders_first && entry.kind != Kind::Folder) * 2
-            + u8::from(rank.is_none());
+        let group = u8::from(rank.is_none());
         let rank = rank.unwrap_or(0);
-        Place { group, rank: if self.look.descending { !rank } else { rank }, slot }
+        Place {
+            section: self.section_place(&entry),
+            group,
+            rank: if self.look.descending { !rank } else { rank },
+            slot,
+        }
+    }
+
+    /// Where the section of `entry` stands: folders first where they are to be, whatever
+    /// way the sort runs.
+    fn section_place(&self, entry: &Entry<'_>) -> u32 {
+        let look = self.look;
+        let folder = entry.kind == Kind::Folder;
+        let behind = u32::from(look.folders_first && !folder) << 31;
+        if look.group == Group::None || look.folders_first && folder {
+            return behind;
+        }
+        let section = group::section(look.group, entry, &self.days);
+        // what isn't known stays at the end
+        let last = i32::MAX as u32;
+        if section == group::UNKNOWN {
+            return behind | last;
+        }
+        // the days are numbered from the newest, everything else from where a sort begins
+        let turned =
+            group::follows(look.group, look.sort) && look.descending != (look.group == Group::Date);
+        behind | if turned { last - 1 - section } else { section }
     }
 
     fn rank(&self, facts: &Facts) -> Option<u64> {
@@ -198,7 +229,7 @@ impl Order<'_> {
     }
 
     fn compare(&self, a: &Place, b: &Place) -> Ordering {
-        let ranks = (a.group, a.rank).cmp(&(b.group, b.rank));
+        let ranks = (a.section, a.group, a.rank).cmp(&(b.section, b.group, b.rank));
         ranks.then_with(|| {
             let (a, b) = (a.slot, b.slot);
             let turned = |order: Ordering| match self.look.descending {
@@ -285,7 +316,7 @@ mod tests {
             entries.learn(slot, kind, false, facts);
             keys.set(slot, name.as_bytes());
         }
-        let order = Order { look, entries: &entries, keys: &keys };
+        let order = Order { look, entries: &entries, keys: &keys, days: Days::default() };
         let mut slots: Vec<u32> = entries.live().collect();
         order.sort(&mut slots);
         let mut one_by_one = Vec::new();
@@ -296,6 +327,31 @@ mod tests {
 
     fn sized(size: u64) -> Option<Facts> {
         Some(Facts { size, modified: -(size as i64), ..Facts::default() })
+    }
+
+    #[test]
+    fn sections_hold_together_and_turn_with_their_own_sort() {
+        let files = [
+            ("b.png", Kind::File, sized(5)),
+            ("dir", Kind::Folder, sized(0)),
+            ("a.rs", Kind::File, sized(200_000)),
+            ("c.png", Kind::File, sized(300_000)),
+            ("d", Kind::File, None),
+        ];
+        let by = |group, sort, descending| {
+            let look = Look { group, sort, descending, ..Look::default() };
+            sorted(&look, &files)
+        };
+        assert_eq!(by(Group::Kind, Sort::Name, false), ["dir", "b.png", "c.png", "a.rs", "d"]);
+        // turning the sort turns what is in a section, not the sections
+        assert_eq!(by(Group::Kind, Sort::Name, true), ["dir", "c.png", "b.png", "a.rs", "d"]);
+        assert_eq!(by(Group::Size, Sort::Name, false), ["dir", "b.png", "a.rs", "c.png", "d"]);
+        // unless the sections are of what is sorted by
+        assert_eq!(by(Group::Size, Sort::Size, true), ["dir", "c.png", "a.rs", "b.png", "d"]);
+        assert_eq!(by(Group::Letter, Sort::Name, true), ["dir", "d", "c.png", "b.png", "a.rs"]);
+        let mixed = Look { group: Group::Size, folders_first: false, ..Look::default() };
+        let mixed = Look { sort: Sort::Size, descending: true, ..mixed };
+        assert_eq!(sorted(&mixed, &files), ["c.png", "a.rs", "b.png", "dir", "d"]);
     }
 
     #[test]
@@ -336,7 +392,7 @@ mod tests {
             keys.set(slot, name.as_bytes());
         }
         let look = Look::default();
-        let order = Order { look: &look, entries: &entries, keys: &keys };
+        let order = Order { look: &look, entries: &entries, keys: &keys, days: Days::default() };
         let mut slots: Vec<u32> = entries.live().collect();
         order.sort(&mut slots);
         let mut slow: Vec<u32> = entries.live().collect();

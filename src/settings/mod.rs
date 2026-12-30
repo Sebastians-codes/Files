@@ -11,7 +11,7 @@ pub use folders::{FolderView, Folders};
 
 use std::collections::BTreeMap;
 
-use crate::read::Sort;
+use crate::read::{Group, Sort};
 
 /// A value that is one of a few, each with a word for the file and a few for the page.
 pub trait Choice: Copy + PartialEq + 'static {
@@ -80,13 +80,6 @@ choice!(Preview {
     Right = "right" "Right",
     Below = "below" "Below",
 });
-choice!(Group {
-    None = "none" "Not grouped",
-    Kind = "kind" "Kind",
-    Date = "date" "Date",
-    Size = "size" "Size",
-    Letter = "letter" "First letter",
-});
 choice!(Sizes {
     Decimal = "decimal" "1.2 MB",
     Binary = "binary" "1.2 MiB",
@@ -136,6 +129,16 @@ choice!(Keys {
     Files = "files" "files' own",
     Vi = "vi" "Like vi",
 });
+
+impl Choice for Group {
+    const ALL: &'static [(Group, &'static str, &'static str)] = &[
+        (Group::None, "none", "Not grouped"),
+        (Group::Kind, "kind", "Kind"),
+        (Group::Date, "date", "Date"),
+        (Group::Size, "size", "Size"),
+        (Group::Letter, "letter", "First letter"),
+    ];
+}
 
 impl Choice for Sort {
     const ALL: &'static [(Sort, &'static str, &'static str)] = &[

@@ -10,7 +10,7 @@ use qxtui::{Rect, Size};
 
 use super::super::kind::Kind;
 use super::super::paint::{ink, row_colors};
-use super::{Files, Flow, cut};
+use super::{Files, Flow, Shape, cut};
 use crate::preview::Edge;
 use crate::read::Entry;
 use crate::settings::{Choice, GridSize};
@@ -109,9 +109,9 @@ fn wrapped(name: &str, room: i32) -> Vec<String> {
     lines
 }
 
-pub fn flow(size: GridSize, width: i32) -> Flow {
+pub fn flow(size: GridSize, width: i32) -> Shape {
     let across = across(size, width) as usize;
-    Flow { head: 0, left: 1, pitch: pitch(size), gap: Size::new(1, 1), across }
+    Shape { head: 0, left: 1, pitch: pitch(size), gap: Size::new(1, 1), across, heading: 1 }
 }
 
 /// Asks for the pictures of the tiles that show.
@@ -150,7 +150,7 @@ pub fn paint(
     let mut whole = None;
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
-        let tile = flow.rect(at - shown.start);
+        let tile = flow.rect(at, listing.offset);
         let cursor = listing.cursor_row() == Some(at);
         let lit = listing.is_selected(at);
         let hovered = hover == Some(at);
@@ -309,12 +309,12 @@ mod tests {
 
     #[test]
     fn a_click_between_tiles_is_on_none() {
-        let flow = flow(GridSize::Medium, 50);
-        assert_eq!(flow.at(1, 0, 0, 10), Some(0));
-        assert_eq!(flow.at(17, 0, 0, 10), Some(1));
-        assert_eq!(flow.at(1, 7, 1, 10), Some(6));
+        let flow = flow(GridSize::Medium, 50).lay([], 10);
+        assert_eq!(flow.at(1, 0, 0,), Some(0));
+        assert_eq!(flow.at(17, 0, 0,), Some(1));
+        assert_eq!(flow.at(1, 7, 1,), Some(6));
         for (x, y) in [(0, 0), (16, 0), (1, 6), (49, 0), (1, -1)] {
-            assert_eq!(flow.at(x, y, 0, 10), None, "{x} {y}");
+            assert_eq!(flow.at(x, y, 0,), None, "{x} {y}");
         }
     }
 }
