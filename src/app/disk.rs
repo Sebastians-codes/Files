@@ -128,7 +128,7 @@ impl Files {
         } else if unfiltered {
             self.filter(String::new());
         }
-        self.listing_mut().seek(vec![name.to_owned()]);
+        self.listing_mut().await_name(name.to_owned());
     }
 
     /// Has the current tab's view show the folder at `path`, making the view and the count
@@ -211,7 +211,10 @@ impl Files {
             let found = folder.ancestors().find_map(|p| Some((p, scan.way(p)?)));
             let Some((path, way)) = found else { continue };
             usage.shown = Shown::Live(scan.clone());
-            view.take_over(usage.shown.source(), way, 0);
+            let new = scan.clone();
+            view.take_over(usage.shown.source(), way, 0, move |was, is| {
+                old.path(was).is_some_and(|path| new.path(is) == Some(path))
+            });
             if path != folder {
                 self.reread(ui, at, path.to_owned());
             }

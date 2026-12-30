@@ -2034,6 +2034,8 @@ mod tests {
         until(&mut ui, &mut app, |app| app.listing().len() == 1);
         app.show_usage(&mut ui, home.clone());
         app.reveal(&mut ui, &home.join(".hidden"));
+        // the rows from before are still there, and a key here must not act on one of them
+        assert_eq!((app.here(), app.listing().targets()), (None, Vec::new()));
         app.changed(&mut ui);
         until(&mut ui, &mut app, |app| app.here().is_some_and(|(p, _)| p.ends_with(".hidden")));
     }

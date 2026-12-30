@@ -186,7 +186,8 @@ pub(super) fn grow<T: Copy + Ord>(
         below.sort_by(|a, b| b.0.size.cmp(&a.0.size).then_with(|| a.0.name.cmp(&b.0.name)));
         let mut rest = Node::default();
         // what the list folds away when its folder fills the middle, if that is more than one
-        let tiny = |node: &Node| node.size < size / 1000;
+        // (one without any size is, however small its folder)
+        let tiny = |node: &Node| node.size < (size / 1000).max(1);
         let fold = below.iter().filter(|(node, _)| tiny(node)).count() > 1;
         for (node, inside) in below {
             if fold && tiny(&node) {

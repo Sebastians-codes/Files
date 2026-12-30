@@ -225,13 +225,13 @@ impl UsageView {
                         keep_order(&mut middle, &self.middle);
                     }
                     let more = self.chosen.as_deref() == Some(&[MORE]);
-                    let chosen = self.chosen.as_ref().map(|path| {
+                    // nothing where it is gone: a key would act on what took its place
+                    let chosen = self.chosen.as_ref().and_then(|path| {
                         if more {
-                            return path.clone();
+                            return Some(path.clone());
                         }
                         let keys = &self.keys(path)[self.way.len()..];
-                        let found = find(&middle, keys);
-                        if found.is_empty() { vec![0] } else { found }
+                        Some(find(&middle, keys)).filter(|found| found.len() == keys.len())
                     });
                     let pointed = self.pointed.take().map(|path| (self.keys(&path), path));
                     // the list stays where it was scrolled to, but for a chosen row in view
@@ -242,7 +242,7 @@ impl UsageView {
                     self.show(middle, chosen);
                     self.follow = follow;
                     if more && self.rows.last() != Some(&MORE) {
-                        self.chosen = self.rows.last().map(|&n| vec![n]);
+                        self.chosen = None;
                     }
                     // what the pointer is on stays lit while it keeps its place
                     self.pointed =
@@ -280,20 +280,43 @@ impl UsageView {
     }
 
     /// Takes another source for the same folders, in one step: `way` is its way to the folder
-    /// that shows. Its keys are its own, so what stands out and the hues go by the names.
-    pub fn take_over(&mut self, source: Source, way: Vec<(u64, String)>, left: u32) {
+    /// that shows. Its keys are its own, so what is chosen and pointed at is looked up by the
+    /// names on the way to it, and `same` says whether an old and a new key stand for one
+    /// thing: two names may read alike. What is gone leaves nothing chosen, for a key would
+    /// act on whatever took its place.
+    pub fn take_over(
+        &mut self,
+        source: Source,
+        way: Vec<(u64, String)>,
+        left: u32,
+        same: impl Fn(&[u64], &[u64]) -> bool,
+    ) {
         let keys: Vec<u64> = way.iter().map(|(key, _)| *key).collect();
         self.source = source;
         let Some(middle) = (self.source)(&keys) else { return };
-        let name_of = |path: &Vec<u32>| Some(self.middle.get(path)?.name.clone());
-        let chosen = self.chosen.as_ref().and_then(|path| {
+        let across = |path: &Vec<u32>| {
             if path[..] == [MORE] {
-                return Some(vec![0]);
+                return Some(path.clone());
             }
-            let name = name_of(path)?;
-            let found = middle.below.iter().position(|p| p.name == name);
-            Some(vec![found.unwrap_or(0) as u32])
-        });
+            let (mut piece, mut new) = (&middle, keys.clone());
+            let mut found = Vec::new();
+            for depth in 1..=path.len() {
+                let was = self.middle.get(&path[..depth])?;
+                let old = self.keys(&path[..depth]);
+                let n = piece.below.iter().position(|p| {
+                    if was.smaller > 0 || p.smaller > 0 {
+                        return was.smaller > 0 && p.smaller > 0;
+                    }
+                    p.name == was.name && same(&old, &[new.as_slice(), &[p.key]].concat())
+                })?;
+                piece = &piece.below[n];
+                new.push(piece.key);
+                found.push(n as u32);
+            }
+            Some(found)
+        };
+        let chosen = self.chosen.as_ref().and_then(across);
+        let pointed = self.pointed.as_ref().and_then(across);
         let slots = self.slots.iter().filter_map(|(key, &slot)| {
             let was = self.middle.below.iter().find(|p| p.key == *key)?;
             let now = middle.below.iter().find(|p| p.name == was.name)?;
@@ -303,6 +326,10 @@ impl UsageView {
         (self.way, self.left, self.told) = (way, left, Some(Instant::now()));
         self.wanted = None;
         self.show(middle, chosen);
+        self.pointed = pointed;
+        if self.chosen.as_deref() == Some(&[MORE]) && self.rows.last() != Some(&MORE) {
+            self.chosen = None;
+        }
         // the list stays where it was scrolled to
         self.follow = false;
     }
@@ -1319,6 +1346,53 @@ mod tests {
         assert_eq!(view.leave(), Some(UsageEvent::Entered(vec![])));
         assert_eq!((view.middle.name.as_str(), view.row()), ("r", Some(1)));
         assert_eq!(view.leave(), None);
+    }
+
+    /// Pieces known by the same keys, as two sources know theirs.
+    fn keyed(tree: Piece) -> (Source, Piece) {
+        fn number(piece: &mut Piece, key: &mut u64) {
+            for below in &mut piece.below {
+                (below.key, *key) = (*key, *key + 1);
+                number(below, key);
+            }
+        }
+        let mut tree = tree;
+        number(&mut tree, &mut 1);
+        let held = tree.clone();
+        let source = Box::new(move |keys: &[u64]| {
+            let mut piece = &held;
+            for &key in keys {
+                piece = piece.below.iter().find(|p| p.key == key)?;
+            }
+            Some(piece.clone())
+        });
+        (source, tree)
+    }
+
+    #[test]
+    fn another_source_keeps_what_is_chosen_deep_down_or_chooses_nothing() {
+        let file = |n: &str, size| Piece::file(n, size);
+        let old = Piece::folder(
+            "r",
+            vec![file("big", 17), Piece::folder("in", vec![file("a", 5), file("b", 3)])],
+        );
+        for (inside, chosen) in [
+            // the same, further down the list
+            (vec![file("c", 30), file("b", 3)], Some(vec![0, 1])),
+            (vec![file("c", 30)], None),
+        ] {
+            let new = vec![file("big", 17), Piece::folder("in", inside)];
+            let mut view = UsageView::of(old.clone());
+            (view.chosen, view.pointed) = (Some(vec![1, 1]), Some(vec![1, 1]));
+            let (source, _) = keyed(Piece::folder("r", new));
+            view.take_over(source, Vec::new(), 0, |_, _| true);
+            assert_eq!((view.chosen.clone(), view.pointed.clone()), (chosen.clone(), chosen));
+        }
+        // names that read alike are told apart by what they stand for
+        let mut view = UsageView::of(old.clone());
+        view.chosen = Some(vec![0]);
+        view.take_over(keyed(old).0, Vec::new(), 0, |_, _| false);
+        assert_eq!(view.chosen, None);
     }
 
     #[test]

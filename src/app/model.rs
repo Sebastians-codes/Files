@@ -128,6 +128,14 @@ impl Listing {
         self.find_sought();
     }
 
+    /// Selects nothing until `name` is there, so that no key acts on what the cursor was on
+    /// before: for one asked for by name whose rows are still to come.
+    pub fn await_name(&mut self, name: OsString) {
+        self.picked.clear();
+        (self.held, self.bare) = (false, true);
+        self.seek(vec![name]);
+    }
+
     fn find_sought(&mut self) {
         let Some(shown) = &self.shown else { return };
         if self.seek.is_empty() {
