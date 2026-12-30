@@ -27,7 +27,7 @@ pub struct Job {
     /// A tab touched after this keeps its cursor and marks.
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
-    sealed: Option<(PathBuf, PathBuf)>,
+    sealed: Option<(PathBuf, PathBuf, Vec<PathBuf>)>,
     /// It was given a passphrase.
     tried: bool,
     /// It was stopped to ask for the passphrase.
@@ -62,7 +62,7 @@ fn put_in(folder: &Path, steps: &[Step]) -> Vec<OsString> {
     here.filter_map(|path| path.file_name().map(OsStr::to_os_string)).collect()
 }
 
-fn is_locked(error: &str) -> bool {
+pub(super) fn is_locked(error: &str) -> bool {
     ["assphrase", "Wrong password", "encrypted"].iter().any(|why| error.contains(why))
 }
 
@@ -91,7 +91,9 @@ impl Files {
             _ => ("Working", None),
         };
         let sealed = match &op {
-            Op::Extract { archive, into, .. } => Some((archive.clone(), into.clone())),
+            Op::Extract { archive, into, only, .. } => {
+                Some((archive.clone(), into.clone(), only.clone()))
+            }
             _ => None,
         };
         let tried = matches!(&op, Op::Extract { passphrase: Some(_), .. });
@@ -223,8 +225,8 @@ impl Files {
             ui.close(modal);
         }
         let locked = job.locked || summary.failed.iter().any(|(_, error)| is_locked(error));
-        if let Some((archive, into)) = job.sealed.filter(|_| locked) {
-            self.ask_passphrase(ui, archive, into, job.tried);
+        if let Some((archive, into, only)) = job.sealed.filter(|_| locked) {
+            self.ask_passphrase(ui, archive, into, only, job.tried);
         } else if let Some((path, error)) = summary.failed.first() {
             let more = summary.failed.len() - 1;
             let others = if more > 0 { format!(" (and {more} more)") } else { String::new() };
@@ -362,6 +364,14 @@ impl Files {
             ui.toast("Put it back, or copy it out");
             return;
         }
+        if self.in_archive() {
+            if cut {
+                self.only_looked_into(ui);
+            } else {
+                self.hold_inside(ui);
+            }
+            return;
+        }
         let paths = self.listing().targets();
         if paths.is_empty() {
             return;
@@ -372,6 +382,7 @@ impl Files {
         };
         ui.toast(format!("{} {what}: paste with Ctrl+V", if cut { "Cut" } else { "Copied" }));
         self.held = paths.into_iter().collect();
+        self.held_inside = None;
         self.cut = cut;
     }
 
@@ -383,6 +394,10 @@ impl Files {
         if self.tab().find.is_some() {
             ui.toast("Paste into a folder, not among search results");
             return;
+        }
+        if self.held_inside.is_some() {
+            let into = self.tab().folder.path().to_owned();
+            return self.paste_inside(ui, into);
         }
         if self.held.is_empty() {
             ui.toast("Nothing to paste");
@@ -458,6 +473,9 @@ impl Files {
     }
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         if self.shelf_kind() == Some(ShelfKind::Trash) {
             ui.toast("Put it back first");
             return;

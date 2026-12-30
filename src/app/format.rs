@@ -76,6 +76,18 @@ fn local(time: SystemTime) -> Option<Day> {
 const MONTHS: [&str; 12] =
     ["Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec"];
 
+/// The day and the minute, whatever the columns are set to say.
+pub fn full(time: SystemTime, now: SystemTime) -> String {
+    let Some(Day { year, month, day, hour, minute }) = local(time) else { return String::new() };
+    let said = format!("{day} {} {year}, {hour:02}:{minute:02}", MONTHS[month]);
+    match DATES.load(Ordering::Relaxed) {
+        ago_too if ago_too == Dates::Ago as u8 => {
+            format!("{said}  ({})", ago(now.duration_since(time).map_or(0, |d| d.as_secs())))
+        }
+        _ => said,
+    }
+}
+
 /// The time of day for today, the day for this year, else the year too.
 pub fn date(time: SystemTime, now: SystemTime) -> String {
     let style = DATES.load(Ordering::Relaxed);
