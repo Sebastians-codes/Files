@@ -1,7 +1,7 @@
 //! Every test works only in a folder of its own under the build folder, and no job is ever given
 //! a path outside it: a guard that failed must not be able to cost anything.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{PermissionsExt, symlink};
@@ -535,7 +535,91 @@ fn an_encrypted_7z_is_read_by_7z_when_bsdtar_cannot() {
         let passphrase = key.map(OsStr::to_owned);
         p.done(Op::Extract { archive, into, only: Vec::new(), passphrase });
         assert_eq!(p.tree("out"), ["/", "d/", "d/f=secret text"], "{header}");
+
+        let picks = p.folder("picked");
+        let pick = |name: &str| Op::Extract {
+            archive: p.at("a.7z"),
+            into: picks.clone(),
+            only: vec![PathBuf::from(name)],
+            passphrase: key.map(OsStr::to_owned),
+        };
+        p.done(pick("d/f"));
+        assert_eq!(p.tree("picked"), ["/", "f=secret text"], "{header}");
+        let (missing, _) = p.answering(pick("d/nope"), Answer::Skip);
+        assert_eq!(missing.failed.len(), 1, "{header}");
     }
+}
+
+/// `bsdtar` fails at the link with words of its own, after saying why it failed at the file.
+#[test]
+fn a_link_in_an_encrypted_7z_does_not_hide_that_it_is_encrypted() {
+    if std::process::Command::new("7z").arg("i").output().is_err() {
+        return;
+    }
+    let p = place("sealed-link");
+    p.file("d/f", "x");
+    symlink("f", p.at("d/s")).unwrap();
+    let made = std::process::Command::new("7z")
+        .current_dir(&p.root)
+        .args(["a", "-snl", "-psesame", "a.7z", "d"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let into = p.folder("out");
+    let passphrase = Some(OsString::from("sesame"));
+    p.done(Op::Extract { archive: p.at("a.7z"), into, only: Vec::new(), passphrase });
+    assert_eq!(p.tree("out/d"), p.tree("d"));
+}
+
+#[test]
+fn names_that_are_not_utf8_are_refused_for_a_zip_and_read_from_one_already_made() {
+    if std::process::Command::new("7z").arg("i").output().is_err() {
+        return;
+    }
+    let p = place("bytes-in-zip");
+    let bad = OsStr::from_bytes(b"bad\xff");
+    p.file("d/good", "1");
+    fs::write(p.at("d").join(bad), "2").unwrap();
+    for ending in ["zip", "7z"] {
+        let archive = p.at(&format!("refused.{ending}"));
+        let op = Op::Compress { sources: vec![p.at("d")], archive: archive.clone() };
+        let (refused, _) = p.answering(op, Answer::Cancel);
+        assert_eq!(refused.failed.len(), 1);
+        assert!(!archive.exists());
+    }
+    let made = std::process::Command::new("bsdtar")
+        .env("LC_ALL", "C.UTF-8")
+        .current_dir(&p.root)
+        .args(["-a", "-cf", "a.zip", "d"])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let listed = list_archive(&p.at("a.zip"), None).unwrap();
+    assert_eq!(listed.len(), 3, "{listed:?}");
+    let into = p.folder("out");
+    p.done(Op::Extract { archive: p.at("a.zip"), into, only: Vec::new(), passphrase: None });
+    assert_eq!(p.tree("out/d"), p.tree("d"));
+}
+
+/// An archive of "." has the top itself in it, which is nothing to show.
+#[test]
+fn a_tar_of_a_folder_from_inside_lists_no_nameless_entry() {
+    let p = place("tar-of-dot");
+    p.file("d/b/c/one", "1");
+    p.file("d/b/two", "2");
+    let made = std::process::Command::new("bsdtar")
+        .current_dir(p.at("d"))
+        .args(["-cf", "../a.tar", "."])
+        .output()
+        .unwrap();
+    assert!(made.status.success());
+    let listed = list_archive(&p.at("a.tar"), None).unwrap();
+    assert!(listed.iter().all(|m| !m.path.as_os_str().is_empty()), "{listed:?}");
+    // picks from different depths lose only what both are in
+    let only = listed.iter().filter(|m| m.kind == Kind::File).map(|m| m.name.clone()).collect();
+    let into = p.folder("out");
+    p.done(Op::Extract { archive: p.at("a.tar"), into, only, passphrase: None });
+    assert_eq!(p.tree("out"), ["/", "c/", "c/one=1", "two=2"]);
 }
 
 /// The files under `name` that are only there while something is under way.

@@ -79,20 +79,23 @@ impl Pattern {
         while from <= text.len() {
             let none = libc::regmatch_t { rm_so: -1, rm_eo: -1 };
             let mut groups = [none; GROUPS];
-            let flags = if from == 0 { 0 } else { libc::REG_NOTBOL };
-            // SAFETY: `from` is inside the C string or at its end, and the array is as long as
-            // it is said to be.
+            // where to search, with what stands before still seen: `\b` asks for it
+            groups[0] = libc::regmatch_t { rm_so: from as _, rm_eo: text.len() as _ };
+            let before = if from == 0 { 0 } else { libc::REG_NOTBOL };
+            let flags = libc::REG_STARTEND | before;
+            // SAFETY: the range given lies in the C string, and the array is as long as it is
+            // said to be.
             let code = self.locale.with(|| unsafe {
-                let at = whole.as_ptr().add(from);
+                let at = whole.as_ptr();
                 libc::regexec(&*self.compiled, at, GROUPS, groups.as_mut_ptr(), flags)
             });
             if code != 0 {
                 break;
             }
-            let (start, end) = (from + groups[0].rm_so as usize, from + groups[0].rm_eo as usize);
+            let (start, end) = (groups[0].rm_so as usize, groups[0].rm_eo as usize);
             out.extend_from_slice(&text[from..start]);
             if start < end || ended != Some(start) {
-                fill(&mut out, with, &text[from..], &groups);
+                fill(&mut out, with, text, &groups);
             }
             ended = Some(end);
             from = end;
@@ -155,6 +158,8 @@ mod tests {
         assert_eq!(run("^a", "_", "aaa"), "_aa");
         assert_eq!(run("x*", "-", "äb"), "-ä-b-");
         assert_eq!(run("b*", "-", "abc"), "-a-c-");
+        assert_eq!(run("\\bfoo", "x", "foofoo foo"), "xfoo x");
+        assert_eq!(run("(o)\\b", "$1$1", "foo ofo"), "fooo ofoo");
         assert_eq!(run(".", "?", "äö€"), "???");
         assert!(Pattern::new("(").is_err());
     }

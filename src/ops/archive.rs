@@ -1,4 +1,4 @@
-//! Archives, read and written by `bsdtar`, with `7z` for what that one can't decrypt.
+//! Archives, read and written by `bsdtar`, with `7z` for what that one can't decrypt or name.
 //!
 //! What comes out is unpacked into a folder of its own first and moved from there like anything
 //! else, so an archive overwrites nothing without a question.
@@ -60,18 +60,27 @@ fn missing(command: &Command, error: io::Error) -> io::Error {
 /// What the last line of a failed run said.
 fn said(errors: &[u8]) -> io::Error {
     let text = String::from_utf8_lossy(errors);
+    // why comes before what followed from it
+    let why = ["Wrong password", "encrypted", "assphrase", "unreadable filename"];
     let line = text
         .lines()
-        .rfind(|line| line.starts_with("ERROR") && line.len() > "ERROR:".len())
+        .find(|line| why.iter().any(|why| line.contains(why)))
+        .or_else(|| {
+            text.lines().rfind(|line| line.starts_with("ERROR") && line.len() > "ERROR:".len())
+        })
         .or_else(|| {
             text.lines().rfind(|line| !line.is_empty() && !line.starts_with("bsdtar: Error exit"))
         });
     io::Error::other(line.unwrap_or("the archive could not be read").to_owned())
 }
 
-/// Whether what `bsdtar` failed at is something `7z` may manage: it decrypts neither 7z nor rar.
+/// Whether what `bsdtar` failed at is something `7z` may manage: it decrypts neither 7z nor rar,
+/// and of a zip it gives up on a name that isn't UTF-8.
 fn for_seven(archive: &Path, error: &io::Error) -> bool {
-    error.to_string().contains("encrypt") && of_a_sealing_kind(archive)
+    let error = error.to_string();
+    // of one whose listing is encrypted too, `bsdtar` only says that it found nothing
+    let sealed = error.contains("encrypt") || error.contains("Not found in archive");
+    error.contains("unreadable filename") || sealed && of_a_sealing_kind(archive)
 }
 
 fn of_a_sealing_kind(archive: &Path) -> bool {
@@ -102,6 +111,8 @@ pub fn list_archive(archive: &Path, passphrase: Option<&OsStr>) -> io::Result<Ve
             let now = seconds(SystemTime::now());
             lines
                 .map(|line| member(line, now).ok_or_else(unread))
+                // the top itself and what climbs out have no place in it
+                .filter(|member| !member.as_ref().is_ok_and(|m| m.path.as_os_str().is_empty()))
                 .collect::<io::Result<Vec<_>>>()?
         }
         Err(error) if for_seven(archive, &error) => {
@@ -129,9 +140,7 @@ pub fn read_member(
         Ok(bytes) => return Ok(bytes),
         Err(error) => error,
     };
-    // of one whose listing is encrypted too, `bsdtar` only says that it found nothing
-    let hidden = error.to_string().contains("Not found in archive");
-    if !(hidden && of_a_sealing_kind(archive) || for_seven(archive, &error)) {
+    if !for_seven(archive, &error) {
         return Err(error);
     }
     let mut command = seven("x", passphrase);
@@ -474,7 +483,16 @@ impl Job<'_> {
                 output.push(&unpacked);
                 let mut command = seven("x", passphrase);
                 command.arg("-y").arg(output).arg(archive).arg("--").args(only);
+                let first = result;
                 result = job.helper(command);
+                // `7z` is content with a name that isn't there
+                let there = |name: &PathBuf| {
+                    clean(name)
+                        .is_some_and(|name| fs::symlink_metadata(unpacked.join(name)).is_ok())
+                };
+                if result.is_ok() && !only.iter().all(there) {
+                    result = first;
+                }
             }
             if result.is_err() {
                 discard(&unpacked);
@@ -523,6 +541,10 @@ impl Job<'_> {
         if let Some(bad) = sources.iter().find(|source| plain_name(source).is_none()) {
             return self.fail(bad, "this can't be put in an archive");
         }
+        let named_in_text = [".zip", ".7z"].iter().any(|e| name.as_bytes().ends_with(e.as_bytes()));
+        if named_in_text && let Some(bad) = sources.iter().find_map(|source| not_text(source)) {
+            return self.fail(&bad, "this name isn't UTF-8: only a tar or cpio keeps it");
+        }
         if !ENDINGS.iter().any(|ending| name.as_bytes().ends_with(ending.as_bytes())) {
             let message = format!("no archive can be made with this ending: {}", ENDINGS.join(" "));
             return self.fail(archive, message);
@@ -556,11 +578,26 @@ impl Job<'_> {
     }
 }
 
-/// The folder all of `only` are in, when they are in one.
+/// The deepest folder all of `only` are in.
 fn common_folder(only: &[PathBuf]) -> Option<PathBuf> {
     let mut folders = only.iter().map(|name| Some(clean(name)?.parent()?.to_owned()));
     let first = folders.next()??;
-    folders.all(|folder| folder.as_ref() == Some(&first)).then_some(first)
+    folders.try_fold(first, |common, folder| {
+        let folder = folder?;
+        let same = common.components().zip(folder.components()).take_while(|(a, b)| a == b);
+        Some(same.map(|(part, _)| part).collect())
+    })
+}
+
+/// The first name at `source` or under it that isn't UTF-8. Links are not followed.
+fn not_text(source: &Path) -> Option<PathBuf> {
+    if source.file_name().is_some_and(|name| name.to_str().is_none()) {
+        return Some(source.to_owned());
+    }
+    if !fs::symlink_metadata(source).is_ok_and(|meta| meta.is_dir()) {
+        return None;
+    }
+    fs::read_dir(source).ok()?.flatten().find_map(|entry| not_text(&entry.path()))
 }
 
 /// Removes the folder an archive was unpacked into, whatever permissions came with it.
