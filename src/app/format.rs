@@ -1,18 +1,40 @@
 //! Sizes and dates as the columns show them.
 
+use std::sync::atomic::{AtomicU8, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use crate::settings::{Dates, Sizes};
+
+// how the user wants them said: one for the whole window, set as the settings are read
+static SIZES: AtomicU8 = AtomicU8::new(0);
+static DATES: AtomicU8 = AtomicU8::new(0);
+
+pub fn set_style(sizes: Sizes, dates: Dates) {
+    SIZES.store(sizes as u8, Ordering::Relaxed);
+    DATES.store(dates as u8, Ordering::Relaxed);
+}
+
 pub fn size(bytes: u64) -> String {
-    if bytes < 1000 {
+    let style = SIZES.load(Ordering::Relaxed);
+    if style == Sizes::Bytes as u8 {
+        return format!("{bytes} B");
+    }
+    let binary = style == Sizes::Binary as u8;
+    let step = if binary { 1024.0 } else { 1000.0 };
+    if bytes < step as u64 {
         return format!("{bytes} B");
     }
     let mut value = bytes as f64;
     let mut unit = 0;
     while value >= 999.5 && unit < 5 {
-        value /= 1000.0;
+        value /= step;
         unit += 1;
     }
-    let unit = ["B", "kB", "MB", "GB", "TB", "PB"][unit];
+    let names = match binary {
+        true => ["B", "KiB", "MiB", "GiB", "TiB", "PiB"],
+        false => ["B", "kB", "MB", "GB", "TB", "PB"],
+    };
+    let unit = names[unit];
     match value < 9.95 {
         true => format!("{value:.1} {unit}"),
         false => format!("{value:.0} {unit}"),
@@ -56,9 +78,16 @@ const MONTHS: [&str; 12] =
 
 /// The time of day for today, the day for this year, else the year too.
 pub fn date(time: SystemTime, now: SystemTime) -> String {
+    let style = DATES.load(Ordering::Relaxed);
+    if style == Dates::Ago as u8 {
+        return ago(now.duration_since(time).map_or(0, |d| d.as_secs()));
+    }
     let (Some(then), Some(now)) = (local(time), local(now)) else { return String::new() };
     let Day { year, month, day, hour, minute } = then;
     let month_name = MONTHS[month];
+    if style == Dates::Full as u8 {
+        return format!("{year}-{:02}-{day:02} {hour:02}:{minute:02}", month + 1);
+    }
     if (year, month, day) == (now.year, now.month, now.day) {
         format!("Today {hour:02}:{minute:02}")
     } else if year == now.year {
@@ -66,6 +95,18 @@ pub fn date(time: SystemTime, now: SystemTime) -> String {
     } else {
         format!("{day} {month_name} {year}")
     }
+}
+
+fn ago(seconds: u64) -> String {
+    let (count, what) = match seconds {
+        0..60 => return "Just now".to_owned(),
+        60..3600 => (seconds / 60, "minute"),
+        3600..86_400 => (seconds / 3600, "hour"),
+        86_400..2_592_000 => (seconds / 86_400, "day"),
+        2_592_000..31_536_000 => (seconds / 2_592_000, "month"),
+        _ => (seconds / 31_536_000, "year"),
+    };
+    format!("{count} {what}{} ago", if count == 1 { "" } else { "s" })
 }
 
 #[cfg(test)]

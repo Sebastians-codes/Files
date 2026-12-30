@@ -63,6 +63,8 @@ pub enum PreviewEvent {
 
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
 pub struct Preview {
+    /// A second line under the name, where the app has something to say of the file.
+    pub detail: Option<fn(&Facts) -> String>,
     types: Types,
     thumbs: Thumbs,
     path: Option<PathBuf>,
@@ -131,6 +133,7 @@ enum Answer {
 impl Preview {
     pub fn new(types: Types, thumbs: Thumbs) -> Self {
         Self {
+            detail: None,
             types,
             thumbs,
             path: None,
@@ -386,12 +389,20 @@ impl Preview {
         if x + width::of_text(&content).min(8) <= right {
             canvas.text_fit(x, 0, right - x, &content, dim);
         }
+        if canvas.height() >= TALL
+            && let (Some(detail), Some(facts)) = (self.detail, &self.facts)
+        {
+            canvas.text_fit(1, 1, canvas.width() - 2, &detail(facts), dim);
+        }
     }
 }
 
+/// From this height on the caption has its second line and a gap.
+const TALL: i32 = 12;
+
 /// Where the content goes in a preview of this size, under the caption.
 fn below(size: Size) -> Rect {
-    let top = if size.h >= 12 { 2 } else { 1 };
+    let top = if size.h >= TALL { 3 } else { 1 };
     Rect::new(0, top, size.w, (size.h - top).max(0))
 }
 
@@ -495,8 +506,7 @@ where
                 };
                 let cells = media::fit(&look, room, graphics.cell, None).cells;
                 let x = area.x + (area.w - cells.w) / 2;
-                let y = area.y + (area.h - cells.h) / 2;
-                canvas.picture(Rect::new(x, y, cells.w, cells.h), picture.id(), area, bg);
+                canvas.picture(Rect::new(x, area.y, cells.w, cells.h), picture.id(), area, bg);
             }
         }
     }
