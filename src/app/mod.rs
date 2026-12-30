@@ -2026,6 +2026,19 @@ mod tests {
     }
 
     #[test]
+    fn what_is_shown_in_the_list_has_the_cursor_also_when_the_list_would_leave_it_out() {
+        let (mut ui, mut app, home) = window("disk_reveal");
+        std::fs::create_dir(home.join(".hidden")).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.filter("note".to_owned());
+        until(&mut ui, &mut app, |app| app.listing().len() == 1);
+        app.show_usage(&mut ui, home.clone());
+        app.reveal(&mut ui, &home.join(".hidden"));
+        app.changed(&mut ui);
+        until(&mut ui, &mut app, |app| app.here().is_some_and(|(p, _)| p.ends_with(".hidden")));
+    }
+
+    #[test]
     fn a_hand_edit_outlives_the_next_save() {
         let (mut ui, mut app, _) = window("app-hand-edit");
         let config = app.env.settings.clone();

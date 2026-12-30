@@ -1,6 +1,7 @@
 //! Disk use as a tab's view: the counts, kept so that none is made twice, and what can be done
 //! to what is shown.
 
+use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::SystemTime;
@@ -114,7 +115,19 @@ impl Files {
     /// The list of the folder `path` is in, with the cursor on it.
     pub(super) fn reveal(&mut self, ui: &mut Ui<Self>, path: &Path) {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
+        if path.symlink_metadata().is_err() {
+            ui.toast(format!("{} is no longer there", path.display()));
+            return;
+        }
         self.go_to(ui, Spot { path: folder.to_owned(), usage: false });
+        // a list that leaves it out would have the cursor on another, which the next key hits;
+        // both changed in one look: news of a half changed one ends the search for the name
+        let unfiltered = !std::mem::take(&mut self.listing_mut().look.filter).is_empty();
+        if name.as_bytes().starts_with(b".") && !self.hidden {
+            self.toggle_hidden();
+        } else if unfiltered {
+            self.filter(String::new());
+        }
         self.listing_mut().seek(vec![name.to_owned()]);
     }
 
