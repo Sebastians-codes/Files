@@ -18,6 +18,8 @@ pub struct Node {
     /// The one that holds it, which comes before it; the first holds itself.
     pub parent: u32,
     pub radius: f32,
+    /// The way a branch of the first is asked to stand.
+    pub toward: Option<f32>,
 }
 
 /// The circle around a dot and all that lies in it, its middle straight on from the dot.
@@ -66,8 +68,11 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
             continue;
         }
         let keep = own + gap * 1.5;
-        let mut branches: Vec<usize> =
-            below[n].iter().copied().filter(|&c| !below[c].is_empty()).collect();
+        let mut branches: Vec<usize> = below[n]
+            .iter()
+            .copied()
+            .filter(|&c| !below[c].is_empty() || nodes[c].toward.is_some())
+            .collect();
         branches.sort_by(|&a, &b| rounds[b].radius.total_cmp(&rounds[a].radius));
         branches.truncate(CROWD);
         let mut near: Vec<usize> = below[n].clone();
@@ -106,7 +111,7 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
         let mut placed = Placed::default();
         let angles: Vec<f32> = branches
             .iter()
-            .map(|&c| room.place(&mut placed, inner, &shapes[c], rounds[c].on, None).0)
+            .map(|&c| room.place(&mut placed, inner, &shapes[c], rounds[c].on, nodes[c].toward).0)
             .collect();
         lines.extend(&angles);
         let inner =
@@ -177,7 +182,8 @@ struct Placed {
 impl Room {
     /// Sets a branch of these circles, its dot where it comes nearest, outside `inner` and
     /// clear of those `placed`: the way there, how far the dot, and whether the line to it
-    /// crosses none. Its middle is `on` straight from its dot. `told` is taken where it serves.
+    /// crosses none. Its middle is `on` straight from its dot. `told` is taken where it serves,
+    /// else a way the nearer to it the better, so that branches keep their sides.
     fn place(
         &self,
         placed: &mut Placed,
@@ -227,7 +233,8 @@ impl Room {
                     (self.back && behind < radius + self.gap / 2.0)
                         || placed.dots.iter().any(|&p| off_line(p, at) < radius + self.gap / 2.0)
                 });
-            let cost = ((far + on) * cos / self.aspect).hypot((far + on) * sin);
+            let astray = told.map_or(0.0, |told| ((angle - told + PI).rem_euclid(TAU) - PI).abs());
+            let cost = ((far + on) * cos / self.aspect).hypot((far + on) * sin) * (1.0 + astray);
             if best.is_none_or(|(c, least, ..)| (crosses, cost) < (c, least - 0.01)) {
                 best = Some((crosses, cost, angle, far));
             }
@@ -370,28 +377,56 @@ fn disc(
     let close = gap * 0.35;
     // a great crowd's lines would be one fan of light: it is its closeness that says whose
     let few = these.len() <= 2 * CROWD;
-    let mut next = order.into_iter().peekable();
-    let (mut edge, mut ring) = (keep, 0);
-    while let Some(&largest) = next.peek() {
-        let large = rounds[largest].radius;
-        let far = edge + large;
-        let (start, free) = free(lines, ((gap * 0.6) / far).min(1.0).asin());
-        for (a, b) in free {
-            let mut used = a;
-            while let Some(&leaf) = next.peek() {
-                let wide = 2.0 * ((rounds[leaf].radius + close / 2.0) / far).min(1.0).asin();
-                if used + wide > b {
-                    break;
+    // full circles as far as it goes, to learn how many there are and how much of them is used
+    let mut fill = 1.0;
+    let rings = |fill: f32, from: &mut [[f32; 2]], lined: &mut [bool]| {
+        let mut next = order.iter().copied().peekable();
+        let (mut edge, mut ring, mut taken, mut room) = (keep, 0, 0.0, 0.0);
+        while let Some(&largest) = next.peek() {
+            let large = rounds[largest].radius;
+            let far = edge + large;
+            let (start, free) = free(lines, ((gap * 0.6) / far).min(1.0).asin());
+            for (a, b) in free {
+                let (mut used, mut here) = (0.0, Vec::new());
+                while let Some(&leaf) = next.peek() {
+                    let wide = 2.0 * ((rounds[leaf].radius + close / 2.0) / far).min(1.0).asin();
+                    let most = if here.is_empty() { b - a } else { (b - a) * fill };
+                    if used + wide > most {
+                        break;
+                    }
+                    here.push((leaf, wide));
+                    used += wide;
+                    next.next();
                 }
-                let angle = start + used + wide / 2.0;
-                from[leaf] = [far * angle.cos(), far * angle.sin()];
-                lined[leaf] = few && ring == 0;
-                used += wide;
-                next.next();
+                taken += used;
+                room += b - a;
+                // and evenly over what is free
+                let apart = (b - a - used) / here.len().max(1) as f32;
+                let mut at = a;
+                for (leaf, wide) in here {
+                    let angle = start + at + (wide + apart) / 2.0;
+                    from[leaf] = [far * angle.cos(), far * angle.sin()];
+                    lined[leaf] = few && ring == 0;
+                    at += wide + apart;
+                }
             }
+            edge = far + large + close;
+            ring += 1;
         }
-        edge = far + large + close;
-        ring += 1;
+        (edge, ring, taken / room.max(f32::MIN_POSITIVE))
+    };
+    let (edge, most, used) = rings(fill, from, lined);
+    // every circle equally full: the last is no torn-off arc
+    fill = used;
+    while fill < 1.0 {
+        let (edge, count, _) = rings(fill, from, lined);
+        if count <= most {
+            return edge;
+        }
+        fill += 0.03;
+    }
+    if used < 1.0 {
+        rings(1.0, from, lined);
     }
     edge
 }
@@ -409,7 +444,7 @@ mod tests {
     use super::*;
 
     fn node(parent: u32, radius: f32) -> Node {
-        Node { parent, radius }
+        Node { parent, radius, toward: None }
     }
 
     fn apart(a: [f32; 2], b: [f32; 2]) -> f32 {

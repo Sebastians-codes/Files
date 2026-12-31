@@ -3,6 +3,7 @@
 //! three dots. A line leads from each folder to what it holds.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
@@ -151,6 +152,10 @@ fn cut(
     let mut open = BinaryHeap::from([(true, middle.size, 0u32, middle)].map(Sized));
     while let Some(Sized((asked, _, at, piece))) = open.pop() {
         if !asked && dots.len() >= most {
+            // what there is no room to open says that it holds more, as at the last level
+            for Sized((.., left, _)) in open.into_iter().chain([Sized((asked, 0, at, piece))]) {
+                dots[left as usize].more = true;
+            }
             break;
         }
         let (id, path) = (dots[at as usize].id, dots[at as usize].path.clone());
@@ -192,7 +197,7 @@ fn cut(
             let id = joined(id, below.key);
             let inside = shows(path.len());
             let holds = below.files > 0 || below.folders > 0 || !below.below.is_empty();
-            let more = shape == Shape::Folder && !inside && holds;
+            let more = shape == Shape::Folder && holds && (!inside || below.below.is_empty());
             dots.push(Dot { more, ..dot(below, path, id, at, shape) });
             if inside && !below.below.is_empty() {
                 open.push(Sized((opened.contains_key(&id), below.size, number, below)));
@@ -412,6 +417,28 @@ impl Graph {
         self.glide = None;
     }
 
+    /// Which way each folder of the middle stands, the largest at the top and the others on
+    /// clockwise, each with room by its size. It goes by the folders and their sizes alone, so
+    /// that one is on the same side in braille, in pixels and at any depth.
+    fn ways(&self) -> Vec<(usize, f32)> {
+        let mut folders: Vec<usize> = (1..self.dots.len())
+            .filter(|&n| self.dots[n].parent == 0 && self.dots[n].shape == Shape::Folder)
+            .collect();
+        folders.sort_by_key(|&n| (std::cmp::Reverse(self.dots[n].size), self.dots[n].id));
+        let room = |n: usize| 0.15 + self.bodies[n].share;
+        let all: f32 = folders.iter().map(|&n| room(n)).sum();
+        let first = folders.first().map_or(0.0, |&n| room(n));
+        let mut at = -FRAC_PI_2 - first / all.max(f32::MIN_POSITIVE) * PI;
+        folders
+            .into_iter()
+            .map(|n| {
+                let wide = room(n) / all * TAU;
+                at += wide;
+                (n, at - wide / 2.0)
+            })
+            .collect()
+    }
+
     /// The places the dots belong at in a chart of this size, and the camera that shows them
     /// all. Dots are sized for the screen, but the room names take does not shrink with them,
     /// so how small the dots must be for all to fit is found by trying.
@@ -420,6 +447,7 @@ impl Graph {
         let [w, h] = self.room.map(|side| (side - 6.0).max(1.0));
         let mut scale = 1.0f32;
         let mut found = None;
+        let ways = self.ways();
         let pad = |shape| if shape == Shape::Folder { grain.gap * 0.8 } else { 0.0 };
         for _ in 0..if self.dots.len() > 100_000 { 4 } else { 10 } {
             let nodes: Vec<Node> = self
@@ -429,9 +457,13 @@ impl Graph {
                 .map(|(dot, body)| {
                     let least = grain.least[dot.shape as usize] * scale.max(0.6);
                     let radius = (body.share * grain.radius * scale).max(least) + pad(dot.shape);
-                    Node { parent: dot.parent, radius }
+                    Node { parent: dot.parent, radius, toward: None }
                 })
                 .collect();
+            let mut nodes = nodes;
+            for &(n, angle) in &ways {
+                nodes[n].toward = Some(angle);
+            }
             let packed = pack(&nodes, grain.gap * scale, w / h);
             let drawn: Vec<f32> =
                 self.dots.iter().zip(&nodes).map(|(d, n)| n.radius - pad(d.shape)).collect();
@@ -713,23 +745,10 @@ impl Graph {
                             list.push(Mark { alpha, ..Mark::disc(at, size.plus(-wide), color) });
                         }
                         list.push(Mark { alpha, ..ring });
+                        // a centre says there is more in it
                         if self.dots[n as usize].more {
-                            // a plus in the ring says there is more in it; where that
-                            // would be a blot, a centre does
-                            if coarse || seen < 2.0 {
-                                let core = Measure::fixed(seen * 0.35);
-                                list.push(Mark { alpha, ..Mark::disc(at, core, color) });
-                            } else {
-                                let [x, y] = self.bodies[n as usize].at;
-                                let by = 0.42 * seen / zoom;
-                                let first = points.len() as u32;
-                                points.extend([[x - by, y], [x + by, y], [x, y - by], [x, y + by]]);
-                                let thick = Measure::fixed(wide);
-                                for end in [first, first + 2] {
-                                    let bar = Mark::line(end, end + 1, thick, color);
-                                    list.push(Mark { alpha, ..bar });
-                                }
-                            }
+                            let core = Measure::fixed(seen * 0.35);
+                            list.push(Mark { alpha, ..Mark::disc(at, core, color) });
                         }
                     }
                     Shape::Rest => {
@@ -866,9 +885,6 @@ impl Graph {
         };
         for &n in &self.seen {
             let ([x, y], radius) = place(n);
-            if radius < 0.3 {
-                continue;
-            }
             let first = units.cell([x - radius, y - radius]);
             // the top of a cell has no ink, so a dot may reach a little into it
             let last = units.cell([x + radius, (y + radius - 0.6).max(y)]);
@@ -969,9 +985,24 @@ impl Graph {
             ];
             // a dot at the edge of the chart has its name moved in from there
             let inside = (0.0..=self.room[0]).contains(&x) && (0.0..=self.room[1]).contains(&y);
-            let mut free = |over| {
-                let mut tries = tries.into_iter();
-                tries.find_map(|(x, y)| {
+            // further from the dot, where all close by is taken
+            let further = [
+                (start, under + 1),
+                (start, over - 1),
+                (right + 2, level),
+                (left - 2, level),
+                (start, under + 2),
+                (start, over - 2),
+                (start, under + 3),
+                (start, over - 3),
+                (start, under + 4),
+                (start, over - 4),
+            ];
+            // the last of these are to get out of a crowd of its own, which the middle has
+            // none of: its name would seem another's so far off
+            let further = &further[..if n == 0 { 6 } else { further.len() }];
+            let mut free = |tries: &[(i32, i32)], over| {
+                tries.iter().find_map(|&(x, y)| {
                     let x = if inside { x.min(area.w - columns).max(0) } else { x };
                     taken.place(Point::new(x, y), columns, over)
                 })
@@ -979,10 +1010,15 @@ impl Graph {
             // what was named stays so: coming nearer only adds
             let keeps = must || top || had[n as usize];
             // a large one's name may cut lines, and one that must be there lies where it can
-            let at = free(FREE)
-                .or_else(|| if keeps { free(LINE) } else { None })
-                .or_else(|| if keeps { free(NAME) } else { None });
-            let Some(at) = at else { continue };
+            let clear = free(&tries, FREE)
+                .or_else(|| if keeps { free(further, FREE) } else { None })
+                .map(|at| (at, false));
+            let at = clear
+                .or_else(|| {
+                    if keeps { free(&tries, LINE).map(|at| (at, false)) } else { None }
+                })
+                .or_else(|| if keeps { free(&tries, NAME).map(|at| (at, true)) } else { None });
+            let Some((at, covers)) = at else { continue };
             let ink = if Some(n) == lit {
                 inks.title
             } else if must || top {
@@ -991,7 +1027,12 @@ impl Graph {
                 inks.dim
             };
             let fg = inks.faint.faded(ink, shown);
-            let style = TextStyle { fg, bg: inks.panel, bold: must };
+            // one that lies on dots has a ground of its own, so that they don't show through
+            let bg = match covers {
+                true => inks.ground.mix(inks.text.to_rgb(), 0.08),
+                false => inks.panel,
+            };
+            let style = TextStyle { fg, bg, bold: must };
             labels.push(Label { dot: n, at, columns, style });
         }
         had.fill(false);

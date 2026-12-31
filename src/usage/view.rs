@@ -1625,13 +1625,14 @@ impl<A: App> Widget<A> for UsageView {
         }
 
         // name, bar, size, share
-        let tail = 9 + 7;
         // the largest has the whole bar; the shares are written beside it
         let largest = middle.below.iter().map(|p| p.size).max().unwrap_or(1).max(1) as f64;
         let shown = || self.rows.iter().skip(first).take(list.h.max(0) as usize);
         let piece = |n: u32| middle.below.get(n as usize);
-        // a name that would be cut takes the bar's room
+        // a name that would be cut takes the bar's room, and then the share's
         let longest = shown().filter_map(|&n| piece(n)).map(|p| columns(&p.name) + 1).max();
+        let shares = longest.unwrap_or(0) <= list.w - 3 - 16;
+        let tail = if shares { 9 + 7 } else { 9 };
         let bar_wide = (list.w - 3 - tail - longest.unwrap_or(0)).min(14);
         let bar_wide = if bar_wide < 4 { 0 } else { bar_wide };
         let name_wide = list.w - 2 - tail - bar_wide - 1;
@@ -1670,12 +1671,10 @@ impl<A: App> Widget<A> for UsageView {
             }
             x += bar_wide;
             canvas.text(x, y, &format!("{:>8}", size_text(size)), on(text, false));
-            canvas.text(
-                x + 9,
-                y,
-                &format!("{:>7}", share_text(size as f64 / total)),
-                on(dim, false),
-            );
+            if shares {
+                let share = format!("{:>7}", share_text(size as f64 / total));
+                canvas.text(x + 9, y, &share, on(dim, false));
+            }
         }
 
         if middle.below.is_empty() {
