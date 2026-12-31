@@ -21,6 +21,7 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
+use qxtui::anim::AnimId;
 use qxtui::core::canvas::{Canvas, PartState};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Ui, View, Widget};
 use qxtui::render::{Style, width};
@@ -32,12 +33,12 @@ pub use grid::{
     middle, resized, sign_size, want,
 };
 
-use super::carry;
 use super::model::Listing;
 use super::paint::ink;
 use super::peek::Wish;
 use super::places::ShelfKind;
 use super::{Files, Tab, rows};
+use super::{band, carry};
 use crate::preview::Edge;
 use crate::read::{Entry, State};
 use crate::settings::{FolderView, GridSize, Rows, View as ViewKind};
@@ -110,6 +111,42 @@ fn starts(listing: &Listing) -> impl Iterator<Item = usize> {
 pub fn beside(listing: &Listing, across: usize, down: bool) -> isize {
     let lines = Lines::new(starts(listing), listing.len(), across);
     lines.beside(listing.cursor, down) as isize - listing.cursor as isize
+}
+
+/// The cells of a pane this size that its entries scroll through: not the heads over them, the
+/// scrollbar or the other columns.
+pub fn field(mode: Mode, flow: &Flow, size: qxtui::Size) -> Rect {
+    let head = flow.shape.head;
+    let (x, right, bottom) = match mode {
+        Mode::Columns(place) => (place.x, place.x + place.wide - 1, size.h),
+        Mode::Compact(size) => (0, size.w, compact::bar(size.h)),
+        Mode::Gallery(_) => (0, size.w, size.h),
+        Mode::Details | Mode::Grid(_) => (0, size.w - 1, size.h),
+    };
+    Rect::new(x, head, (right - x).max(0), (bottom - head).max(0))
+}
+
+/// Whether the cell (x, y) of the half looked at, laid out as `flow` is, shows the entry `at`
+/// itself: its picture, its sign or its name. What else there is of its room is air.
+pub fn holds(app: &Files, mode: Mode, flow: &Flow, at: usize, (x, y): (i32, i32)) -> bool {
+    let tab = app.tab();
+    let Some(shown) = &tab.listing.shown else { return false };
+    let Some(entry) = shown.get(at) else { return false };
+    let room = flow.rect(at, tab.listing.offset);
+    let wide = width::of_text(&app.name_of(&entry));
+    let held = match mode.tiles() {
+        Some(size) => return grid::held(size, room, wide, y).contains(&x),
+        None => match mode {
+            Mode::Details => {
+                let depth = shown.is_tree().then(|| shown.depth_of(&entry));
+                // the scrollbar's column belongs to no row
+                details::held(&app.settings.columns, room.w + 1, depth, wide)
+            }
+            Mode::Gallery(_) => room.x + 1..room.x + 1 + wide.min(room.w - 2),
+            _ => columns::held(room, wide),
+        },
+    };
+    y == room.y && held.contains(&x)
 }
 
 /// Names each section that shows above its entries.
@@ -263,6 +300,11 @@ pub struct Pane {
     over_beside: Option<(usize, usize)>,
     /// The scrollbar's thumb is held.
     grab: Option<Grab>,
+    /// A box was drawn since the press: until the button is let go nothing else comes of it,
+    /// also where the box was called off.
+    drew: bool,
+    /// Scrolls on while a box is drawn over an edge.
+    creep: Option<AnimId>,
     width: i32,
 }
 
@@ -277,6 +319,8 @@ impl Pane {
             whole: false,
             press: None,
             grab: None,
+            drew: false,
+            creep: None,
             width: 0,
         }
     }
@@ -326,6 +370,7 @@ impl Pane {
     /// The mouse over a folder that was left: what is under it is about to change, so only going
     /// back and forward counts.
     fn passing(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
+        cx.app.drop_band();
         match (event.kind, event.button) {
             (MouseKind::Release, _) => return self.grab.take().is_some(),
             (MouseKind::Press, 8 | 9) => _ = rows::press(cx, event, None),
@@ -374,6 +419,14 @@ impl Widget<Files> for Pane {
         let found = Pane::index(cx.app, self.width, at.x, at.y);
         cx.app.aside.set(false);
         cx.app.clicked(&mut cx.ui, press, found);
+    }
+
+    fn tick(&mut self, cx: &mut Cx<'_, Files, ()>, _key: u32, _cycle: i64) {
+        if !cx.app.band_creeps(&mut cx.ui)
+            && let Some(creep) = self.creep.take()
+        {
+            cx.ui.cancel(creep);
+        }
     }
 
     fn drag_moved(&mut self, cx: &mut Cx<'_, Files, ()>, drag: &Drag) {
@@ -550,6 +603,10 @@ impl Pane {
             let rows = Rect::new(left, head, bar - left, height);
             canvas.scrolls(rows, flow.scrolled(view.offset));
         }
+        let boxed = cx.app.band_shown(size);
+        if let Some(boxed) = boxed {
+            band::lay(canvas, boxed);
+        }
         let shown = flow.shown(view.offset, canvas.height());
         let under = Under {
             into: self.over.as_ref().map(|over| over.0),
@@ -570,6 +627,9 @@ impl Pane {
             }
         }
         headings(cx, canvas, &flow, view.offset);
+        if let Some(boxed) = boxed {
+            band::draw(canvas, boxed);
+        }
         // the folder shown is what a drop would go into: an edge in the accent says so
         if self.whole {
             for y in head..canvas.height() {
@@ -605,7 +665,11 @@ impl Pane {
             Mode::Columns(place) => place.x + place.wide - 1,
             _ => rect.w - 1,
         };
-        if self.grab.is_none() && self.press.is_none() {
+        if event.kind == MouseKind::Press {
+            self.drew = false;
+            cx.app.end_band(&mut cx.ui);
+        }
+        if self.grab.is_none() && self.press.is_none() && cx.app.band.is_none() {
             let size = qxtui::Size::new(rect.w, rect.h);
             if let Some((column, _)) = Pane::beside(cx.app, size, x) {
                 return self.pointed_beside(cx, event, column, y);
@@ -638,7 +702,20 @@ impl Pane {
         match kind {
             MouseKind::WheelUp => scroll(cx.app, view.offset - wheel),
             MouseKind::WheelDown => scroll(cx.app, view.offset + wheel),
-            MouseKind::Release => return self.grab.take().is_some(),
+            MouseKind::Release => {
+                let drew = std::mem::take(&mut self.drew);
+                return self.grab.take().is_some() | cx.app.band_let_go(&mut cx.ui) | drew;
+            }
+            MouseKind::Motion if event.button == 0 && cx.app.band.is_some() => {
+                if cx.app.band_moved(&mut cx.ui, event) {
+                    (self.press, self.hover, self.drew) = (None, None, true);
+                    if self.creep.is_none() && cx.app.band_pulls(&cx.ui) {
+                        self.creep = Some(cx.ui.every(0, band::STEP));
+                    }
+                }
+                return true;
+            }
+            MouseKind::Motion if event.button == 0 && self.drew => return true,
             MouseKind::Motion if event.button == 0 && self.press.is_some() => {
                 let me = cx.ui.me();
                 if self
@@ -686,17 +763,21 @@ impl Pane {
             MouseKind::Press => {
                 let at = Pane::index(cx.app, rect.w, x, y);
                 self.press = cx.app.may_carry(event, at);
-                if self.press.is_some() {
+                let boxes = cx.app.expect_band(&cx.ui, event, at);
+                if self.press.is_some() && boxes.is_none() {
                     cx.app.expect_drag(&mut cx.ui);
                 }
-                if self.press.as_ref().is_some_and(carry::Press::holds_back) {
-                } else if !rows::press(cx, event, at) {
+                let waits = self.press.as_ref().is_some_and(carry::Press::holds_back)
+                    || boxes == Some(true);
+                if !waits && !rows::press(cx, event, at) {
                     return false;
                 }
             }
             _ => return false,
         }
         cx.app.aside.set(false);
+        // the wheel moved what lies under the pointer
+        cx.app.band_anew(&mut cx.ui);
         cx.app.changed(&mut cx.ui);
         true
     }
