@@ -158,12 +158,12 @@ fn the_pointer_selects() {
     });
     assert_eq!(grounds, [false, true, true, false, true, false]);
 
-    code.select_word(Point::new(3, 1));
-    assert_eq!(code.selected_text().as_deref(), Some("sécond"));
     // a click selects nothing
     code.mouse(&mouse(MouseKind::Press, 12, 5), origin, 0);
     code.mouse(&mouse(MouseKind::Release, 12, 5), origin, 0);
     assert_eq!(code.selected_text(), None);
+    code.select_word(Point::new(3, 1));
+    assert_eq!(code.selected_text().as_deref(), Some("sécond"));
     assert!(code.select_all());
     assert_eq!(code.selected_text().as_deref(), Some("first line\nsécond\nthird"));
 }

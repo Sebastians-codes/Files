@@ -1,17 +1,15 @@
 //! A book or a web page on the screen: text from top to bottom with its pictures, the list of
-//! contents beside it, links, search and selection, and the place it was left at.
+//! contents beside it, links, search and selection.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qxtui::core::Picture;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::{Theme, ThemeRole};
-use qxtui::render::{Style, TextStyle, grapheme, width};
+use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
 use qxtui::text::markdown::Attr;
 use qxtui::text::syntax::TokenKind;
@@ -23,14 +21,13 @@ use super::doc::{Doc, Place, Source, leads_out};
 use super::find::MOST;
 use super::flow::{self, BETWEEN, Block, INSET, Kind, Laid, Room, What};
 use super::scroll::Rows;
+use super::select::{Selection, byte_at, picked, word_at};
 use super::tones::Surface;
 
 /// Longer lines are hard to read.
 const WIDEST: i32 = 80;
 /// The rows of the highest picture.
 const TALLEST: i32 = 32;
-/// Places remembered.
-const KEPT: usize = 200;
 
 /// A byte of a block's text.
 type Spot = (u32, u32);
@@ -65,63 +62,15 @@ pub struct Book {
     wanted: String,
     found: Vec<(u32, Range<u32>)>,
     at: usize,
-    selection: Option<(Spot, Spot)>,
-    selecting: bool,
+    selection: Selection<Spot>,
     pressed: Option<Spot>,
     pictures: HashMap<Arc<str>, Shown>,
-    /// The file, and the list its place is kept in.
-    path: PathBuf,
-    shelf: PathBuf,
-}
-
-impl Drop for Book {
-    fn drop(&mut self) {
-        keep(&self.shelf, &self.path, self.place());
-    }
-}
-
-/// Where the file was left, as the list at `shelf` has it.
-pub fn kept(shelf: &Path, path: &Path) -> Option<Place> {
-    let said = fs::read_to_string(shelf).ok()?;
-    let path = path.to_str()?;
-    said.lines().find_map(|line| {
-        let (place, of) = line.split_once('\t')?;
-        let mut numbers = place.split(' ').map(str::parse::<u32>);
-        let mut next = || numbers.next()?.ok();
-        (of == path).then_some(Place { chapter: next()?, block: next()?, byte: next()? })
-    })
-}
-
-/// Writes where a file was left, the last one first; a list that can't be written is no loss.
-fn keep(shelf: &Path, path: &Path, place: Place) {
-    let Some(path) = path.to_str().filter(|path| !path.contains('\n')) else { return };
-    let said = fs::read_to_string(shelf).unwrap_or_default();
-    let others =
-        said.lines().filter(|line| line.split_once('\t').is_some_and(|(_, of)| of != path));
-    let mut new = String::new();
-    // one at the beginning needs no line
-    if place != Place::default() {
-        new = format!("{} {} {}\t{path}\n", place.chapter, place.block, place.byte);
-    } else if kept(shelf, Path::new(path)).is_none() {
-        return;
-    }
-    for line in others.take(KEPT - 1) {
-        new.push_str(line);
-        new.push('\n');
-    }
-    let fresh = shelf.with_extension("new");
-    if let Some(folder) = shelf.parent()
-        && fs::create_dir_all(folder).is_ok()
-        && fs::write(&fresh, new).is_ok()
-    {
-        _ = fs::rename(&fresh, shelf);
-    }
 }
 
 impl Book {
-    pub fn new(source: Arc<Source>, doc: Doc, path: &Path, shelf: PathBuf) -> Self {
+    /// `goal` is where to begin, if not at the beginning.
+    pub fn new(source: Arc<Source>, doc: Doc, goal: Option<Place>) -> Self {
         let contents = Contents::new(source.contents(&doc));
-        let goal = kept(&shelf, path);
         Self {
             source,
             doc,
@@ -136,12 +85,9 @@ impl Book {
             wanted: String::new(),
             found: Vec::new(),
             at: 0,
-            selection: None,
-            selecting: false,
+            selection: Selection::default(),
             pressed: None,
             pictures: HashMap::new(),
-            path: path.to_owned(),
-            shelf,
         }
     }
 
@@ -168,7 +114,7 @@ impl Book {
             contents.wanted = shows;
         }
         self.laid = None;
-        self.selection = None;
+        self.selection.clear();
         self.look();
     }
 
@@ -282,13 +228,8 @@ impl Book {
 
     // ---- selection -------------------------------------------------------------------------
 
-    fn selected(&self) -> Option<Range<Spot>> {
-        let (from, to) = self.selection?;
-        (from != to).then(|| from.min(to)..from.max(to))
-    }
-
     pub fn selected_text(&self) -> Option<Cow<'_, str>> {
-        let Range { start, end } = self.selected()?;
+        let Range { start, end } = self.selection.range()?;
         let blocks = self.doc.blocks.get(start.0 as usize..=end.0 as usize)?;
         let mut out = String::new();
         for (number, block) in (start.0..).zip(blocks) {
@@ -305,21 +246,15 @@ impl Book {
     pub fn select_all(&mut self) -> bool {
         let Some(last) = self.doc.blocks.len().checked_sub(1) else { return false };
         let end = (last as u32, self.doc.blocks[last].text.len() as u32);
-        self.selection = Some(((0, 0), end));
+        self.selection.set((0, 0)..end);
         true
     }
 
     pub fn select_word(&mut self, at: Point) {
         let Some(((block, byte), true)) = self.spot(at) else { return };
-        let text = &self.doc.blocks[block as usize].text;
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let byte = byte as usize;
-        let before = text[..byte].trim_end_matches(is_word).len() as u32;
-        let after = text.len() - text[byte..].trim_start_matches(is_word).len();
-        if before < after as u32 {
-            self.selection = Some(((block, before), (block, after as u32)));
+        if let Some(word) = word_at(&self.doc.blocks[block as usize].text, byte as usize) {
+            self.selection.set_word((block, word.start as u32)..(block, word.end as u32));
         }
-        self.selecting = false;
     }
 
     /// The place nearest to a cell of the widget, and whether it is on text.
@@ -357,18 +292,10 @@ impl Book {
             }
             _ => return Some(((row.block, 0), false)),
         };
-        let (from, to) = (stretch.start as usize, stretch.end as usize);
-        let (mut byte, mut used) = (from, 0);
-        while byte < to {
-            let len = grapheme::first(&block.text[byte..to]).max(1);
-            let wide = width::of_text(&block.text[byte..byte + len]);
-            if used + wide > column.max(0) {
-                return Some(((row.block, byte as u32), column >= 0));
-            }
-            used += wide;
-            byte += len;
-        }
-        Some(((row.block, to as u32), false))
+        let words = &block.text[stretch.start as usize..stretch.end as usize];
+        let under = byte_at(words, column.max(0));
+        let byte = under.map_or(stretch.end, |byte| stretch.start + byte as u32);
+        Some(((row.block, byte), under.is_some() && column >= 0))
     }
 
     // ---- painting --------------------------------------------------------------------------
@@ -429,7 +356,7 @@ impl Book {
         let (room, page, left) = (*room, self.page, self.left);
         canvas.scrolls(Rect { w: page.w - 1, ..page }, self.rows.first());
         let ground = canvas.theme().named("markdown.codeBlock", ThemeRole::Field);
-        let selected = self.selected();
+        let selected = self.selection.range();
         let current = self.found.get(self.at);
         let first = self.rows.first() as usize;
         for (y, (number, row)) in
@@ -571,7 +498,7 @@ impl Book {
         if key.ctrl || key.alt {
             return self.rows.key(key, arrows);
         }
-        if key.key == Key::Escape && self.selection.take().is_some() {
+        if key.key == Key::Escape && self.selection.clear() {
             return true;
         }
         if key.key == Key::Backspace
@@ -608,7 +535,7 @@ impl Book {
 
     pub fn mouse(&mut self, event: &MouseEvent, origin: Point, cell: i32) -> bool {
         if self.list.w > 0
-            && !self.selecting
+            && !self.selection.is_held()
             && let Some(contents) = &mut self.contents
         {
             match contents.mouse(event, origin, cell) {
@@ -621,35 +548,27 @@ impl Book {
             }
         }
         let bar = origin.x + self.page.right() - 1;
-        if !self.selecting && self.rows.mouse(event, bar, origin.y + self.page.y, cell) {
+        if !self.selection.is_held() && self.rows.mouse(event, bar, origin.y + self.page.y, cell) {
             return true;
         }
         let at = Point::new(event.x - origin.x, event.y - origin.y);
         match event.kind {
             MouseKind::Press if event.button == 0 && self.page.contains(at.x, at.y) => {
                 let Some((spot, on_text)) = self.spot(at) else { return false };
-                let from = self.selection.filter(|_| event.shift).map_or(spot, |(from, _)| from);
-                self.selection = Some((from, spot));
-                self.selecting = true;
+                self.selection.press(spot, event.shift);
                 self.pressed = on_text.then_some(spot);
                 true
             }
-            MouseKind::Motion if self.selecting => {
-                let y = at.y - self.page.y;
-                self.rows.by(y.min(0) + (y - self.page.h + 1).max(0));
-                let inside = Point::new(at.x, at.y.clamp(self.page.y, self.page.bottom() - 1));
-                if let Some((to, _)) = self.spot(inside)
-                    && let Some((_, end)) = &mut self.selection
-                {
-                    *end = to;
+            MouseKind::Motion if self.selection.is_held() => {
+                let y = self.page.y + self.rows.follow(at.y - self.page.y);
+                if let Some((to, _)) = self.spot(Point::new(at.x, y)) {
+                    self.selection.drag(to);
                 }
                 true
             }
-            MouseKind::Release if self.selecting => {
-                self.selecting = false;
-                self.selection = self.selection.filter(|(from, to)| from != to);
+            MouseKind::Release if self.selection.is_held() => {
                 let pressed = self.pressed.take();
-                if self.selection.is_some() {
+                if self.selection.release() {
                     return true;
                 }
                 // a click: on a link, maybe
@@ -744,12 +663,7 @@ impl Painter<'_> {
             }
             let spot = (self.number, at);
             if self.selected.as_ref().is_some_and(|selected| selected.contains(&spot)) {
-                let accent = canvas.theme().accent;
-                style = if style.bg.is_rgb() && accent.is_rgb() {
-                    TextStyle { bg: style.bg.mix(accent, 0.3), ..style }
-                } else {
-                    TextStyle { fg: canvas.ink_on(accent), bg: accent, ..style }
-                };
+                style = picked(canvas, style);
             }
             let words = &block.text[at as usize..end as usize];
             let wide = canvas.text(x, y, words, style);

@@ -36,9 +36,26 @@ const SHAKY: f32 = 4.0;
 
 const PAPER: Color = Color::rgb(255, 255, 255);
 const PENCIL: Color = Color::rgb(118, 118, 118);
-const FOUND: [u8; 3] = [255, 232, 120];
-const CURRENT: [u8; 3] = [255, 170, 60];
-const SELECTED: [u8; 3] = [168, 205, 255];
+const FOUND: Pen = Pen::Marker([255, 232, 120]);
+const CURRENT: Pen = Pen::Marker([255, 170, 60]);
+
+/// What a place on a page is gone over with.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Pen {
+    /// A tone over what is there.
+    Marker([u8; 3]),
+    /// Another ground and another ink, whatever the paper's are.
+    Fill { ground: [u8; 3], ink: [u8; 3] },
+}
+
+impl Pen {
+    /// What selected text looks like everywhere else, for letters that are pixels.
+    fn picked(accent: Color) -> Self {
+        let accent = if accent.is_default() { Color::rgb(168, 205, 255) } else { accent.to_rgb() };
+        let ink = if accent.luma() < 128 { [255; 3] } else { [8; 3] };
+        Self::Fill { ground: [accent.r(), accent.g(), accent.b()], ink }
+    }
+}
 
 /// How large the pages are shown.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -122,7 +139,7 @@ struct Sheet {
     /// Whether the paper was written anew since: it stands in until the page is drawn again.
     old: bool,
     /// What is marked in the picture asked for last, and the number of the one that shows.
-    marks: Vec<(Spot, [u8; 3])>,
+    marks: Vec<(Spot, Pen)>,
     number: u64,
     picture: Picture,
 }
@@ -141,8 +158,8 @@ pub struct Pages {
     left: i32,
     /// Empty until there is a room.
     places: Vec<Place>,
-    /// The page to begin with then.
-    begins: usize,
+    /// The page to begin with then, and how far down it.
+    begins: (usize, f64),
     /// What they were laid out for: the room and a cell's size.
     fits: (Size, Size),
     area: Rect,
@@ -178,7 +195,7 @@ impl Pages {
             rows: Rows::default(),
             left: 0,
             places: Vec::new(),
-            begins: 0,
+            begins: (0, 0.0),
             fits: Default::default(),
             area: Rect::default(),
             small: None,
@@ -194,6 +211,12 @@ impl Pages {
             selecting: false,
             selection: None,
         }
+    }
+
+    /// Begins at `page`, this share of it down.
+    pub fn begin_at(mut self, page: usize, share: f64) -> Self {
+        self.begins = (page, share);
+        self
     }
 
     pub fn rows(&self) -> &Rows {
@@ -267,8 +290,8 @@ impl Pages {
     fn lay_out(&mut self) {
         let (room, cell) = self.fits;
         let middle = self.area.h / 2;
-        let begins = (self.places.is_empty() && self.begins > 0).then_some((self.begins, None));
-        let was = (!self.places.is_empty() && self.rows.first() > 0).then(|| {
+        let begins = self.places.is_empty().then_some(self.begins);
+        let was = (begins.is_none() && self.rows.first() > 0).then(|| {
             let (first, page) = (self.rows.first(), self.page());
             // what is looked at from its upper edge still is, and so is a whole page
             if self.zoom == Zoom::Whole || self.places[page].top == first {
@@ -281,7 +304,12 @@ impl Pages {
         self.places = lay_out(&self.paper.pages, self.zoom, room, cell);
         let last = self.places.last().expect("a paper has pages");
         self.rows.fit(room.h, last.top + last.cells.h);
-        if let Some((page, share)) = was.or(begins) {
+        if let Some((page, share)) = begins {
+            let place = self.places[page.min(self.places.len() - 1)];
+            // whole pages are gone through one by one
+            let share = if self.zoom == Zoom::Whole { 0.0 } else { share };
+            self.rows.go(place.top + (share * f64::from(place.cells.h)).round() as i32);
+        } else if let Some((page, share)) = was {
             let place = self.places[page.min(self.places.len() - 1)];
             let into = |share: f64| (share * f64::from(place.cells.h)).round() as i32 - middle;
             self.rows.go(place.top + share.map_or(0, into));
@@ -299,7 +327,7 @@ impl Pages {
     /// The page one reads.
     pub fn page(&self) -> usize {
         if self.places.is_empty() {
-            return self.begins;
+            return self.begins.0;
         }
         let (first, high) = (self.rows.first(), self.area.h.max(1));
         let (page, place) = self.page_at(first);
@@ -309,6 +337,15 @@ impl Pages {
             _ if place.top == first => page,
             _ => self.page_at(first + high / 3).0,
         }
+    }
+
+    /// What is at the upper edge of the room: a page, and how much of it is above that.
+    pub fn stands(&self) -> (usize, f64) {
+        if self.places.is_empty() {
+            return self.begins;
+        }
+        let (page, place) = self.page_at(self.rows.first());
+        (page, f64::from(self.rows.first() - place.top) / f64::from(place.cells.h))
     }
 
     /// To the beginning of the next page, or of this one and then the one before.
@@ -358,7 +395,7 @@ impl Pages {
     pub fn go_to_page(&mut self, page: usize) {
         match self.places.get(page.min(self.places.len().max(1) - 1)) {
             Some(place) => _ = self.rows.go(place.top),
-            None => self.begins = page,
+            None => self.begins = (page, 0.0),
         }
     }
 
@@ -459,8 +496,8 @@ impl Pages {
 
     /// Marks what is found and selected in the pages that show. The marks are part of the
     /// pictures: so they lie under the letters, in every terminal. Says which pages need
-    /// another, each with its number for [`Pages::marked`].
-    pub fn mark(&mut self) -> Vec<(usize, u64, Still)> {
+    /// another, each with its number for [`Pages::marked`]. `accent` is the theme's.
+    pub fn mark(&mut self, accent: Color) -> Vec<(usize, u64, Still)> {
         let mut new = Vec::new();
         let Some(words) = self.words.as_deref() else { return new };
         for page in self.shown() {
@@ -471,12 +508,12 @@ impl Pages {
                 if found.start >= on_page.end {
                     break;
                 }
-                let tone = if number == self.at { CURRENT } else { FOUND };
-                marks.extend(words.spots(found, page).into_iter().map(|spot| (spot, tone)));
+                let pen = if number == self.at { CURRENT } else { FOUND };
+                marks.extend(words.spots(found, page).into_iter().map(|spot| (spot, pen)));
             }
             if let Some(selection) = &self.selection {
                 let spots = words.spots(selection, page);
-                marks.extend(spots.into_iter().map(|spot| (spot, SELECTED)));
+                marks.extend(spots.into_iter().map(|spot| (spot, Pen::picked(accent))));
             }
             let Some(sheet) = self.sheets.get_mut(&page) else { continue };
             if sheet.marks == marks {
@@ -487,8 +524,8 @@ impl Pages {
                 let bytes = Arc::make_mut(&mut pixels);
                 let size = sheet.print.size;
                 let scale = size.w as f32 / self.paper.pages[page][0];
-                for (spot, tone) in &marks {
-                    tint(bytes, size, spot, scale, *tone);
+                for (spot, pen) in &marks {
+                    tint(bytes, size, spot, scale, *pen);
                 }
             }
             sheet.marks = marks;
@@ -591,7 +628,7 @@ impl Pages {
             MouseKind::Press if event.button == 0 => {
                 self.word = None;
                 let on = self.on_page(event, origin, cell);
-                let from = self.grip.filter(|_| event.shift && self.selection.is_some());
+                let from = self.grip.filter(|_| event.shift);
                 self.grip = Some([from.map_or(on, |[from, _]| from), on]);
                 self.selecting = true;
                 self.selection = None;
@@ -600,8 +637,7 @@ impl Pages {
                 }
             }
             MouseKind::Motion if self.selecting => {
-                let y = event.y - top;
-                self.rows.by(y.min(0) + (y - self.area.h + 1).max(0));
+                self.rows.follow(event.y - top);
                 let on = self.on_page(event, origin, cell);
                 if let Some([_, to]) = &mut self.grip
                     && *to != on
@@ -665,6 +701,10 @@ impl Pages {
     /// Selects the word at a point of the widget, as a double click does.
     pub fn select_word(&mut self, at: Point) {
         self.selecting = false;
+        // the second click selected something itself, with shift or by moving
+        if self.selection.is_some() {
+            return;
+        }
         let Some(words) = self.words.as_deref() else {
             self.word = Some(at);
             return;
@@ -730,9 +770,8 @@ impl Pages {
     }
 }
 
-/// Lays a tone over a place on a page of four bytes a pixel, as a marker pen does. `scale` is
-/// how many pixels a point has.
-fn tint(pixels: &mut [u8], size: Size, spot: &Spot, scale: f32, tone: [u8; 3]) {
+/// Goes over a place on a page of four bytes a pixel. `scale` is how many pixels a point has.
+fn tint(pixels: &mut [u8], size: Size, spot: &Spot, scale: f32, pen: Pen) {
     let pixel = |at: f32, most: i32| (at * scale).round().clamp(0.0, most as f32) as usize;
     let (left, right) = (pixel(spot.left - 0.8, size.w), pixel(spot.right + 0.8, size.w));
     let (top, bottom) = (pixel(spot.top, size.h), pixel(spot.bottom, size.h));
@@ -745,11 +784,17 @@ fn tint(pixels: &mut [u8], size: Size, spot: &Spot, scale: f32, tone: [u8; 3]) {
     let is_dark = corner.iter().map(|&byte| u32::from(byte)).sum::<u32>() < 3 * 110;
     for y in top..bottom {
         for pixel in pixels[y * row + left * 4..y * row + right * 4].as_chunks_mut::<4>().0 {
-            for (byte, tone) in pixel.iter_mut().zip(tone) {
-                *byte = match is_dark {
-                    true => ((u16::from(*byte) * 5 + u16::from(tone) * 3) / 8) as u8,
-                    false => (u16::from(*byte) * u16::from(tone) / 255) as u8,
-                };
+            for (at, byte) in pixel[..3].iter_mut().enumerate() {
+                let is = u16::from(*byte);
+                *byte = match pen {
+                    Pen::Marker(tone) if is_dark => (is * 5 + u16::from(tone[at]) * 3) / 8,
+                    Pen::Marker(tone) => is * u16::from(tone[at]) / 255,
+                    Pen::Fill { ground, ink } => {
+                        let paper = if is_dark { 255 - is } else { is };
+                        let (ground, ink) = (u16::from(ground[at]), u16::from(ink[at]));
+                        (ground * paper + ink * (255 - paper)) / 255
+                    }
+                } as u8;
             }
         }
     }

@@ -2343,6 +2343,11 @@ pub fn run(start: Start) -> io::Result<()> {
         let _ = watch.kill();
         let _ = watch.wait();
     }
+    // a preview that goes tells the last place in its file
+    let shelf = files.thumbs.shelf().clone();
+    drop(files);
+    drop(ui);
+    shelf.finish();
     Ok(())
 }
 
