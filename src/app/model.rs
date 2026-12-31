@@ -4,6 +4,7 @@ use std::cell::Cell;
 use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::ops::Range;
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -24,6 +25,23 @@ pub enum Take {
     Range,
     /// The range as well as what is selected.
     AddRange,
+}
+
+/// What was selected as a box began, and what that touches.
+#[derive(Clone)]
+struct Boxed {
+    /// The listing's own fields of these names, given back where the box is called off.
+    picked: HashSet<Id>,
+    on: Option<Id>,
+    anchor: Option<Id>,
+    sticky: bool,
+    visual: bool,
+    held: bool,
+    bare: bool,
+    /// What was shown as selected stays so, whatever the box touches.
+    adds: bool,
+    /// The rows it touches; `None` until it is out, and where they have changed since.
+    over: Option<Vec<Range<usize>>>,
 }
 
 /// Orders the user's doings with the jobs started between them.
@@ -67,6 +85,8 @@ pub struct Listing {
     /// it was then.
     still: Option<u64>,
     touched: u64,
+    /// Set from the press that may draw a box until it is let go.
+    boxed: Option<Box<Boxed>>,
 }
 
 impl Listing {
@@ -277,15 +297,20 @@ impl Listing {
         self.shown = Some(shown);
         self.longest.set(None);
         let Some(shown) = &self.shown else { return };
-        if !self.picked.is_empty() {
+        if !self.picked.is_empty() || self.boxed.is_some() {
             // what is hidden from sight must not be acted on
             let rows: HashSet<Id> = shown.iter().map(|e| e.id).collect();
             self.picked.retain(|id| rows.contains(id));
+            if let Some(boxed) = &mut self.boxed {
+                boxed.picked.retain(|id| rows.contains(id));
+                boxed.over = None;
+            }
         }
         if let Some(id) = self.on {
             match shown.row_of(id) {
                 Some(at) => {
-                    self.reveal |= at != self.cursor && self.still != Some(self.touched);
+                    let still = self.still == Some(self.touched) || self.boxed.is_some();
+                    self.reveal |= at != self.cursor && !still;
                     self.cursor = at;
                 }
                 None => {
@@ -463,6 +488,89 @@ impl Listing {
     pub fn deselect(&mut self) {
         self.clear();
         (self.held, self.bare, self.touched) = (false, true, tick());
+    }
+
+    /// Keeps what is selected for a box that may be drawn from here, before the press changes it.
+    pub fn expect_box(&mut self, adds: bool) {
+        self.boxed = Some(Box::new(Boxed {
+            picked: self.picked.clone(),
+            on: self.on,
+            anchor: self.anchor,
+            sticky: self.sticky,
+            visual: self.visual,
+            held: self.held,
+            bare: self.bare,
+            adds,
+            over: None,
+        }));
+    }
+
+    /// No box was drawn, or it stays as it is.
+    pub fn forget_box(&mut self) {
+        self.boxed = None;
+    }
+
+    /// Whether there is a box, or may be one.
+    pub fn is_boxed(&self) -> bool {
+        self.boxed.is_some()
+    }
+
+    /// The box touches the rows of `over`: they are selected, and what it let go of is not any
+    /// more. Answers whether that is news.
+    pub fn box_over(&mut self, over: Vec<Range<usize>>) -> bool {
+        let (Some(boxed), Some(shown)) = (&mut self.boxed, &self.shown) else { return false };
+        if boxed.over.as_ref() == Some(&over) {
+            return false;
+        }
+        self.picked.clear();
+        if boxed.adds {
+            self.picked.extend(&boxed.picked);
+            let lone = boxed.held && !boxed.bare && boxed.picked.is_empty();
+            self.picked.extend(boxed.on.filter(|_| lone));
+        }
+        let rows = over.iter().cloned().flatten();
+        self.picked.extend(rows.filter_map(|at| shown.get(at).map(|entry| entry.id)));
+        boxed.over = Some(over);
+        (self.sticky, self.visual) = (true, false);
+        self.seek.clear();
+        self.touched = tick();
+        true
+    }
+
+    /// The box is let go, with the cursor on the row `at`, where the pointer is, and `from` where
+    /// the next range begins. Without them it touches nothing.
+    pub fn end_box(&mut self, ends: Option<(usize, usize)>) {
+        let Some(boxed) = &self.boxed else { return };
+        match ends {
+            Some((from, at)) => {
+                self.put(at);
+                self.anchor = self.id_at(from);
+                // it is where the eye is: nothing scrolls away from it
+                self.reveal = false;
+                self.boxed = None;
+            }
+            None if boxed.adds => self.unbox(),
+            None => {
+                self.boxed = None;
+                self.deselect();
+            }
+        }
+    }
+
+    /// Selects again what was selected before the box.
+    pub fn unbox(&mut self) {
+        let Some(boxed) = self.boxed.take() else { return };
+        self.picked = boxed.picked;
+        (self.on, self.anchor) = (boxed.on, boxed.anchor);
+        (self.sticky, self.visual) = (boxed.sticky, boxed.visual);
+        (self.held, self.bare) = (boxed.held, boxed.bare);
+        let row = self.on.and_then(|id| self.shown.as_ref()?.row_of(id));
+        match row {
+            Some(row) => self.cursor = row,
+            None => self.on = self.id_at(self.cursor),
+        }
+        self.reveal = false;
+        self.touched = tick();
     }
 
     pub fn clear(&mut self) {

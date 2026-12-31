@@ -2,6 +2,7 @@
 
 mod actions;
 mod ajar;
+mod band;
 mod before;
 #[cfg(test)]
 mod blinks;
@@ -484,6 +485,8 @@ pub struct Files {
     /// The wait to look again for another window's drag, while the bottom line says what it
     /// would do.
     looking: Option<qxtui::anim::AnimId>,
+    /// The box that is drawn over what it selects, from the press on.
+    band: Option<band::Band>,
     /// The folder a drag rests on, and the wait before it opens.
     rest: Option<((PathBuf, Option<bool>), qxtui::anim::AnimId)>,
     taken: taken::Taken,
@@ -1799,6 +1802,7 @@ impl App for Files {
                 }
             }
         }
+        self.band_anew(ui);
         self.changed(ui);
     }
 
@@ -1811,6 +1815,9 @@ impl App for Files {
     }
 
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        if self.band_key(ui, key) {
+            return true;
+        }
         if self.capture_key(ui, key) {
             return true;
         }
@@ -2199,6 +2206,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         made_mounts: None,
         says: None,
         looking: None,
+        band: None,
         rest: None,
         taken: Default::default(),
         #[cfg(test)]
@@ -4155,7 +4163,7 @@ pub(super) mod tests {
     }
 
     /// A window that shows `n000` and on, so many of them, after a box and a note, by `settings`.
-    fn numbered(test: &str, settings: &str, many: usize) -> (Ui<Files>, Files, PathBuf) {
+    pub(super) fn numbered(test: &str, settings: &str, many: usize) -> (Ui<Files>, Files, PathBuf) {
         let (mut ui, mut app, home) = window_with(test, settings);
         for at in 0..many {
             std::fs::write(home.join(format!("n{at:03}")), "x").unwrap();

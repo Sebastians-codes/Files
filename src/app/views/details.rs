@@ -169,11 +169,23 @@ fn columns(setting: &str, width: i32) -> Columns {
     Columns { shown, name_end: end }
 }
 
+/// Where the sign of an entry stands in a list that is no tree, and its name after that.
+const SIGN: i32 = 2;
+const NAME: i32 = 3;
+
 /// Where the sign of an entry stands that lies in `depth` unfolded folders. However deep, there
 /// is room to read its name.
 fn sign_x(name_end: i32, depth: usize) -> i32 {
     let indent = i32::try_from(depth).unwrap_or(i32::MAX).saturating_mul(2);
     4 + indent.min(name_end - 7 - 12).max(0)
+}
+
+/// The cells of a row's first line that its sign and its name, `wide` columns, have in a list
+/// `width` wide; `depth`: how many unfolded folders it lies in, where they show as a tree.
+pub fn held(setting: &str, width: i32, depth: Option<usize>, wide: i32) -> Range<i32> {
+    let name_end = columns(setting, width).name_end;
+    let x = depth.map_or(SIGN, |depth| sign_x(name_end, depth));
+    x..(x + NAME + wide).min(name_end)
 }
 
 /// Where the mark stands that unfolds a folder in a list this wide.
@@ -286,7 +298,7 @@ fn row(
         canvas.part(part, Rect::new(x - 2, y, 2, 1), PartState::default());
         canvas.text(x - 2, y, if open { "▾" } else { "▸" }, quiet);
     }
-    let x = x + 3;
+    let x = x + NAME;
     if lit && !calm && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
@@ -483,7 +495,7 @@ pub fn paint(
         let known = known(cx, &entry);
         let name = cx.app.name_of(&entry);
         let tree = listing.shown.as_ref().filter(|shown| shown.is_tree());
-        let x = tree.map_or(2, |shown| sign_x(columns.name_end, shown.depth_of(&entry)));
+        let x = tree.map_or(SIGN, |shown| sign_x(columns.name_end, shown.depth_of(&entry)));
         let unfolded = tree.and_then(|shown| shown.unfolded(&entry));
         row(canvas, (x, y(at), unfolded), (&entry, &name), shows(at), &columns, known, found);
     }
