@@ -24,7 +24,7 @@ pub fn flow(width: i32, spacing: Spacing) -> Shape {
     // the row of the column heads, and the rule under them where there is room to spare
     let head = if rows == Rows::Tight { 1 } else { 2 };
     let pitch = Size::new((width - 1).max(1), step);
-    Shape { head, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step }
+    Shape { head, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step, sideways: None }
 }
 
 /// The column whose head is on cell `x`.
