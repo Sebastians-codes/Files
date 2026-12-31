@@ -4,6 +4,7 @@
 
 mod arcs;
 mod glide;
+mod graph;
 mod ink;
 mod middle;
 mod paint;
@@ -11,8 +12,9 @@ mod saved;
 mod scan;
 mod treemap;
 mod view;
+mod web;
 
-pub use arcs::{Arc, LEVELS, Piece, lay, under};
+pub use arcs::{Arc, Cut, LEVELS, Piece, lay, under};
 pub use paint::{Dial, Slice, Window, paint};
 pub use saved::Saved;
 pub use scan::Scan;

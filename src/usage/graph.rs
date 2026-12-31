@@ -1,0 +1,1044 @@
+//! The folder as a web of dots, each as large in area as what it stands for: a folder a ring
+//! with a filled middle, a file a plain disc, the smaller ones of a folder together a ring of
+//! three dots. A line leads from each folder to what it holds.
+
+use std::collections::{BinaryHeap, HashMap};
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::time::Duration;
+
+use qxtui::anim::{AnimId, Easing, Transition};
+use qxtui::core::canvas::Canvas;
+use qxtui::core::{App, Cx, Tree};
+use qxtui::render::drawing::{Camera, Mark, Marks, Measure, Points};
+use qxtui::render::{TextStyle, width};
+use qxtui::{Color, Point, Rect};
+
+use super::arcs::{GATHERED, Piece};
+use super::web::{Node, pack};
+
+/// What a drawing of so fine or so coarse dots can show.
+struct Grain {
+    /// The most dots, but for what is opened, the fewest, and the cells of the chart one takes.
+    most: usize,
+    fewest: usize,
+    cells: usize,
+    /// The most of one folder's pieces drawn by themselves: the middle's, and another's.
+    of_middle: usize,
+    of_folder: usize,
+    /// How far a dot reaches on the screen at least, in units, by [`Shape`]: a folder's ring
+    /// needs room for the hole inside it.
+    least: [f32; 3],
+    /// What is left between dots on the screen at least, in units.
+    gap: f32,
+    /// How far a dot reaches that stands for all there is, in units, with all of it in view.
+    radius: f32,
+    /// What is left of a dot while another is pointed at.
+    rest: f32,
+}
+
+/// Where the terminal draws at its pixels.
+const FINE: Grain = Grain {
+    most: 320,
+    fewest: 60,
+    cells: 14,
+    of_middle: 40,
+    of_folder: 10,
+    least: [1.2, 0.45, 1.5],
+    gap: 1.6,
+    radius: 9.0,
+    rest: 0.4,
+};
+/// In braille, where dots near each other run into one cloud.
+const COARSE: Grain = Grain {
+    most: 48,
+    fewest: 20,
+    cells: 60,
+    of_middle: 10,
+    of_folder: 3,
+    least: [3.6, 1.2, 2.0],
+    gap: 2.5,
+    radius: 14.0,
+    rest: 0.6,
+};
+/// How many of the largest are named in braille, where zooming in shows little more.
+const NAMED: usize = 8;
+/// All of it is never shown nearer than this, however little there is.
+const NEAREST_WHOLE: f32 = 2.5;
+const MOST_ZOOM: f32 = 12.0;
+const WHEEL: f32 = 1.2;
+/// A gathered dot seen this large is opened as the wheel comes nearer.
+const OPENS: f32 = 10.0;
+
+/// The keys of the view's timer and transitions.
+pub(super) const MOVE: u32 = 0;
+pub(super) const GLIDE: u32 = 1;
+pub(super) const FADE: u32 = 2;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Shape {
+    Folder,
+    File,
+    /// The smaller ones of a folder together.
+    Rest,
+}
+
+#[derive(Clone, Debug)]
+pub(super) struct Dot {
+    /// The way to it from the middle; a gathered one's ends in [`GATHERED`].
+    pub path: Vec<u32>,
+    /// The same for the same piece, whatever is in the middle.
+    id: u64,
+    parent: u16,
+    pub shape: Shape,
+    pub size: u64,
+    pub files: u64,
+    /// How many a gathered one stands for.
+    pub smaller: u32,
+    name: String,
+}
+
+fn joined(id: u64, key: u64) -> u64 {
+    let mut hash = DefaultHasher::new();
+    (id, key).hash(&mut hash);
+    hash.finish()
+}
+
+/// The dots of `middle`, reached by the keys of `way`: the largest first, each folder's own
+/// largest and the rest of it in one, until there are enough. `opened` says how often a
+/// folder was asked for more.
+fn cut(
+    middle: &Piece,
+    way: &[u64],
+    opened: &HashMap<u64, u32>,
+    (grain, mut most): (&Grain, usize),
+) -> Vec<Dot> {
+    let dot = |piece: &Piece, path, id, parent, shape| Dot {
+        path,
+        id,
+        parent,
+        shape,
+        size: piece.size,
+        files: piece.files,
+        smaller: piece.smaller,
+        name: match shape {
+            Shape::Folder => format!("{}/", piece.name),
+            _ => piece.name.clone(),
+        },
+    };
+    let root = way.iter().fold(0, |id, &key| joined(id, key));
+    let mut dots = vec![dot(middle, Vec::new(), root, 0, Shape::Folder)];
+    // a folder that was opened is cut open however small it is
+    let mut open = BinaryHeap::from([(true, middle.size, 0u16, middle)].map(Sized));
+    while let Some(Sized((asked, _, at, piece))) = open.pop() {
+        if !asked && dots.len() >= most {
+            break;
+        }
+        let (id, path) = (dots[usize::from(at)].id, dots[usize::from(at)].path.clone());
+        let more = opened.get(&id).copied().unwrap_or(0).min(8);
+        let cap = if at == 0 { grain.of_middle } else { grain.of_folder } << (2 * more);
+        most += (cap - cap.min(grain.of_folder)) * usize::from(more > 0);
+        let mut own: Vec<(u32, &Piece)> =
+            (0..).zip(&piece.below).filter(|(_, p)| p.smaller == 0).collect();
+        let mut rest = Piece::default();
+        for gathered in piece.below.iter().filter(|p| p.smaller > 0) {
+            rest.size += gathered.size;
+            rest.files += gathered.files;
+            rest.smaller += gathered.smaller;
+        }
+        // one left over alone is drawn as itself, not as "1 smaller"
+        if own.len() > cap + usize::from(rest.smaller == 0) {
+            own.select_nth_unstable_by(cap, |a, b| b.1.size.cmp(&a.1.size));
+            for (_, p) in own.drain(cap..) {
+                rest.size += p.size;
+                rest.files += p.files;
+                rest.smaller += 1;
+            }
+            own.sort_by_key(|&(n, _)| n);
+        }
+        for (n, below) in own {
+            let Ok(number) = u16::try_from(dots.len()) else { return dots };
+            let mut path = path.clone();
+            path.push(n);
+            let shape = if below.folder { Shape::Folder } else { Shape::File };
+            let id = joined(id, below.key);
+            dots.push(dot(below, path, id, at, shape));
+            if !below.below.is_empty() {
+                open.push(Sized((opened.contains_key(&id), below.size, number, below)));
+            }
+        }
+        if rest.smaller > 0 {
+            rest.name = format!("{} smaller", super::view::count_text(rest.smaller.into()));
+            let mut path = path.clone();
+            path.push(GATHERED);
+            dots.push(dot(&rest, path, joined(id, u64::MAX), at, Shape::Rest));
+        }
+    }
+    dots
+}
+
+/// A folder waiting to be cut open, ordered by whether it was asked for and by its size.
+struct Sized<'a>((bool, u64, u16, &'a Piece));
+
+impl PartialEq for Sized<'_> {
+    fn eq(&self, other: &Self) -> bool {
+        self.cmp(other).is_eq()
+    }
+}
+
+impl Eq for Sized<'_> {}
+
+impl PartialOrd for Sized<'_> {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+impl Ord for Sized<'_> {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        let key = |s: &Self| (s.0.0, s.0.1, std::cmp::Reverse(s.0.2));
+        key(self).cmp(&key(other))
+    }
+}
+
+/// The colours the graph is drawn in; `of` is each dot's own.
+pub(super) struct Inks {
+    /// What text stands on, which may be see-through, and the colour to paint it over with.
+    pub panel: Color,
+    pub ground: Color,
+    pub text: Color,
+    pub dim: Color,
+    pub title: Color,
+    pub accent: Color,
+    pub faint: Color,
+    pub of: Vec<Color>,
+}
+
+/// What a press took hold of, and where.
+#[derive(Clone, Copy)]
+struct Press {
+    dot: Option<u16>,
+    at: [f32; 2],
+    camera: Camera,
+    /// It went far enough to be a drag and no click.
+    moved: bool,
+}
+
+/// A name and where it goes.
+struct Label {
+    dot: u16,
+    at: Point,
+    columns: i32,
+    style: TextStyle,
+}
+
+/// The part of the line from `a` to `b` that lies in the box from `low` to `high`, as shares of
+/// the way.
+fn crosses(a: [f32; 2], b: [f32; 2], low: [f32; 2], high: [f32; 2]) -> Option<(f32, f32)> {
+    let (mut enters, mut leaves) = (0.0f32, 1.0f32);
+    for axis in 0..2 {
+        let way = b[axis] - a[axis];
+        if way == 0.0 {
+            if a[axis] < low[axis] || a[axis] > high[axis] {
+                return None;
+            }
+            continue;
+        }
+        let [one, two] = [low[axis], high[axis]].map(|side| (side - a[axis]) / way);
+        (enters, leaves) = (enters.max(one.min(two)), leaves.min(one.max(two)));
+    }
+    (enters < leaves).then_some((enters, leaves))
+}
+
+/// A dot on the screen: how far it reaches in the drawing, and where it is.
+#[derive(Clone, Copy)]
+struct Body {
+    /// The square root of its part of the whole: as far across as its area asks.
+    share: f32,
+    radius: f32,
+    at: [f32; 2],
+}
+
+/// How wide the lines are.
+fn line() -> Measure {
+    Measure::zoomed(0.18, 0.9, 3.0)
+}
+
+/// Dots on their way to new places, and the camera with them.
+struct Shift {
+    id: AnimId,
+    from: Vec<[f32; 2]>,
+    to: Vec<[f32; 2]>,
+    camera: Option<[Camera; 2]>,
+}
+
+#[derive(Default)]
+pub(super) struct Graph {
+    pub dots: Vec<Dot>,
+    bodies: Vec<Body>,
+    points: Points,
+    marks: Marks,
+    camera: Option<Camera>,
+    /// The chart's size in units, and how high a row is.
+    room: [f32; 2],
+    row: f32,
+    /// The camera moved by the user; until then all of it is to be seen.
+    moved: bool,
+    /// The count of the middle the dots were cut from.
+    version: Option<u64>,
+    /// The folders asked for more, and how often.
+    opened: HashMap<u64, u32>,
+    /// The dots are new and have no places of their own yet.
+    loose: bool,
+    shift: Option<Shift>,
+    press: Option<Press>,
+    glide: Option<(AnimId, [Camera; 2])>,
+    /// The dot all but its own fade for: the pointed one, and the last one while the others
+    /// are on their way back.
+    near: Option<u16>,
+    pointed: Option<u16>,
+    fade: f32,
+    fading: Option<AnimId>,
+    /// Drawn in braille, as the last paint found, and what the dots were cut for.
+    coarse: bool,
+    cut_coarse: bool,
+}
+
+impl Graph {
+    /// Cuts the dots anew where the middle changed. What was there keeps its place until the
+    /// new ones are found.
+    pub(super) fn sync(&mut self, middle: &Piece, way: &[u64], version: u64, cells: usize) {
+        if self.version == Some(version) && self.cut_coarse == self.coarse {
+            return;
+        }
+        // another grain is another web
+        if self.cut_coarse != self.coarse {
+            self.cut_coarse = self.coarse;
+            self.dots.clear();
+        }
+        self.version = Some(version);
+        let mut was: HashMap<u64, [f32; 2]> =
+            self.dots.iter().zip(&self.bodies).map(|(d, b)| (d.id, b.at)).collect();
+        let grain = self.grain();
+        let most = (cells / grain.cells).clamp(grain.fewest, grain.most);
+        self.dots = cut(middle, way, &self.opened, (grain, most));
+        (self.press, self.near, self.pointed, self.fade) = (None, None, None, 0.0);
+        // what goes to the middle takes the others along, and the camera keeps them in place
+        let [x, y] = was.get(&self.dots[0].id).copied().unwrap_or_default();
+        was.values_mut().for_each(|at| *at = [at[0] - x, at[1] - y]);
+        let held = was.contains_key(&self.dots[0].id);
+        if let Some(camera) = &mut self.camera {
+            (camera.x, camera.y) = (camera.x + x * camera.zoom, camera.y + y * camera.zoom);
+        }
+        if !held {
+            was.clear();
+            (self.camera, self.moved) = (None, false);
+        }
+        let total = middle.size.max(1) as f64;
+        let mut bodies: Vec<Body> = Vec::with_capacity(self.dots.len());
+        for dot in &self.dots {
+            let mut share = (dot.size as f64 / total).sqrt() as f32;
+            // the smaller ones together are three dots, which need no more room than this
+            if dot.shape == Shape::Rest {
+                share = share.min(0.12);
+            }
+            let radius = share * grain.radius / self.camera.map_or(1.0, |c| c.zoom);
+            // a new one comes out of the folder that holds it
+            let by = bodies.get(usize::from(dot.parent)).map(|b: &Body| b.at);
+            let at = was.get(&dot.id).copied().or(by).unwrap_or_default();
+            bodies.push(Body { share, radius, at });
+        }
+        self.bodies = bodies;
+        (self.loose, self.shift) = (true, None);
+        if was.is_empty() {
+            self.room = [0.0; 2];
+        }
+        self.glide = None;
+        self.lay_points(None);
+    }
+
+    /// The places the dots belong at in a chart of this size, and the camera that shows them
+    /// all. What the smallest take up on the screen depends on how near that is, and the other
+    /// way round, so it is found by trying again.
+    fn places(&self) -> (Vec<[f32; 2]>, Vec<f32>, Camera) {
+        let grain = self.grain();
+        let [w, h] = self.room.map(|side| (side - 6.0).max(1.0));
+        let mut zoom = 1.0f32;
+        let mut found = (Vec::new(), Vec::new(), [0.0; 2], 1.0);
+        for _ in 0..7 {
+            let nodes: Vec<Node> = self
+                .dots
+                .iter()
+                .zip(&self.bodies)
+                .map(|(dot, body)| {
+                    let least = grain.least[dot.shape as usize] / zoom;
+                    let radius = (body.share * grain.radius / zoom).max(least);
+                    // a name under a folder takes a row, half of its columns to each side
+                    let named = dot.path.len() <= 1 && dot.shape == Shape::Folder;
+                    let clear = if named {
+                        let columns = width::of_text(&dot.name) as f32;
+                        (columns + 1.0).hypot(radius * zoom + 1.6 * self.row) / zoom
+                    } else {
+                        0.0
+                    };
+                    Node { parent: dot.parent, radius, clear }
+                })
+                .collect();
+            let at = pack(&nodes, grain.gap / zoom, w / h);
+            let reach = |axis: usize, sign: f32| {
+                let all = at.iter().zip(&nodes).map(|(at, n)| sign * at[axis] + n.radius);
+                all.fold(0.1, f32::max)
+            };
+            let [left, right, top, bottom] =
+                [reach(0, -1.0), reach(0, 1.0), reach(1, -1.0), reach(1, 1.0)];
+            let fits = (w / (left + right)).min(h / (top + bottom)).min(NEAREST_WHOLE);
+            // never nearer than fits, so that nothing of it is cut off
+            let radii = nodes.iter().map(|n| n.radius).collect();
+            found = (at, radii, [(right - left) / 2.0, (bottom - top) / 2.0], fits);
+            zoom = (zoom * fits).sqrt();
+        }
+        let (at, radii, middle, zoom) = found;
+        (at, radii, Camera::with(middle, self.room.map(|side| side / 2.0), zoom))
+    }
+
+    /// Puts every dot where it belongs at once.
+    fn settle(&mut self) {
+        let (at, radii, camera) = self.places();
+        for ((body, at), radius) in self.bodies.iter_mut().zip(at).zip(radii) {
+            (body.at, body.radius) = (at, radius);
+        }
+        if !self.moved {
+            self.camera = Some(camera);
+        }
+        (self.loose, self.shift) = (false, None);
+        self.lay_points(None);
+    }
+
+    /// Whether it is drawn in braille, which the next cut takes into account.
+    pub(super) fn set_coarse(&mut self, coarse: bool) {
+        self.coarse = coarse;
+    }
+
+    fn grain(&self) -> &'static Grain {
+        if self.cut_coarse { &COARSE } else { &FINE }
+    }
+
+    /// Where the dots are, two more beside each gathered one for its three, and the two ends
+    /// of each line: at the outer edge of what each dot takes up as near as it is looked at,
+    /// so that no line shows inside a circle.
+    fn lay_points(&mut self, lit: Option<u16>) {
+        let zoom = self.camera.map_or(1.0, |c| c.zoom);
+        let wide = line().at(zoom) / 2.0;
+        // braille's dots are coarse
+        let spare = if self.cut_coarse { 0.8 } else { 0.1 };
+        let rims: Vec<f32> = (0..self.dots.len() as u16)
+            .map(|n| {
+                let ring = if lit == Some(n) { 1.8 } else { 0.0 };
+                (self.size(n).at(zoom) + ring + wide + spare) / zoom
+            })
+            .collect();
+        let apart = if self.cut_coarse { 1.0 } else { 0.6 };
+        let points = self.points.edit();
+        let bodies = &self.bodies;
+        points.clear();
+        points.extend(bodies.iter().map(|body| body.at));
+        for (dot, body) in self.dots.iter().zip(bodies) {
+            if dot.shape == Shape::Rest {
+                let [x, y] = body.at;
+                let by = body.radius * apart;
+                points.extend([[x - by, y], [x + by, y]]);
+            }
+        }
+        for (n, (dot, body)) in self.dots.iter().zip(bodies).enumerate().skip(1) {
+            let parent = usize::from(dot.parent);
+            let by = &bodies[parent];
+            let [dx, dy] = [body.at[0] - by.at[0], body.at[1] - by.at[1]];
+            let far = dx.hypot(dy).max(0.01);
+            let from = (rims[parent] / far).min(1.0);
+            let to = (1.0 - rims[n] / far).max(from);
+            points.extend([from, to].map(|t| [by.at[0] + dx * t, by.at[1] + dy * t]));
+        }
+    }
+
+    /// The dot of the piece `path` leads to, or the gathered one it lies in.
+    pub(super) fn dot_of(&self, path: &[u32]) -> Option<u16> {
+        let find = |path: &[u32]| self.dots.iter().position(|d| d.path == path);
+        let found = find(path).or_else(|| {
+            let mut gathered = path.to_vec();
+            *gathered.last_mut()? = GATHERED;
+            find(&gathered)
+        });
+        found.filter(|&n| n > 0).map(|n| n as u16)
+    }
+
+    fn size(&self, dot: u16) -> Measure {
+        let radius = self.bodies[usize::from(dot)].radius.max(0.1);
+        let least = self.grain().least[self.dots[usize::from(dot)].shape as usize];
+        Measure::zoomed(radius, (least / radius).min(200.0), f32::INFINITY)
+    }
+
+    /// Whether a dot stays while the others fade: the pointed one, what holds it and what lies
+    /// in it.
+    fn stays(&self, mut dot: u16) -> bool {
+        let Some(near) = self.near else { return true };
+        let (path, other) = (&self.dots[usize::from(near)].path, &self.dots[usize::from(dot)].path);
+        if other.starts_with(path) {
+            return true;
+        }
+        dot = near;
+        while dot != 0 {
+            dot = self.dots[usize::from(dot)].parent;
+            if self.dots[usize::from(dot)].path == *other {
+                return true;
+            }
+        }
+        false
+    }
+
+    fn mark(&mut self, inks: &Inks, lit: Option<u16>) {
+        let zoom = self.camera.map_or(1.0, |c| c.zoom);
+        let mut marks = std::mem::take(&mut self.marks);
+        let list = marks.edit();
+        list.clear();
+        let coarse = self.cut_coarse;
+        let left = self.grain().rest;
+        let faded = |alpha: f32, stays: bool| {
+            // braille leaves out what is fainter than a quarter
+            let to = if stays { alpha } else { (alpha * left).max(70.0) };
+            (alpha + (to - alpha) * self.fade) as u8
+        };
+        let count = self.dots.len() as u16;
+        let stays: Vec<bool> = (0..count).map(|n| self.stays(n)).collect();
+        let rests = self.dots.iter().filter(|d| d.shape == Shape::Rest).count() as u16;
+        for n in 1..count {
+            let wide = line();
+            // where the two all but touch there is no line to draw: its round ends would show
+            let ends = &self.points[usize::from(count + 2 * rests + 2 * (n - 1))..][..2];
+            if ends[0] == ends[1] {
+                continue;
+            }
+            let color = inks.of[usize::from(n)].mix(inks.ground, 0.2);
+            let alpha = faded(if coarse { 220.0 } else { 120.0 }, stays[usize::from(n)]);
+            let end = count + 2 * rests + 2 * (n - 1);
+            list.push(Mark { alpha, ..Mark::line(end, end + 1, wide, color) });
+        }
+        let mut extra = count;
+        for n in 0..count {
+            let size = self.size(n);
+            let seen = size.at(zoom);
+            let mut color = inks.of[usize::from(n)];
+            if lit == Some(n) {
+                color = color.mix(inks.text, 0.35);
+            }
+            let alpha = faded(255.0, stays[usize::from(n)]);
+            match self.dots[usize::from(n)].shape {
+                Shape::File => list.push(Mark { alpha, ..Mark::disc(n, size, color) }),
+                Shape::Folder => {
+                    // thin, with no more than a breath of its colour inside
+                    let wide = (seen * 0.14).clamp(0.3, 1.0);
+                    let ring = Mark::ring(n, size.plus(-wide / 2.0), wide, color);
+                    if !coarse {
+                        let alpha = (u16::from(alpha) / 6) as u8;
+                        list.push(Mark { alpha, ..Mark::disc(n, size.plus(-wide), color) });
+                    }
+                    list.push(Mark { alpha, ..ring });
+                }
+                Shape::Rest => {
+                    // three loose dots in a row: a ring around them would be a folder's
+                    let small = if coarse { 0.8 } else { (seen * 0.24).max(0.3) };
+                    let small = Measure::fixed(small);
+                    for at in [n, extra, extra + 1] {
+                        list.push(Mark { alpha, ..Mark::disc(at, small, color) });
+                    }
+                    extra += 2;
+                }
+            }
+            if lit == Some(n) {
+                list.push(Mark::ring(n, size.plus(1.5), 0.6, inks.accent));
+            }
+        }
+        self.marks = marks;
+    }
+
+    /// The camera that shows all of it.
+    fn whole(&self) -> Camera {
+        self.places().2
+    }
+
+    pub(super) fn paint(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        inks: &Inks,
+        lit: Option<u16>,
+    ) {
+        if self.dots.is_empty() || area.w <= 0 || area.h <= 0 {
+            return;
+        }
+        let units = canvas.units();
+        let room = units.of(area.w, area.h);
+        self.row = units.row;
+        if room != self.room {
+            if let Some(camera) = &mut self.camera {
+                camera.x += (room[0] - self.room[0]) / 2.0;
+                camera.y += (room[1] - self.room[1]) / 2.0;
+            }
+            self.room = room;
+            // another shape of chart is another shape of web
+            self.settle();
+        }
+        let Some(camera) = self.camera else { return };
+        self.lay_points(lit);
+        let labels = self.names(canvas, area, inks, camera, lit);
+        self.cut_lines(canvas, camera, &labels);
+        self.mark(inks, lit);
+        canvas.drawing(area, (&self.points, &self.marks), camera, inks.panel);
+        for label in labels {
+            let name = &self.dots[usize::from(label.dot)].name;
+            canvas.text(area.x + label.at.x, area.y + label.at.y, name, label.style);
+        }
+    }
+
+    /// Ends each line short of a name it would run through; of one that goes on beyond it, the
+    /// longer side stays.
+    fn cut_lines(&mut self, canvas: &Canvas<'_>, camera: Camera, labels: &[Label]) {
+        let units = canvas.units();
+        let first = self.first_line();
+        let points = self.points.edit();
+        for line in points[first..].chunks_exact_mut(2) {
+            for label in labels {
+                let [a, b] = [camera.units_of(line[0]), camera.units_of(line[1])];
+                let low = units.of(label.at.x, label.at.y);
+                let high = units.of(label.at.x + label.columns, label.at.y + 1);
+                let Some((enters, leaves)) = crosses(a, b, low, high) else { continue };
+                let [from, to] = if enters > 1.0 - leaves { [0.0, enters] } else { [leaves, 1.0] };
+                let [p, q] = [line[0], line[1]];
+                let at = |t: f32| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+                (line[0], line[1]) = (at(from), at(to));
+            }
+        }
+    }
+
+    /// Where in the points the ends of the lines begin.
+    fn first_line(&self) -> usize {
+        let rests = self.dots.iter().filter(|d| d.shape == Shape::Rest).count();
+        self.dots.len() + 2 * rests
+    }
+
+    /// The names there is room for, each under its dot: the middle's and the pointed one's
+    /// always, the others as one comes nearer, the largest first.
+    fn names(
+        &self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        inks: &Inks,
+        camera: Camera,
+        lit: Option<u16>,
+    ) -> Vec<Label> {
+        let mut labels = Vec::new();
+        let units = canvas.units();
+        let mut taken = Taken::new(area.w, area.h);
+        let place = |n: u16| {
+            let at = camera.units_of(self.bodies[usize::from(n)].at);
+            (at, self.size(n).at(camera.zoom))
+        };
+        let count = self.dots.len() as u16;
+        for n in 0..count {
+            let ([x, y], radius) = place(n);
+            let first = units.cell([x - radius, y - radius]);
+            let last = units.cell([x + radius, y + radius]);
+            for row in first.y..=last.y {
+                taken.fill(first.x, row, last.x - first.x + 1, DOT);
+            }
+        }
+        // nor over a line, where that can be helped
+        for line in self.points[self.first_line()..].chunks_exact(2) {
+            let [a, b] = [camera.units_of(line[0]), camera.units_of(line[1])];
+            let steps = (a[0] - b[0]).hypot(a[1] - b[1]).ceil() as u32;
+            for step in 0..=steps {
+                let t = step as f32 / steps.max(1) as f32;
+                let cell = units.cell([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+                taken.line(cell.x, cell.y);
+            }
+        }
+        let mut order: Vec<u16> = (0..count).collect();
+        order.sort_by_key(|&n| {
+            let dot = &self.dots[usize::from(n)];
+            let large = dot.path.len() == 1 && dot.shape == Shape::Folder;
+            (Some(n) != lit, n != 0, !large, std::cmp::Reverse(dot.size))
+        });
+        for (rank, n) in order.into_iter().enumerate() {
+            let ([x, y], radius) = place(n);
+            let must = Some(n) == lit || n == 0;
+            let mut shown = ((radius - 3.0) / 1.4).clamp(0.0, 1.0);
+            // what the middle holds itself is named where there is room
+            let dot = &self.dots[usize::from(n)];
+            let top = if self.cut_coarse { rank <= NAMED } else { dot.path.len() == 1 };
+            let top = top && dot.shape != Shape::Rest;
+            if top {
+                shown = 1.0;
+            }
+            if must {
+                shown = 1.0;
+            } else if self.near.is_some_and(|near| self.dots[usize::from(n)].parent == near) {
+                shown = shown.max(self.fade);
+            }
+            if !must && !self.stays(n) {
+                shown *= 1.0 - 0.6 * self.fade;
+            }
+            if shown < 0.1 {
+                continue;
+            }
+            let name = &self.dots[usize::from(n)].name;
+            let columns = width::of_text(name);
+            let start = (x / 2.0 - columns as f32 / 2.0).round() as i32;
+            // the top of a cell has no ink, so a dot may reach a little into it
+            let under = units.cell([x, y + radius - 0.6]).y + 1;
+            let over = units.cell([x, y - radius]).y - 1;
+            // on the side the line to its folder leaves free
+            let held_below = n > 0 && place(dot.parent).0[1] > y + radius;
+            let (row, other) = if held_below { (over, under) } else { (under, over) };
+            // else beside it, or off to one side of those two rows
+            let level = units.cell([x, y]).y;
+            let right = units.cell([x + radius, y]).x + 1;
+            let left = units.cell([x - radius, y]).x - columns;
+            let middle = units.cell([x, y]).x;
+            let tries = [
+                (start, row),
+                (start, other),
+                (right, level),
+                (left, level),
+                (middle, row),
+                (middle - columns + 1, row),
+                (middle, other),
+                (middle - columns + 1, other),
+            ];
+            let mut free = |over| {
+                let mut tries = tries.into_iter();
+                tries.find_map(|(x, y)| taken.place(Point::new(x, y), columns, over))
+            };
+            // a large one's name may cut lines, and one that must be there lies where it can
+            let at = free(FREE)
+                .or_else(|| if must || top { free(LINE) } else { None })
+                .or_else(|| if must { free(NAME) } else { None });
+            let Some(at) = at else { continue };
+            let ink = if Some(n) == lit {
+                inks.title
+            } else if must || top {
+                inks.text
+            } else {
+                inks.dim
+            };
+            let fg = inks.faint.faded(ink, shown);
+            let style = TextStyle { fg, bg: inks.panel, bold: must };
+            labels.push(Label { dot: n, at, columns, style });
+        }
+        labels
+    }
+
+    /// The dot under a place of the chart, in units.
+    pub(super) fn at(&self, units: [f32; 2]) -> Option<u16> {
+        let camera = self.camera?;
+        let far = |n: u16| {
+            let [x, y] = camera.units_of(self.bodies[usize::from(n)].at);
+            (x - units[0]).hypot(y - units[1]) - self.size(n).at(camera.zoom)
+        };
+        let near = (0..self.dots.len() as u16).map(|n| (n, far(n)));
+        let near = near.filter(|&(_, far)| far <= 0.8);
+        near.min_by(|a, b| a.1.total_cmp(&b.1)).map(|(n, _)| n)
+    }
+
+    /// Looks to see whether anything moves or fades, and starts what has to.
+    pub(super) fn prepare<A: App, E: 'static>(
+        &mut self,
+        cx: &mut Tree<'_, A, E>,
+        pointed: Option<u16>,
+    ) {
+        if self.loose && self.room[0] > 0.0 {
+            self.loose = false;
+            let (to, radii, camera) = self.places();
+            for (body, radius) in self.bodies.iter_mut().zip(radii) {
+                body.radius = radius;
+            }
+            let from = self.bodies.iter().map(|b| b.at).collect();
+            let camera = self.camera.filter(|_| !self.moved).map(|now| [now, camera]);
+            let duration = Duration::from_millis(350);
+            let along = Transition { duration, easing: Easing::OutCubic, ..Transition::default() };
+            let id = cx.animate(MOVE, 0.0, 1.0, along);
+            self.shift = Some(Shift { id, from, to, camera });
+        }
+        if pointed != self.pointed {
+            self.pointed = pointed;
+            self.near = pointed.or(self.near);
+            if let Some(id) = self.fading.take() {
+                cx.cancel(id);
+            }
+            let duration = Duration::from_millis(140);
+            let to = if pointed.is_some() { 1.0 } else { 0.0 };
+            let along = Transition { duration, ..Transition::default() };
+            self.fading = Some(cx.animate(FADE, self.fade, to, along));
+        }
+    }
+
+    pub(super) fn animate(&mut self, key: u32, value: f32) {
+        let between = |a: f32, b: f32| a + (b - a) * value;
+        let camera = |from: Camera, to: Camera| Camera {
+            x: between(from.x, to.x),
+            y: between(from.y, to.y),
+            zoom: between(from.zoom, to.zoom),
+        };
+        if key == FADE {
+            self.fade = value;
+            if value == 0.0 && self.pointed.is_none() {
+                self.near = None;
+            }
+        } else if key == MOVE {
+            let Some(shift) = &self.shift else { return };
+            for ((body, from), to) in self.bodies.iter_mut().zip(&shift.from).zip(&shift.to) {
+                body.at = [between(from[0], to[0]), between(from[1], to[1])];
+            }
+            if let Some([from, to]) = shift.camera.filter(|_| !self.moved) {
+                self.camera = Some(camera(from, to));
+            }
+            if value >= 1.0 {
+                self.shift = None;
+            }
+            self.lay_points(None);
+        } else if let Some((_, [from, to])) = self.glide {
+            self.camera = Some(camera(from, to));
+            if value >= 1.0 {
+                self.glide = None;
+            }
+        }
+    }
+
+    fn look<A: App, E: 'static>(&mut self, cx: &mut Cx<'_, A, E>, to: Camera, over: u64) {
+        let Some(from) = self.camera else { return };
+        if let Some((id, _)) = self.glide.take() {
+            cx.ui.cancel(id);
+        }
+        let duration = Duration::from_millis(over);
+        let along = Transition { duration, easing: Easing::OutCubic, ..Transition::default() };
+        let id = cx.ui.animate(GLIDE, 0.0, 1.0, along);
+        self.glide = Some((id, [from, to]));
+    }
+
+    /// Nearer or further, what is at `at` staying there. True where that opened a gathered
+    /// dot, and the dots are to be cut anew.
+    pub(super) fn zoom<A: App, E: 'static>(
+        &mut self,
+        cx: &mut Cx<'_, A, E>,
+        nearer: bool,
+        at: [f32; 2],
+    ) -> bool {
+        let Some(camera) = self.camera else { return false };
+        self.moved = true;
+        let goal = self.glide.map_or(camera, |(_, [_, to])| to);
+        let by = if nearer { WHEEL } else { 1.0 / WHEEL };
+        let zoom = (goal.zoom * by).clamp(self.whole().zoom.min(0.05), MOST_ZOOM);
+        self.look(cx, camera.zoomed(zoom, at), 160);
+        let gathered = self.at(at).filter(|&n| self.size(n).at(zoom) >= OPENS);
+        nearer && gathered.is_some_and(|n| self.open(n))
+    }
+
+    pub(super) fn zoom_middle<A: App, E: 'static>(
+        &mut self,
+        cx: &mut Cx<'_, A, E>,
+        nearer: bool,
+    ) -> bool {
+        let middle = self.room.map(|side| side / 2.0);
+        self.zoom(cx, nearer, middle)
+    }
+
+    pub(super) fn see_all<A: App, E: 'static>(&mut self, cx: &mut Cx<'_, A, E>) {
+        let whole = self.whole();
+        self.look(cx, whole, 350);
+        self.moved = false;
+    }
+
+    /// Asks for more of the folder a gathered dot stands in. False where it has none to give:
+    /// what is left was never listed.
+    pub(super) fn open(&mut self, dot: u16) -> bool {
+        let of = &self.dots[usize::from(dot)];
+        if of.shape != Shape::Rest {
+            return false;
+        }
+        let parent = &self.dots[usize::from(of.parent)];
+        let (id, at) = (parent.id, of.parent);
+        let drawn = self.dots.iter().filter(|d| d.parent == at && d.shape != Shape::Rest).count();
+        let more = self.opened.get(&id).copied().unwrap_or(0);
+        // what was cut off by the cap can be had; less than it was drawn
+        let grain = self.grain();
+        let cap = if at == 0 { grain.of_middle } else { grain.of_folder };
+        if drawn < cap << (2 * more.min(8)) {
+            return false;
+        }
+        self.opened.insert(id, more + 1);
+        self.version = None;
+        true
+    }
+
+    pub(super) fn press(&mut self, at: [f32; 2]) {
+        let Some(camera) = self.camera else { return };
+        self.press = Some(Press { dot: self.at(at), at, camera, moved: false });
+    }
+
+    /// Takes the page or the dot along. False where no press is being held.
+    pub(super) fn drag<A: App, E: 'static>(&mut self, cx: &mut Cx<'_, A, E>, at: [f32; 2]) -> bool {
+        let Some(press) = &mut self.press else { return false };
+        let by = [at[0] - press.at[0], at[1] - press.at[1]];
+        press.moved |= by[0].hypot(by[1]) > 1.5;
+        let press = *press;
+        if !press.moved {
+            return true;
+        }
+        if let Some((id, _)) = self.glide.take() {
+            cx.ui.cancel(id);
+        }
+        self.moved = true;
+        // the middle stays where it is: taking it takes the page
+        match press.dot.filter(|&n| n > 0) {
+            None => {
+                let from = press.camera;
+                self.camera = Some(Camera { x: from.x + by[0], y: from.y + by[1], ..from });
+            }
+            Some(dot) => {
+                if let Some(camera) = self.camera {
+                    // what lies in it goes along
+                    if let Some(shift) = self.shift.take() {
+                        cx.ui.cancel(shift.id);
+                    }
+                    let to = camera.point_at(at);
+                    let was = self.bodies[usize::from(dot)].at;
+                    let mut along = vec![false; self.dots.len()];
+                    for n in usize::from(dot)..self.dots.len() {
+                        along[n] = n == usize::from(dot) || along[usize::from(self.dots[n].parent)];
+                        if along[n] {
+                            let at = &mut self.bodies[n].at;
+                            *at = [at[0] + to[0] - was[0], at[1] + to[1] - was[1]];
+                        }
+                    }
+                    self.lay_points(None);
+                }
+            }
+        }
+        cx.ui.repaint();
+        true
+    }
+
+    /// The dot a press and release took, if that was a click and no drag.
+    pub(super) fn release(&mut self) -> Option<u16> {
+        let press = self.press.take()?;
+        press.dot.filter(|_| !press.moved)
+    }
+
+    /// How high a row of the chart was when last painted, in units.
+    pub(super) fn row(&self) -> f32 {
+        self.row
+    }
+
+    pub(super) fn is_pressed(&self) -> bool {
+        self.press.is_some()
+    }
+}
+
+// what a cell has: nothing, a dot, or a name
+const FREE: u8 = 0;
+const LINE: u8 = 1;
+const DOT: u8 = 2;
+const NAME: u8 = 3;
+
+/// Which cells have a name or a dot already.
+struct Taken {
+    cells: Vec<u8>,
+    width: i32,
+}
+
+impl Taken {
+    fn new(width: i32, height: i32) -> Self {
+        Self { cells: vec![FREE; (width * height).max(0) as usize], width }
+    }
+
+    fn row(&mut self, x: i32, y: i32, columns: i32) -> &mut [u8] {
+        let rows = self.cells.len() as i32 / self.width.max(1);
+        if !(0..rows).contains(&y) {
+            return &mut [];
+        }
+        let (from, to) = (x.clamp(0, self.width), (x + columns).clamp(0, self.width));
+        &mut self.cells[(y * self.width + from) as usize..(y * self.width + to) as usize]
+    }
+
+    fn fill(&mut self, x: i32, y: i32, columns: i32, with: u8) {
+        self.row(x, y, columns).fill(with);
+    }
+
+    fn line(&mut self, x: i32, y: i32) {
+        for cell in self.row(x, y, 1) {
+            *cell = (*cell).max(LINE);
+        }
+    }
+
+    /// Takes the cells for a name at `at` where there is nothing worse than `over`: free cells
+    /// only, lines too, or dots as well. Never another name.
+    fn place(&mut self, at: Point, columns: i32, over: u8) -> Option<Point> {
+        if at.x < 0 || at.x + columns > self.width {
+            return None;
+        }
+        let apart = self.row(at.x - 1, at.y, columns + 2).iter().all(|&has| has != NAME);
+        let fits = |has: u8| match over {
+            FREE => has == FREE,
+            LINE => has == FREE || has == LINE,
+            _ => has != NAME,
+        };
+        let cells = self.row(at.x, at.y, columns);
+        if apart && !cells.is_empty() && cells.iter().all(|&has| fits(has)) {
+            cells.fill(NAME);
+            return Some(at);
+        }
+        None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn folder(name: &str, files: u32) -> Piece {
+        let mut below: Vec<Piece> =
+            (0..files).map(|n| Piece::file(format!("{name}{n}"), u64::from(files - n))).collect();
+        for (key, piece) in (0..).zip(&mut below) {
+            piece.key = key;
+        }
+        Piece::folder(name, below)
+    }
+
+    #[test]
+    fn a_folder_draws_its_largest_and_the_rest_in_one_and_opens_more() {
+        let middle = Piece::folder("r", vec![folder("f", 500)]);
+        let mut opened = HashMap::new();
+        let dots = cut(&middle, &[], &opened, (&FINE, FINE.most));
+        assert_eq!(dots.len(), 1 + 1 + FINE.of_folder + 1);
+        let rest = dots.last().unwrap();
+        assert_eq!((rest.shape, rest.smaller as usize), (Shape::Rest, 500 - FINE.of_folder));
+        assert_eq!(rest.path, [0, GATHERED]);
+        assert_eq!(
+            rest.size + dots[2..dots.len() - 1].iter().map(|d| d.size).sum::<u64>(),
+            middle.size
+        );
+        opened.insert(dots[1].id, 1);
+        assert_eq!(
+            cut(&middle, &[], &opened, (&FINE, FINE.most)).len(),
+            1 + 1 + FINE.of_folder * 4 + 1
+        );
+    }
+
+    #[test]
+    fn a_dot_keeps_its_name_when_its_folder_goes_to_the_middle() {
+        let mut inner = folder("in", 3);
+        inner.key = 7;
+        let middle = Piece::folder("r", vec![inner.clone()]);
+        let outer = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most));
+        let entered = cut(&inner, &[7], &HashMap::new(), (&FINE, FINE.most));
+        let ids = |dots: &[Dot]| dots.iter().map(|d| d.id).collect::<Vec<_>>();
+        assert_eq!(ids(&outer)[1..], ids(&entered));
+    }
+}

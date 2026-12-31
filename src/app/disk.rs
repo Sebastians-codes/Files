@@ -15,7 +15,7 @@ use super::{Files, Msg, Spot, format};
 use crate::ops::{self, Op, Step};
 use crate::read::{Count, Within};
 use crate::settings::View as ViewKind;
-use crate::usage::{Piece, Saved, Scan, Source, UsageEvent, UsageView};
+use crate::usage::{Cut, Piece, Saved, Scan, Source, UsageEvent, UsageView};
 
 /// Past this many, the oldest count that no tab shows is let go.
 const KEPT: usize = 4;
@@ -56,13 +56,13 @@ impl Shown {
             |path: &Path| Some(self.way(path)?.into_iter().map(|(key, _)| key).collect::<Vec<_>>());
         let source = self.source();
         if let Some(keys) = keys(path) {
-            let piece = source(&keys)?;
+            let piece = source(&keys, Cut::Rings)?;
             return Some((keys, piece));
         }
         // a way leads to folders only: a file is one of its folder's pieces
         let mut keys = keys(path.parent()?)?;
         let name = path.file_name()?.to_string_lossy();
-        for piece in source(&keys)?.below.into_iter().filter(|piece| piece.name == name) {
+        for piece in source(&keys, Cut::Rings)?.below.into_iter().filter(|piece| piece.name == name) {
             keys.push(piece.key);
             // two names on the disk can be written the same
             if self.path(&keys).as_deref() == Some(path) {
@@ -75,8 +75,8 @@ impl Shown {
 
     fn source(&self) -> Source {
         match self.clone() {
-            Self::Old(saved) => Box::new(move |keys| saved.piece(keys)),
-            Self::Live(scan) => Box::new(move |keys| scan.piece(keys)),
+            Self::Old(saved) => Box::new(move |keys, cut| saved.piece(keys, cut)),
+            Self::Live(scan) => Box::new(move |keys, cut| scan.piece(keys, cut)),
         }
     }
 }

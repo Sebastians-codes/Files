@@ -10,7 +10,7 @@ use std::os::unix::fs::{DirBuilderExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use super::arcs::{LEVELS, Piece};
+use super::arcs::{Cut, LEVELS, Piece, deepen};
 
 /// The first bytes; a file of another kind or version is not read.
 const MAGIC: &[u8] = b"files-usage 1\n";
@@ -57,10 +57,13 @@ impl Saved {
         keys.iter().try_fold(&self.tree, |node, &key| node.below.get(usize::try_from(key).ok()?))
     }
 
-    /// The folder `keys` lead to from the root, as deep as the rings go.
-    pub fn piece(&self, keys: &[u64]) -> Option<Piece> {
+    /// The folder `keys` lead to from the root, cut as `cut` wants it.
+    pub fn piece(&self, keys: &[u64], cut: Cut) -> Option<Piece> {
         let node = self.node(keys)?;
-        let mut piece = build(node, LEVELS, node.size / 180);
+        let mut piece = match cut {
+            Cut::Rings => build(node, LEVELS, node.size / 180),
+            Cut::Web => web(node),
+        };
         piece.key = keys.last().copied().unwrap_or(0);
         // worded as the list words what it folds away, so that nothing changes when the new
         // count takes over
@@ -131,6 +134,32 @@ impl Saved {
         let tree = take(&mut rest, &mut left, 0)?;
         rest.is_empty().then(|| Self { at, root: root.to_owned(), tree })
     }
+}
+
+/// What is below `node` as the graph takes it.
+fn web(node: &Node) -> Piece {
+    // nodes by the way to them, so that the heap can order them
+    let mut found = vec![node];
+    deepen(build(node, 0, 0), 0usize, usize::MAX, |n, cap| {
+        let mut rest = Piece::default();
+        let mut below = Vec::new();
+        for (key, node) in found[n].below.iter().enumerate() {
+            if node.smaller > 0 || below.len() >= cap {
+                rest.smaller = rest.smaller.saturating_add(node.smaller.max(1));
+                rest.size = rest.size.saturating_add(node.size);
+                rest.files = rest.files.saturating_add(node.files);
+                continue;
+            }
+            let mut piece = build(node, 0, 0);
+            piece.key = key as u64;
+            let inside = (!node.below.is_empty()).then(|| {
+                found.push(node);
+                found.len() - 1
+            });
+            below.push((piece, inside));
+        }
+        (below, rest)
+    })
 }
 
 fn build(node: &Node, depth: u32, least: u64) -> Piece {
