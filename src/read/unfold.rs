@@ -289,7 +289,7 @@ impl Unfolded {
         all.settled = settled;
         let reads = |shown: &Shown| matches!(shown.state, State::Reading);
         let known = |branch: &Branch| branch.shown.as_ref().is_some_and(|shown| !reads(shown));
-        if matches!(all.state, State::Ready) && !(settled && self.branches.iter().all(known)) {
+        if matches!(all.state, State::Ready) && !self.branches.iter().all(known) {
             all.state = State::Reading;
         }
         all.branches = Some(Arc::new(branches));

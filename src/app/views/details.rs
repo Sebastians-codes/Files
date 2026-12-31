@@ -252,8 +252,7 @@ impl Shows {
 
 fn row(
     canvas: &mut Canvas<'_>,
-    (x, y): (i32, i32),
-    unfolded: Option<bool>,
+    (x, y, unfolded): (i32, i32, Option<bool>),
     (entry, name): (&Entry<'_>, &str),
     shows: Shows,
     c: &Columns,
@@ -486,7 +485,7 @@ pub fn paint(
         let tree = listing.shown.as_ref().filter(|shown| shown.is_tree());
         let x = tree.map_or(2, |shown| sign_x(columns.name_end, shown.depth_of(&entry)));
         let unfolded = tree.and_then(|shown| shown.unfolded(&entry));
-        row(canvas, (x, y(at)), unfolded, (&entry, &name), shows(at), &columns, known, found);
+        row(canvas, (x, y(at), unfolded), (&entry, &name), shows(at), &columns, known, found);
     }
 }
 
