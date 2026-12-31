@@ -11,7 +11,7 @@ mod blend;
 mod book;
 pub mod code;
 mod contents;
-mod cut;
+pub mod cut;
 mod doc;
 mod epub;
 mod find;

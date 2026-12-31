@@ -269,7 +269,7 @@ impl Files {
         for right in [used, !used] {
             rows[usize::from(right)] = self.lay(ui, right, &mut wanted);
         }
-        self.ask_pictures(wanted);
+        self.ask_pictures(ui, wanted);
         // a folder that both show is painted as large as the larger needs it
         let larger = self.half(true).mode().tile() > self.half(false).mode().tile();
         let mut drawn = HashSet::new();

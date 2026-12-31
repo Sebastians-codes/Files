@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Drag, DragData, DropEffect, MenuItem, Offer, Ui};
+use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, Offer, Ui};
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
@@ -46,6 +46,11 @@ impl Carried {
     fn sources(&self, into: &Path) -> Vec<PathBuf> {
         let moves = |path: &&PathBuf| path.parent() != Some(into) && !into.starts_with(path);
         self.paths.iter().filter(moves).cloned().collect()
+    }
+
+    /// Whether `into` is one of them or lies in one.
+    pub(super) fn holds(&self, into: &Path) -> bool {
+        self.paths.iter().any(|path| into.starts_with(path))
     }
 
     /// Whether all of them lie on the disk `into` is on.
@@ -160,12 +165,20 @@ impl Files {
             mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
             paths,
         };
-        let count = carried.paths.len();
+        let (count, taken) = (carried.paths.len(), carried.paths.iter().cloned().collect());
         let files = carried.leaving();
-        let data = DragData { payload: Box::new(carried), label, count, lift: None };
+        let look = DragLook { coming: true, ..DragLook::default() };
+        let said = label.clone();
+        let data =
+            DragData { payload: Box::new(carried), label, count, look, ..DragData::default() };
         let begun = ui.begin_drag(pane, data, Point::new(event.x, event.y));
-        if let Some(files) = files.filter(|_| begun) {
-            ui.drag_files(files);
+        if begun {
+            // before the look: with it the drag is ready to leave the window
+            if let Some(files) = files {
+                ui.drag_files(files);
+            }
+            self.dress_drag(ui, press.at, &said, taken);
+            self.status(ui);
         }
         begun
     }
@@ -321,6 +334,7 @@ impl Files {
                     false => format!("{verb} {what} to {to}"),
                 }
             });
+        self.says = self.says.take().or_else(|| self.taken_said());
         let rests = spot.and_then(|spot| Some((spot.into, spot.opens?)));
         if self.rest.as_ref().map(|rest| &rest.0) != rests.as_ref() {
             if let Some((_, timer)) = self.rest.take() {
@@ -339,6 +353,7 @@ impl Files {
         if let Some((_, timer)) = self.rest.take() {
             ui.cancel(timer);
         }
+        self.undress_drag(ui);
         self.status(ui);
     }
 
@@ -397,6 +412,7 @@ mod tests {
         let carried = |unpacked| Carried {
             paths: vec!["/a/b".into()],
             folders: false,
+            all_folders: false,
             mounts: Vec::new(),
             unpacked,
         };

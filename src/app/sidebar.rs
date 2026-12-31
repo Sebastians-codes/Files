@@ -11,7 +11,7 @@ use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::carry;
-use super::paint::{ink, row_colors};
+use super::paint::{ink, row_colors, target_colors};
 use super::places::Act;
 use super::{Files, Msg, format};
 use crate::desktop::drives::{DriveKind, Usage, Volume};
@@ -159,8 +159,12 @@ impl Widget<Files> for Sidebar {
                         *path == cx.app.seen_in_use().path && !matches!(role, Role::Connect);
                     // a drive that is not mounted has nothing to show yet
                     let away = matches!(role, Role::Drive(v) if v.mounted.is_none());
-                    let hover = self.over == Some(at) || cx.hovered() && self.hover == Some(at);
-                    let (fg, lit) = row_colors(canvas, current);
+                    let into = self.over == Some(at);
+                    let hover = into || cx.hovered() && self.hover == Some(at);
+                    let (fg, lit) = match into {
+                        true => target_colors(theme),
+                        false => row_colors(canvas, current),
+                    };
                     let bg = if current || hover { lit } else { theme.panel_bg };
                     let band = Rect::new(0, y, width, 1);
                     if current || hover {
@@ -184,7 +188,10 @@ impl Widget<Files> for Sidebar {
                     let said = width::of_text(&free);
                     let fits = said > 0 && 5 + width::of_text(name) + 2 + said < width;
                     let room = if fits { width - 8 - said } else { width - 6 };
-                    canvas.text_fit(5, y, room, name, ink(fg, bg));
+                    let wrote = canvas.text_fit(5, y, room, name, ink(fg, bg));
+                    if into {
+                        canvas.style(5, y, wrote, Style::BOLD);
+                    }
                     if fits {
                         canvas.text(width - 1 - said, y, &free, ink(theme.dim, bg));
                     }
@@ -254,7 +261,8 @@ impl Widget<Files> for Sidebar {
                     self.armed.take_if(|(.., from)| *from != (event.x, event.y))
                 {
                     let payload = Box::new(Marked(address));
-                    let data = DragData { payload, label, count: 1, lift: None };
+                    let data =
+                        DragData { payload, label, count: 1, lift: None, ..DragData::default() };
                     let me = cx.ui.me();
                     cx.ui.begin_drag(me, data, qxtui::Point::new(event.x, event.y));
                     return true;
@@ -337,14 +345,17 @@ impl Widget<Files> for Sidebar {
             return DropEffect::Link;
         }
         self.point(cx, None);
-        let over = item_at(&cx.app.places, at.y + self.top).filter(|&at| holds(&cx.app.places[at]));
+        let over = item_at(&cx.app.places, at.y + self.top);
+        // the list of recent files takes none, and is one to say so
         let over = over.and_then(|at| match &cx.app.places[at] {
-            Item::Place { path, .. } => Some((at, path.clone())),
+            Item::Place { path, role: Role::Recent, .. } => Some((at, path.clone())),
+            item @ Item::Place { path, .. } if holds(item) => Some((at, path.clone())),
             _ => None,
         });
         let effect =
-            over.as_ref().map_or(DropEffect::None, |(_, path)| cx.app.drop_effect(drag, path));
+            over.as_ref().map_or(DropEffect::None, |(_, path)| cx.app.drop_answer(drag, path));
         let over = over.filter(|_| effect != DropEffect::None);
+        drag.makes_way |= over.is_some();
         if let Some((_, into)) = &over {
             let spot = carry::Spot { into: into.clone(), opens: None, marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
