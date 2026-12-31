@@ -428,6 +428,28 @@ fn the_page_says_a_new_text_and_stays_where_it_was() {
 }
 
 #[test]
+fn each_column_has_a_switch_and_the_widths_written_by_hand_stay() {
+    let mut room = Room::new("column-switches", "view = details\ncolumns = kind:8,size:12\n");
+    room.app.open_settings(&mut room.ui);
+    let columns = |room: &Room| room.app.settings.columns.clone();
+    for (title, now) in [
+        ("Modified", "modified,kind:8,size:12"),
+        ("Kind", "modified,size:12"),
+        ("Permissions", "modified,size:12,permissions"),
+        ("Modified", "size:12,permissions"),
+    ] {
+        let view = room.ui.get_mut(room.app.page.unwrap()).unwrap();
+        assert!(view.select(title), "{title}");
+        key(&mut room.ui, &mut room.app, Key::Space);
+        assert_eq!(columns(&room), now);
+    }
+    key(&mut room.ui, &mut room.app, Key::Escape);
+    room.rest();
+    let head = room.screen();
+    assert!(head.contains("Permissions") && !head.contains("Modified"), "{head}");
+}
+
+#[test]
 fn a_view_chosen_for_a_folder_of_pictures_stays_and_is_nobody_elses() {
     use crate::settings::View;
     // where all folders share one view, there is none of its own to keep

@@ -4,6 +4,7 @@
 use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
+use super::views::Column;
 use super::{Files, Msg, format, path_rows, place_preview, start};
 use crate::settings::{OPTIONS, Preview, Settings, Start, Values};
 
@@ -54,6 +55,18 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
     }
 }
 
+/// A switch for each column a list can have. Their order and widths are for the file.
+fn columns() -> Vec<Setting<Files>> {
+    let switch = |column: Column| {
+        Setting::toggle(
+            column.title(),
+            move |app: &Files| column.is_in(&app.settings.columns),
+            move |_| Msg::Column(column),
+        )
+    };
+    Column::ALL.into_iter().map(switch).collect()
+}
+
 impl Files {
     pub fn open_settings(&mut self, ui: &mut Ui<Self>) {
         let mut sections: Vec<(&str, Vec<Setting<Files>>)> = Vec::new();
@@ -61,10 +74,10 @@ impl Files {
             if option.group.is_empty() || NOT_YET.contains(&option.name) {
                 continue;
             }
-            let item = row(self, at);
+            let rows = if option.name == "columns" { columns() } else { vec![row(self, at)] };
             match sections.last_mut() {
-                Some((group, items)) if *group == option.group => items.push(item),
-                _ => sections.push((option.group, vec![item])),
+                Some((group, items)) if *group == option.group => items.extend(rows),
+                _ => sections.push((option.group, rows)),
             }
         }
         let sections =
@@ -115,7 +128,7 @@ impl Files {
         }
         self.save();
         self.keep_tabs();
-        if (before.columns, before.start_folder) != (now.columns, now.start_folder) {
+        if before.start_folder != now.start_folder {
             self.write_page_anew(ui, OPTIONS[at].title);
         }
     }

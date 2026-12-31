@@ -362,7 +362,7 @@ pub const OPTIONS: &[Setting] = &[
     Setting {
         name: "thumbnail-limit",
         group: "Views",
-        title: "No thumbnail for files over (MB)",
+        title: "No thumbnail for files over (MB, 0: no limit)",
         values: || Values::Number,
         get: |s| s.thumbnail_limit.to_string(),
         set: |s, word| put(&mut s.thumbnail_limit, word.parse().ok()),
@@ -381,7 +381,7 @@ pub const OPTIONS: &[Setting] = &[
     setting!(choice "List", "dates", "Dates", dates: Dates),
     Setting {
         name: "columns",
-        group: "List",
+        group: "Columns",
         title: "Columns",
         values: || Values::Text,
         get: |s| s.columns.clone(),
