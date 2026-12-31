@@ -16,7 +16,7 @@ const KEYS: &str = "Behaviour";
 
 /// Choices of the others that do nothing yet.
 const NOT_YET_CHOICES: &[(&str, &str)] =
-    &[("view", "compact"), ("view", "gallery"), ("view", "columns"), ("view", "tree")];
+    &[("view", "compact"), ("view", "gallery"), ("view", "tree")];
 
 #[cfg(test)]
 mod tests;
@@ -116,7 +116,8 @@ impl Files {
             self.pictures.forget();
             self.peeks.forget();
         }
-        self.look_again();
+        // another view for all folders is meant for this one too
+        self.look_again(before.view == now.view);
         if before.rows != now.rows {
             for bar in self.panes.path.into_iter().chain([self.panes.page_path]) {
                 if let Some(style) = ui.style_mut(bar.raw()) {

@@ -4,6 +4,7 @@
 use std::sync::Arc;
 
 use qxtui::core::Ui;
+use qxtui::geom::Point;
 use qxtui::core::keymap::{Chord, Command, Hit, Keymap, Stroke, keys_text};
 use qxtui::terminal::{Key, KeyEvent, KeyKind};
 use qxtui::text::fuzzy;
@@ -98,6 +99,8 @@ commands! {
     ToggleView "toggle_view" "Switch between list and grid" ROWS "v";
     ListView "list_view" "Show as a list" ALL "Ctrl+1";
     GridView "grid_view" "Show as a grid" ALL "Ctrl+2";
+    ColumnsView "columns_view" "Show as columns" ALL "";
+    Views "view_menu" "View…" ROWS "w";
     Bigger "bigger" "Larger pictures" GRID "+, =";
     Smaller "smaller" "Smaller pictures" GRID "-";
     Hidden "hidden" "Show or hide hidden files" ROWS "Ctrl+H, .";
@@ -286,14 +289,18 @@ impl Files {
             Do::Wider => self.resize_preview(ui, 2),
             Do::Narrower => self.resize_preview(ui, -2),
             Do::ToggleView => self.toggle_grid(),
-            Do::ListView | Do::GridView => {
+            Do::Views => {
+                let pane = ui.rect(self.panes.folder[usize::from(self.sides().right)]);
+                self.view_menu(ui, Point::new(pane.x + 2, pane.y + 1));
+            }
+            Do::ListView | Do::GridView | Do::ColumnsView => {
                 if disk {
                     self.leave_usage(ui);
                 }
-                self.set_view(if what == Do::GridView {
-                    ViewKind::Grid
-                } else {
-                    ViewKind::Details
+                self.set_view(match what {
+                    Do::GridView => ViewKind::Grid,
+                    Do::ColumnsView => ViewKind::Columns,
+                    _ => ViewKind::Details,
                 });
             }
             Do::Bigger => self.resize_grid(1),

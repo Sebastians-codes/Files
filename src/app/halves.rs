@@ -10,7 +10,7 @@ use qxtui::widgets::Split;
 
 use super::commands::Do;
 use super::places::ShelfKind;
-use super::views::{self, Mode, Pane};
+use super::views::{Mode, Pane};
 use super::{Files, LEAST_BESIDE, Msg, Spot, Tab};
 use crate::ops::Op;
 use crate::usage::UsageView;
@@ -35,7 +35,7 @@ impl Tab {
 
     /// How the folder is drawn in the room this half has.
     pub(super) fn mode(&self) -> Mode {
-        views::mode(self.view, self.width)
+        self.mode_in(self.width)
     }
 }
 

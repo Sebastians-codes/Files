@@ -12,6 +12,7 @@ use qxtui::terminal::MouseEvent;
 use super::model::Take;
 use super::{Files, Msg, peek};
 use crate::ops::{Op, in_drive_trash};
+use crate::read::State;
 use crate::settings::Drag as Rule;
 
 /// How long a drag rests on a folder before it is opened.
@@ -108,6 +109,9 @@ pub struct Press {
     /// picked must not unpick the rest, which is to be carried along.
     held_back: Option<Take>,
     opens: bool,
+    /// The entry it is on where that is in a column beside the folder in use, and whether it
+    /// is a folder.
+    beside: Option<(PathBuf, bool)>,
 }
 
 impl Press {
@@ -131,7 +135,40 @@ impl Files {
         let plain = !event.ctrl && !event.shift;
         let one = self.settings.clicks == crate::settings::Clicks::One;
         let held_back = picked.then_some(how);
-        Some(Press { at, from: (event.x, event.y), held_back, opens: plain && one })
+        Some(Press { at, from: (event.x, event.y), held_back, opens: plain && one, beside: None })
+    }
+
+    /// A press on an entry of another column.
+    pub fn may_carry_beside(&self, event: &MouseEvent, path: PathBuf, folder: bool) -> Press {
+        let from = (event.x, event.y);
+        Press { at: 0, from, held_back: None, opens: false, beside: Some((path, folder)) }
+    }
+
+    /// Takes into use the folder `path` lies in, with the cursor on it.
+    pub fn go_beside(&mut self, ui: &mut Ui<Self>, path: &Path) {
+        let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
+        self.open(ui, folder.to_owned());
+        self.listing_mut().seek(vec![name.to_owned()]);
+    }
+
+    /// Has the row menu of `path` open at `at` when its folder, just taken into use, shows it.
+    pub fn menu_once_there(&mut self, path: PathBuf, at: Point) {
+        self.menu_due = Some((path, at, self.listing().touched()));
+    }
+
+    /// Opens the menu that waits for its row, or forgets it once it can't come any more.
+    pub(super) fn open_menu_due(&mut self, ui: &mut Ui<Self>) {
+        let Some((path, at, touched)) = self.menu_due.take() else { return };
+        let listing = self.listing();
+        if listing.touched() != touched || path.parent() != Some(self.tab().folder.path()) {
+            return;
+        }
+        if listing.targets() == std::slice::from_ref(&path) {
+            return self.row_menu(ui, at);
+        }
+        if listing.shown.as_ref().is_none_or(|shown| matches!(shown.state, State::Reading)) {
+            self.menu_due = Some((path, at, touched));
+        }
     }
 
     /// The pointer moved with the button held: a drag, once it left the cell of the press.
@@ -145,7 +182,14 @@ impl Files {
         if (event.x, event.y) == press.from {
             return false;
         }
-        let paths = self.listing().targets();
+        let paths = match &press.beside {
+            Some((path, _)) => vec![path.clone()],
+            None => self.listing().targets(),
+        };
+        let folders = match &press.beside {
+            Some((_, folder)) => *folder,
+            None => self.listing().targets_hold_folder(),
+        };
         // what is taken out of the trash by hand would leave its record behind
         if paths.iter().any(|path| self.is_trash(path)) {
             return false;
@@ -153,7 +197,7 @@ impl Files {
         let label = match &paths[..] {
             [] => return false,
             [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
-            many => format!("{} {}", many.len(), self.kind_of_targets()),
+            many => format!("{} {}", many.len(), if folders { "items" } else { "files" }),
         };
         let unpacked = self.members_of(&paths);
         if self.in_archive() && unpacked.is_none() {
@@ -161,8 +205,11 @@ impl Files {
         }
         let carried = Carried {
             unpacked,
-            folders: self.listing().targets_hold_folder(),
-            all_folders: self.listing().targets_all_folders(),
+            folders,
+            all_folders: match &press.beside {
+                Some((_, folder)) => *folder,
+                None => self.listing().targets_all_folders(),
+            },
             mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
             paths,
         };
@@ -179,12 +226,12 @@ impl Files {
         begun
     }
 
-    fn kind_of_targets(&self) -> &'static str {
-        if self.listing().targets_hold_folder() { "items" } else { "files" }
-    }
-
     /// The press ended where it began, so it was a click.
     pub fn clicked(&mut self, ui: &mut Ui<Self>, press: Press, at: Option<usize>) {
+        if let Some((path, _)) = &press.beside {
+            self.go_beside(ui, path);
+            return self.changed(ui);
+        }
         if at != Some(press.at) {
             return;
         }
