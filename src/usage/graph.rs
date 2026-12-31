@@ -1759,7 +1759,7 @@ mod tests {
         // more folders in the middle than stand around it on their own, and folders in them
         let many = (0..40).map(|n| {
             let below = (0..n % 7).map(|m| folder(&format!("s{n}-{m}"), 1 + m * 5)).collect();
-            Piece::folder(&format!("folder {n}"), below)
+            Piece::folder(format!("folder {n}"), below)
         });
         let mut below: Vec<Piece> = many.chain([folder("files", 200)]).collect();
         for (key, piece) in (0..).zip(&mut below) {
