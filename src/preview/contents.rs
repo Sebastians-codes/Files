@@ -1,12 +1,13 @@
 //! The chapters of a paper or a book, listed beside it.
 
 use qxtui::core::canvas::Canvas;
-use qxtui::core::theme::ThemeRole;
 use qxtui::render::{TextStyle, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::{Point, Rect};
 
+use super::bar;
 use super::scroll::Rows;
+use super::tones::Surface;
 
 /// From this width on the list shows by itself: what is read keeps its room beside it.
 const SPARE: i32 = 116;
@@ -87,7 +88,7 @@ impl Contents {
     }
 
     /// Paints it into `area`; what is read is at `at`.
-    pub fn paint(&mut self, canvas: &mut Canvas<'_>, area: Rect, at: usize) {
+    pub fn paint(&mut self, canvas: &mut Canvas<'_>, area: Rect, at: usize, surface: &Surface) {
         self.area = Rect { w: area.w - 2, ..area };
         self.rows.fit(area.h, self.chapters.len() as i32);
         let current = self.current(at);
@@ -97,27 +98,35 @@ impl Contents {
                 self.rows.reveal(current as i32);
             }
         }
-        let bg = canvas.color(ThemeRole::PanelBg);
-        let plain = TextStyle { fg: canvas.color(ThemeRole::Text), bg, bold: false };
-        let dim = TextStyle { fg: canvas.color(ThemeRole::Dim), ..plain };
-        canvas.vline(area.right() - 2, area.y, area.h, canvas.color(ThemeRole::Border), '│');
+        let Surface { tones, ground, masks } = *surface;
+        let plain = TextStyle { fg: tones.text, bg: ground, bold: false };
+        let dim = TextStyle { fg: tones.dim, ..plain };
+        // written row by row: a line drawn without a ground takes the panel's
+        for y in area.y..area.bottom() {
+            canvas.text(area.right() - 2, y, "│", TextStyle { fg: tones.track, ..plain });
+        }
         canvas.scrolls(Rect { w: area.w - 3, ..area }, self.rows.first());
         let shown = self.chapters.iter().enumerate().skip(self.rows.first() as usize);
         for (y, (number, chapter)) in (area.y..area.bottom()).zip(shown) {
             let is_current = Some(number) == current;
-            let style = match chapter.depth {
-                _ if is_current => {
-                    TextStyle { fg: canvas.color(ThemeRole::Accent), bold: true, ..plain }
-                }
+            let mut style = match chapter.depth {
+                _ if is_current => TextStyle { fg: tones.accent, bold: true, ..plain },
                 0 => plain,
                 _ => dim,
             };
+            // the one that is read lies on a bar's body, the one pointed at on a lighter one
+            let fill = match () {
+                () if is_current => Some(tones.body),
+                () if Some(number) == self.under => Some(tones.body.mix(tones.text, 0.08)),
+                () => None,
+            };
+            if let Some(fill) = fill {
+                bar::pill(canvas, Rect::new(area.x, y, area.w - 3, 1), fill, ground, masks);
+                style.bg = fill;
+            }
             // a deep one still has room for its words
             let x = area.x + indent(chapter).min(area.w / 2);
             canvas.text_fit(x, y, area.right() - 4 - x, &chapter.title, style);
-            if Some(number) == self.under && !is_current {
-                canvas.hover_band(Rect::new(area.x, y, area.w - 3, 1));
-            }
         }
         self.rows.draw(canvas, area.right() - 3, area.y);
     }

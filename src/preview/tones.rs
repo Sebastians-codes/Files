@@ -1,7 +1,7 @@
 //! The colours of the viewer and of what floats on a picture, made from the theme's.
 
-use qxtui::Color;
 use qxtui::core::theme::Theme;
+use qxtui::{Color, Size};
 
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Tones {
@@ -16,6 +16,15 @@ pub struct Tones {
     pub accent: Color,
     /// On the accent.
     pub on_accent: Color,
+}
+
+/// What something written in cells stands on, and can be drawn with.
+#[derive(Clone, Copy, Debug)]
+pub struct Surface {
+    pub tones: Tones,
+    pub ground: Color,
+    /// A cell's size where shapes and signs can be drawn.
+    pub masks: Option<Size>,
 }
 
 impl Tones {

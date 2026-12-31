@@ -60,7 +60,7 @@ use qxtui::{Point, Size};
 use crate::desktop::{self, bookmarks, drives, network, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types, ViewerEvent};
-use crate::read::{Folder, Look, Shown, Sort, State, Within};
+use crate::read::{Category, Entry, Folder, Look, Shown, Sort, State, Within};
 use crate::settings::{self, FolderView, Folders, Settings, View as ViewKind};
 use crate::usage::{UsageEvent, UsageView};
 use before::Before;
@@ -238,6 +238,7 @@ pub enum Msg {
     Preview(PreviewEvent),
     /// The viewer, on these files.
     View(open::Way),
+    ViewedWay(open::Way),
     Viewed(ViewerEvent),
     /// The line between the folder and the preview was moved.
     PreviewSized,
@@ -264,6 +265,10 @@ pub enum Msg {
     TrashNow(Id<Modal<Files>>, Vec<PathBuf>),
     OpenWith(bool),
     Programs(actions::Programs),
+    /// The row's menu, with the desktop's program for its file where the menu offers it.
+    RowMenu(Point, PathBuf, Option<open::Program>),
+    OpenIn(open::Program),
+    ViewedProgram(PathBuf, Option<open::Program>),
     /// These with that program, which is to stay the one for this type if one is named.
     With(Vec<PathBuf>, String, Option<String>),
     Extract,
@@ -372,6 +377,8 @@ pub struct Files {
     /// The file the preview or the viewer was last given, as it was then.
     previewing: Previewed,
     open: Option<open::Open>,
+    /// How many files were opened: what comes late is told by it.
+    turn: u64,
     types: Types,
     thumbs: Thumbs,
     /// Set while the half not in use is drawn or scrolled.
@@ -911,7 +918,7 @@ impl Files {
         ui.open(ContextMenu::new(items.collect(), at));
     }
 
-    fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
+    fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool, program: Option<open::Program>) {
         let item = |label: &str, key: &str, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
             item.hint = (!key.is_empty()).then(|| key.to_owned());
@@ -963,6 +970,10 @@ impl Files {
                 }
                 if !self.archives().is_empty() {
                     items.insert(1, item("Unpack here", "", Msg::Extract));
+                }
+                if let Some(program) = program {
+                    let label = format!("Open in {}", program.name);
+                    items.insert(1, item(&label, "", Msg::OpenIn(program)));
                 }
                 items
             }
@@ -1067,6 +1078,7 @@ impl Files {
         let now = self.here().map(|(path, _)| (path, self.stamp())).filter(|_| !self.in_archive());
         let changed = matches!((&self.previewing, &now),
             (Some(was), Some(now)) if was.0 == now.0 && was.1 != now.1);
+        let moved = self.previewing.as_ref().map(|was| &was.0) != now.as_ref().map(|is| &is.0);
         self.previewing = now.clone();
         if self.open.is_some() {
             if let Some((path, _)) = now.filter(|_| changed) {
@@ -1074,6 +1086,7 @@ impl Files {
             }
             return;
         }
+        let near = moved.then(|| self.beside_cursor());
         ui.with(self, self.panes.side, |preview, cx| match now {
             None => preview.clear(cx),
             Some((path, _)) => {
@@ -1081,8 +1094,24 @@ impl Files {
                 if changed {
                     preview.look_again(cx);
                 }
+                if let Some(near) = near {
+                    preview.ahead(cx, &near);
+                }
             }
         });
+    }
+
+    /// The videos the cursor is likely to go to next, the likeliest first: they take long to
+    /// start. Anything else ready early would flash by when the keys pass it.
+    fn beside_cursor(&self) -> Vec<PathBuf> {
+        let listing = self.listing();
+        let (Some(at), Some(shown)) = (listing.cursor_row(), listing.shown.as_ref()) else {
+            return Vec::new();
+        };
+        let near = [Some(at + 1), at.checked_sub(1), Some(at + 2)];
+        let near = near.into_iter().flatten().filter_map(|at| listing.entry(at));
+        let is_video = |entry: &Entry<'_>| Category::of(entry.kind, entry.name) == Category::Video;
+        near.filter(is_video).map(|entry| shown.path_of(&entry)).collect()
     }
 
     fn previewed(&mut self, ui: &mut Ui<Self>, event: PreviewEvent) {
@@ -1519,6 +1548,17 @@ impl App for Files {
             }
             Msg::OpenWith(always) => self.open_with(ui, always),
             Msg::Programs(found) => self.pick_program(ui, found),
+            Msg::RowMenu(at, path, program) => {
+                // the cursor may have left meanwhile
+                if self.open.is_none() && self.here().is_some_and(|(here, _)| here == path) {
+                    self.menu(ui, at, true, program);
+                }
+            }
+            Msg::OpenIn(program) => {
+                let paths = self.listing().targets();
+                self.open_in(ui, program, paths);
+            }
+            Msg::ViewedProgram(path, program) => self.viewed_program(ui, &path, program),
             Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
             Msg::Extract => self.extract_here(ui),
             Msg::Unlock(archive, into, only, word) => {
@@ -1563,6 +1603,7 @@ impl App for Files {
             }
             Msg::Preview(event) => self.previewed(ui, event),
             Msg::View(way) => self.view(ui, way),
+            Msg::ViewedWay(way) => self.viewed_way(ui, way),
             Msg::Viewed(event) => self.viewed(ui, event),
             Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Search => self.open_find(ui, Within::Names),
@@ -1912,6 +1953,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         known: HashMap::new(),
         previewing: None,
         open: None,
+        turn: 0,
         types,
         thumbs,
         permissions: Default::default(),
@@ -2912,6 +2954,25 @@ pub(super) mod tests {
         key(&mut ui, &mut app, Key::Escape);
         until(&mut ui, &mut app, |app| app.open.is_none());
         assert_eq!(side(&mut ui, &app), shown);
+    }
+
+    #[test]
+    fn the_preview_beside_reads_the_videos_next_to_the_cursor_ahead() {
+        let (mut ui, mut app, home) = window("app-ahead");
+        for name in ["o1.mp4", "o2.mp4", "o3.mp4", "o4.txt"] {
+            std::fs::write(home.join(name), name).unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 6);
+        press(&mut ui, &mut app, 'i', false);
+        for _ in 0..3 {
+            key(&mut ui, &mut app, Key::Right);
+        }
+        ui.frame(&mut app, &mut Vec::new());
+        let side = ui.get_mut(app.panes.side).unwrap();
+        let name = |path: &Path| path.file_name().unwrap().to_str().unwrap().to_owned();
+        let shown = side.path().map(name).unwrap();
+        let expected: Vec<String> = side.expected().iter().map(|path| name(path)).collect();
+        assert_eq!((shown.as_str(), expected), ("o2.mp4", vec!["o3.mp4".into(), "o1.mp4".into()]));
     }
 
     #[test]

@@ -23,6 +23,7 @@ use super::doc::{Doc, Place, Source, leads_out};
 use super::find::MOST;
 use super::flow::{self, BETWEEN, Block, INSET, Kind, Laid, Room, What};
 use super::scroll::Rows;
+use super::tones::Surface;
 
 /// Longer lines are hard to read.
 const WIDEST: i32 = 80;
@@ -403,7 +404,14 @@ impl Book {
     }
 
     /// Paints it into `area`, on the ground `bg`.
-    pub fn paint(&mut self, canvas: &mut Canvas<'_>, area: Rect, bg: Color, cell: Option<Size>) {
+    pub fn paint(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        area: Rect,
+        surface: &Surface,
+        cell: Option<Size>,
+    ) {
+        let bg = surface.ground;
         self.fit(area, cell);
         let (list, page) = (self.list.w, self.page);
         self.paint_rows(canvas, bg);
@@ -411,7 +419,7 @@ impl Book {
         if list > 0 {
             let at = self.place().target();
             if let Some(contents) = &mut self.contents {
-                contents.paint(canvas, self.list, at);
+                contents.paint(canvas, self.list, at, surface);
             }
         }
     }

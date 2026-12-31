@@ -33,6 +33,7 @@ use super::prose::Prose;
 use super::stage::{LOUDER, Pointed, Setting, Stage, clock};
 use super::text::Text;
 use super::thumbs::{Edge, Thumb, Thumbs};
+use super::tones::Surface;
 use super::tool::Failed;
 
 use media::{Opened, Room, open};
@@ -65,6 +66,7 @@ const WHEELED: u32 = 6;
 const RESTED: u32 = 7;
 const LEFT: u32 = 8;
 const HELD: u32 = 9;
+const LIT: u32 = 10;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -188,6 +190,8 @@ pub struct Preview {
     /// The bar goes when this ends, and by this.
     leaves: Option<AnimId>,
     fading: Option<AnimId>,
+    /// What is written on the bar waits for the frame with the bar's body, at most this long.
+    lights: Option<AnimId>,
     /// Runs since the wheel went on to another file.
     wheeled: Option<AnimId>,
     /// Runs while the pointer has only just come to a sign of the bar.
@@ -246,6 +250,8 @@ enum Said {
     /// Of the content with this number.
     Read(u64, Read),
     Drawn(Arc<Loupe>),
+    /// The terminal has the moving picture of the content with this number.
+    Moving(u64, Picture),
     Sharp(u64, Vec<Arc<Level>>),
     Letters(u64, Option<(Size, Vec<u8>)>),
 }
@@ -319,6 +325,7 @@ impl Preview {
             clock: None,
             leaves: None,
             fading: None,
+            lights: None,
             wheeled: None,
             rests: None,
             begins: None,
@@ -478,6 +485,14 @@ impl Preview {
         });
     }
 
+    /// Whether what shows is read, a text or a paper, rather than looked at.
+    pub fn is_read(&self) -> bool {
+        matches!(
+            self.content,
+            Content::Code(_) | Content::Prose(_) | Content::Book(_) | Content::Pages(_)
+        )
+    }
+
     /// It is to have `size` cells, all of the window if it is to be `whole`. What is on the screen
     /// stays as it is until there is a picture for that, a few milliseconds and [`HOLDS`] at
     /// most: then [`PreviewEvent::Filled`] says so. Asked again before that, all stays as it is.
@@ -528,6 +543,11 @@ impl Preview {
     /// The file asked for last.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn expected(&self) -> &[PathBuf] {
+        &self.likely
     }
 
     /// The file on the screen, which is an earlier one while the one asked for is being read.
@@ -1132,6 +1152,7 @@ impl Preview {
             return;
         }
         let set = Setting { masks, ..self.setting(canvas.theme(), graphics.colors, graphics.cell) };
+        let surface = Surface { tones: set.tones, ground: bg, masks };
         match &mut self.content {
             Content::None => {}
             Content::Words(words) => {
@@ -1142,12 +1163,12 @@ impl Preview {
             Content::Prose(prose) => prose.paint(canvas, area, bg),
             Content::Book(book) => {
                 let cell = picture_cell(graphics.colors, graphics.cell);
-                book.paint(canvas, area, bg, cell);
+                book.paint(canvas, area, &surface, cell);
             }
             Content::Media(stage) => stage.paint(canvas, area, &set),
             Content::Pages(pages) => pages.paint(canvas, bg),
         }
-        self.paint_reading(canvas, list, foot.filter(|_| self.find.is_none()));
+        self.paint_reading(canvas, list, foot.filter(|_| self.find.is_none()), &surface);
         if let (Some(find), Some(y)) = (&mut self.find, foot) {
             let found = match &self.content {
                 Content::Code(code) => (!self.searching).then(|| code.matches()),
@@ -1270,7 +1291,11 @@ where
             cx.ui.repaint();
             return true;
         }
-        let arrows = !self.steps;
+        // in the large view a text is read: up and down go through it, however short it is,
+        // and never on to another file
+        let is_read = self.viewer && self.is_read();
+        let rises = matches!(key.key, Key::Up | Key::Down);
+        let arrows = !self.steps || (is_read && rises);
         let used = match &mut self.content {
             Content::Code(code) => code.key(key, arrows),
             Content::Prose(prose) => prose.key(key, arrows),
@@ -1278,7 +1303,7 @@ where
             Content::Pages(pages) => pages.key(key, arrows),
             _ => !key.ctrl && !key.alt && self.media_key(cx, key),
         };
-        if used {
+        if used || (is_read && rises && !key.ctrl && !key.alt) {
             return true;
         }
         if key.is_ctrl('f') {
@@ -1362,9 +1387,13 @@ where
 
     // the buttons and lines of a video's or a sound's bar
     fn pointer_shape(&self, cx: &View<'_, A>, at: Point) -> Option<PointerShape> {
-        let Content::Media(stage) = &self.content else { return None };
         let rect = cx.rect();
-        stage.at(Point::new(at.x - rect.x, at.y - rect.y)).map(|_| PointerShape::Hand)
+        let at = Point::new(at.x - rect.x, at.y - rect.y);
+        let on_sign = match &self.content {
+            Content::Media(stage) => stage.at(at).is_some(),
+            _ => self.find.is_none() && self.is_button(at),
+        };
+        on_sign.then_some(PointerShape::Hand)
     }
 
     /// Two clicks are on the same thing on one sign, on one row of a text, and on one picture.
@@ -1395,7 +1424,7 @@ where
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, _to: WidgetId) {
-        if self.pointer_left_list() {
+        if self.pointer_left_reading() {
             cx.ui.repaint();
         }
         if let Content::Book(book) = &mut self.content
@@ -1460,6 +1489,7 @@ where
             }
             WHEELED => self.wheeled = None,
             HELD => self.filled(cx),
+            LIT => self.light_up(cx),
             RESTED => {
                 self.rests = None;
                 self.tell();
@@ -1572,7 +1602,12 @@ where
             Said::Playing(number, note) => return self.playing(cx, number, note),
             Said::There(number, seen) => return self.there(cx, number, seen),
             Said::Drawn(loupe) => return self.seen(cx, &loupe),
-            Said::Sharp(part, _) | Said::Letters(part, _) if part != self.part => return,
+            Said::Moving(part, _) | Said::Sharp(part, _) | Said::Letters(part, _)
+                if part != self.part =>
+            {
+                return;
+            }
+            Said::Moving(_, picture) => return self.moved(cx, picture),
             Said::Sharp(_, levels) => return self.sharp(levels),
             Said::Letters(_, drawn) => {
                 self.letters(cx, drawn);
