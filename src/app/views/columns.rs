@@ -14,7 +14,7 @@ use qxtui::render::{Style, TextStyle};
 use super::super::kind::Kind;
 use super::super::paint::{calm_colors, ink, row_colors};
 use super::super::place_look;
-use super::{Files, Mode, Shape, cut};
+use super::{Files, Mode, Shape, pale};
 use crate::app::Msg;
 use crate::read::{Folder, Group, Look, Shown};
 
@@ -236,7 +236,7 @@ fn row(
         canvas.part(Part::Row(bg), area, state);
         canvas.fill_rect(area, bg);
     }
-    let cut = cut(cx.app, &entry);
+    let cut = pale(cx.app, &entry);
     let strong = ink(if cut { theme.dim } else { fg }, ground);
     let kind = Kind::of(entry.kind, entry.name);
     let tint = if cut { theme.dim } else { kind.colour(theme) };
@@ -288,7 +288,7 @@ pub fn paint(
     hover: (Option<usize>, Option<(usize, usize)>),
 ) {
     let seen = cx.app.seen();
-    let (listing, calm, step) = (seen.listing, seen.calm, seen.step);
+    let (listing, calm, step) = (seen.listing, seen.calm, seen.spacing.step);
     for at in shown {
         let Some(list) = &listing.shown else { break };
         let area = flow.rect(at, listing.offset);

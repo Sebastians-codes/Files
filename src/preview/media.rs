@@ -325,6 +325,11 @@ pub(super) fn decoder(
 ) -> Command {
     let mut command = Command::new("ffmpeg");
     command.args(["-nostdin", "-v", "error"]);
+    if rate.is_some() {
+        // a thread per core holds as many frames back before the first one comes out; four
+        // keep up with any video that is played here
+        command.args(["-threads", "4"]);
+    }
     if from > 0.0 {
         // half a frame early: rounding must not step past the frame wanted
         let from = (from - rate.map_or(0.0, |rate| 0.5 / rate)).max(0.0);
@@ -519,7 +524,7 @@ pub fn letters(
 }
 
 /// Any text as the value of a filter's option: read once as that, and once as a filter.
-fn quoted(line: &str) -> String {
+pub fn quoted(line: &str) -> String {
     let guard = |line: &str, special: &str| {
         let mut out = String::with_capacity(line.len() + 8);
         for char in line.chars() {

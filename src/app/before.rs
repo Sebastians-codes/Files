@@ -14,7 +14,7 @@ use qxtui::core::{Id, Ui};
 use super::halves::Sides;
 use super::model::Listing;
 use super::places::ShelfKind;
-use super::views::{self, Mode, Wanted};
+use super::views::{self, Mode, Spacing, Wanted};
 use super::{Files, Msg};
 use crate::read::State;
 use crate::settings::{FolderView, View as ViewKind};
@@ -43,7 +43,7 @@ struct Left {
     path: PathBuf,
     listing: Listing,
     view: FolderView,
-    step: i32,
+    spacing: Spacing,
     shelf: Option<ShelfKind>,
     depth: Option<usize>,
     walk: Vec<views::Pillar>,
@@ -61,8 +61,7 @@ pub struct Seen<'a> {
     pub path: &'a Path,
     pub listing: &'a Listing,
     pub view: FolderView,
-    /// The rows from one line of the list to the next.
-    pub step: i32,
+    pub spacing: Spacing,
     /// The shelf it is, where it shows no folder.
     pub shelf: Option<ShelfKind>,
     /// How many folders it lies in, and those shown beside it in columns.
@@ -105,7 +104,7 @@ impl Files {
                 path: &left.path,
                 listing: &left.listing,
                 view: left.view,
-                step: left.step,
+                spacing: left.spacing,
                 shelf: left.shelf,
                 depth: left.depth,
                 walk: views::Walk::Kept(&left.walk),
@@ -120,7 +119,7 @@ impl Files {
             path: tab.folder.path(),
             listing: &tab.listing,
             view: tab.view,
-            step: self.step_of(tab),
+            spacing: self.spacing_of(tab),
             shelf: tab.shelf.as_ref().map(|shelf| shelf.kind),
             depth: tab.depth(),
             walk: views::Walk::Live(&tab.walk),
@@ -172,7 +171,7 @@ impl Files {
                 path: seen.path.to_owned(),
                 listing: seen.listing.clone(),
                 view: seen.view,
-                step: seen.step,
+                spacing: seen.spacing,
                 shelf: seen.shelf,
                 depth: seen.depth,
                 walk: seen.walk.iter().cloned().collect(),
@@ -281,7 +280,7 @@ impl Files {
         for right in [used, !used] {
             rows[usize::from(right)] = self.lay(ui, right, &mut wanted);
         }
-        self.ask_pictures(wanted);
+        self.ask_pictures(ui, wanted);
         // a folder that both show is painted as large as the larger needs it
         let larger = self.half(true).mode().tile() > self.half(false).mode().tile();
         let mut drawn = HashSet::new();
@@ -305,8 +304,8 @@ impl Files {
         let room = self.room(ui, right, kept);
         self.look_at_side(right);
         self.tab_mut().width = room.w;
-        let (mode, step) = (self.tab().mode(), self.step_of(self.tab()));
-        let flow = views::flow(self.listing(), mode, step, room.w);
+        let (mode, spacing) = (self.tab().mode(), self.spacing_of(self.tab()));
+        let flow = views::flow(self.listing(), mode, spacing, room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
         if room.w < 1 || room.h <= flow.shape.head {
             return None;

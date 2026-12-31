@@ -13,9 +13,11 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use qxtui::Size;
 use qxtui::core::{Cancel, Picture};
 
-use super::folder_art::{self, Image, Tones};
+use super::folder_art::{self, Pose, Tones};
+use super::image::Image;
 use super::kept::{Most, trim};
 use super::lanes::{Lanes, Work};
+use super::paint::PALE;
 use crate::desktop::places::PlaceKind;
 use crate::preview::{Edge, Failed, Thumb, Thumbs, Types, media};
 use crate::read::{Watch, watch_folder};
@@ -67,7 +69,24 @@ pub struct Look {
     pub known: Option<PlaceKind>,
     pub size: Size,
     pub tones: Tones,
+    /// How far up what is inside has come, and how far the folder is open, in steps.
     pub step: u8,
+    pub open: u8,
+    pub pale: bool,
+}
+
+impl Look {
+    /// The folder looking so, with these photos in it.
+    pub fn draw(self, photos: &[Image]) -> Image {
+        let part = |step: u8| f32::from(step) / super::views::STEPS;
+        let pose = Pose { rise: part(self.step), open: part(self.open) };
+        let (w, h) = (self.size.w as usize, self.size.h as usize);
+        let mut image = folder_art::folder(self.known, photos, pose, w, h, self.tones);
+        if self.pale {
+            image.fade(PALE, None);
+        }
+        image
+    }
 }
 
 pub struct Held {
@@ -205,10 +224,7 @@ impl Peeks {
         std::thread::spawn(move || {
             loop {
                 let Job { path, look, photos } = painting.next();
-                let rise = f32::from(look.step) / super::views::STEPS;
-                let (w, h) = (look.size.w as usize, look.size.h as usize);
-                let image = folder_art::folder(look.known, &photos, rise, w, h, look.tones);
-                told(News::Painted(path, look, image));
+                told(News::Painted(path, look, look.draw(&photos)));
             }
         });
     }

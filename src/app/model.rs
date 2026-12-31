@@ -109,6 +109,12 @@ impl Listing {
         entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
     }
 
+    /// The bytes of the files among [`Listing::targets`].
+    pub fn taken_bytes(&self) -> u64 {
+        let lone = self.lone_row().and_then(|at| self.entry(at)).filter(|e| !e.is_folder());
+        lone.and_then(|e| e.facts).map_or_else(|| self.picked_bytes(), |facts| facts.size)
+    }
+
     /// Whether there is a folder among [`Listing::targets`].
     pub fn targets_hold_folder(&self) -> bool {
         let Some(shown) = &self.shown else { return false };
@@ -116,6 +122,15 @@ impl Listing {
             return self.lone_row().and_then(|at| shown.get(at)).is_some_and(|e| e.is_folder());
         }
         shown.iter().any(|e| self.picked.contains(&e.id) && e.is_folder())
+    }
+
+    /// Whether an action would take folders and nothing else.
+    pub fn targets_all_folders(&self) -> bool {
+        let Some(shown) = &self.shown else { return false };
+        if self.picked.is_empty() {
+            return self.targets_hold_folder();
+        }
+        shown.iter().filter(|e| self.picked.contains(&e.id)).all(|e| e.is_folder())
     }
 
     /// What an action takes: the rows shown as selected, in the order shown.

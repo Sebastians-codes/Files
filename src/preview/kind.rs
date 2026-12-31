@@ -108,6 +108,11 @@ impl Kind {
 
     /// Whether opening such a file shows it in the viewer.
     pub fn has_view(self) -> bool {
+        !matches!(self, Kind::Archive | Kind::Font | Kind::Binary)
+    }
+
+    /// Whether it is looked at rather than read: a picture, a video or a sound.
+    pub fn is_media(self) -> bool {
         matches!(self, Kind::Picture(_) | Kind::Video(_) | Kind::Sound(_))
     }
 

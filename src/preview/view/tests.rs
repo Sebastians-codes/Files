@@ -8,8 +8,10 @@ use qxtui::core::{Id, Ui};
 
 use super::*;
 use crate::preview::bar::Does;
+use crate::preview::stage::Coming;
 use crate::testing::Keeper;
 
+mod book;
 mod paper;
 
 /// Takes the sound and lets nobody hear it.
@@ -62,6 +64,7 @@ impl Rig {
                 ("wav", "audio/x-wav"),
                 ("pdf", "application/pdf"),
                 ("gif", "image/gif"),
+                ("html", "text/html"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -448,6 +451,30 @@ fn a_video_keeps_its_own_size_when_its_thumbnail_comes() {
     let picture = stage.placed().picture;
     assert_eq!((picture.w, picture.h, stage.is_small), (30, 10, false));
     assert!(stage.small.is_some(), "nothing to show beside the bar's round ends");
+}
+
+#[test]
+fn a_late_old_picture_leaves_the_one_that_is_coming() {
+    let mut rig = Rig::new("view-late-picture");
+    let photo = rig.ffmpeg("a.png", &["color=red:s=320x200", "-frames:v", "1"]);
+    rig.show(&photo);
+    rig.settle();
+    rig.with(|preview, cx| {
+        let [old, new] = [(); 2].map(|()| cx.ui.video(Size::new(8, 8), Pixels::Rgba).0);
+        let id = new.id();
+        let Content::Media(stage) = &mut preview.content else { panic!("no stage") };
+        let fit = stage.fit.unwrap();
+        stage.coming = Some(Coming { id, picture: None, fit, loupe: None });
+        // asked for another size twice, a video on its way stays on it
+        stage.stay();
+        assert!(stage.coming.is_some(), "the video was given up");
+        preview.moved(cx, old);
+        let Content::Media(stage) = &preview.content else { panic!("no stage") };
+        assert!(stage.coming.is_some(), "the old one took it away");
+        preview.moved(cx, new);
+        let Content::Media(stage) = &preview.content else { panic!("no stage") };
+        assert_eq!(stage.picture.as_ref().map(|picture| picture.id()), Some(id));
+    });
 }
 
 #[test]

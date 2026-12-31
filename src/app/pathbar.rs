@@ -238,10 +238,10 @@ impl Widget<Files> for PathBar {
             }
             _ => None,
         };
-        let effect = part.as_ref().map_or(DropEffect::None, |path| cx.app.drop_effect(drag, path));
+        let effect = part.as_ref().map_or(DropEffect::None, |path| cx.app.drop_answer(drag, path));
         let lit = (effect != DropEffect::None).then_some(at.x);
         if let Some(into) = part.filter(|_| lit.is_some()) {
-            let spot = carry::Spot { into, opens: Some(self.side) };
+            let spot = carry::Spot { into, opens: Some(self.side), marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
         if std::mem::replace(&mut self.hover, lit) != lit {

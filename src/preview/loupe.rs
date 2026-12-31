@@ -65,6 +65,8 @@ struct State {
     levels: Vec<Arc<Level>>,
     /// Fits its room, whatever that is.
     fits: bool,
+    /// Whether the frame on the screen has the bar's body.
+    has_bar: bool,
 }
 
 impl Loupe {
@@ -82,6 +84,7 @@ impl Loupe {
             since: None,
             levels: vec![Arc::new(fitted)],
             fits: true,
+            has_bar: false,
         };
         Self { side, room, state: Mutex::new(state), changed: Condvar::new() }
     }
@@ -104,6 +107,7 @@ impl Loupe {
             since: None,
             levels: state.levels.clone(),
             fits: state.fits,
+            has_bar: false,
         };
         Self { side: self.side, room, state: Mutex::new(state), changed: Condvar::new() }
     }
@@ -126,6 +130,11 @@ impl Loupe {
         if self.state().laid != laid {
             self.with(|state| state.laid = laid);
         }
+    }
+
+    /// Whether the frame on the screen has the bar's body, all of it.
+    pub fn has_bar(&self) -> bool {
+        self.state().has_bar
     }
 
     /// The picture made for another room, unless it is there at its own size.
@@ -264,9 +273,9 @@ impl Loupe {
         });
     }
 
-    /// Draws it into `frames` until [`Loupe::stop`]. `seen` is called once there is something.
-    pub fn show(&self, mut frames: Frames, seen: impl FnOnce()) {
-        let mut seen = Some(seen);
+    /// Draws it into `frames` until [`Loupe::stop`]. `seen` is called once there is something,
+    /// and whenever the bar's body is back in it.
+    pub fn show(&self, mut frames: Frames, seen: impl Fn()) {
         let mut frame: Vec<u8> = Vec::new();
         let mut shown: Option<(Eye, Laid, Room, usize)> = None;
         loop {
@@ -292,8 +301,10 @@ impl Loupe {
                     Laid { picture, radius, ..laid }.paint(&mut pixels);
                 }
                 if frames.put(&frame, size.w as usize * 4) {
-                    shown = Some(new);
-                    if let Some(seen) = seen.take() {
+                    let is_first = shown.replace(new).is_none();
+                    let has_bar = laid.of == size && laid.has_bar();
+                    let had_bar = std::mem::replace(&mut self.state().has_bar, has_bar);
+                    if is_first || has_bar && !had_bar {
                         seen();
                     }
                 }

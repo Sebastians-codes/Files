@@ -185,11 +185,11 @@ fn read_recent(dirs: &crate::desktop::Dirs) -> Loaded {
 
 impl Files {
     fn trash_folder(&self) -> PathBuf {
-        self.env.ops.data.join("Trash/files")
+        self.env.trash_folder()
     }
 
     pub(super) fn recent_file(&self) -> PathBuf {
-        self.env.desktop.data_home.join("recently-used.xbel")
+        self.env.recent_file()
     }
 
     /// Which shelf a tab at `path` shows.
@@ -582,6 +582,26 @@ impl Files {
         self.edit_marks(ui, |marks| marks.push(mark));
     }
 
+    /// Keeps `folders` in the sidebar ahead of the bookmark `before`, or last; those that
+    /// are in it already move there.
+    pub(super) fn mark_at(&mut self, ui: &mut Ui<Self>, folders: &[PathBuf], before: Option<&str>) {
+        let kept = |path: &PathBuf| {
+            let held = self.marks.iter().find(|mark| mark.path().as_ref() == Some(path));
+            held.map_or_else(|| uri::from_path(path), |mark| mark.uri.clone())
+        };
+        let addresses: Vec<String> = folders.iter().map(kept).collect();
+        self.move_marks(ui, &addresses, before);
+    }
+
+    pub(super) fn move_marks(
+        &mut self,
+        ui: &mut Ui<Self>,
+        addresses: &[String],
+        before: Option<&str>,
+    ) {
+        self.edit_marks(ui, |marks| place_marks(marks, addresses, before));
+    }
+
     fn edit_marks(
         &mut self,
         ui: &mut Ui<Self>,
@@ -819,6 +839,22 @@ fn ask(ui: &mut Ui<Files>, question: &network::Question, reply: mpsc::Sender<Opt
         ModalEvent::Dismissed => Some(act(Act::Answer(modal, reply.clone(), None))),
         ModalEvent::Moved => None,
     });
+}
+
+/// Puts the bookmarks of `addresses`, new ones among them, ahead of `before`.
+fn place_marks(marks: &mut Vec<bookmarks::Bookmark>, addresses: &[String], before: Option<&str>) {
+    let at = before.and_then(|before| marks.iter().position(|mark| mark.uri == before));
+    let at = at.unwrap_or(marks.len());
+    let at = at - marks[..at].iter().filter(|mark| addresses.contains(&mark.uri)).count();
+    let taken: Vec<_> = addresses
+        .iter()
+        .map(|address| {
+            let held = marks.iter().find(|mark| mark.uri == *address).cloned();
+            held.unwrap_or_else(|| bookmarks::Bookmark { uri: address.clone(), label: None })
+        })
+        .collect();
+    marks.retain(|mark| !addresses.contains(&mark.uri));
+    marks.splice(at..at, taken);
 }
 
 #[cfg(test)]

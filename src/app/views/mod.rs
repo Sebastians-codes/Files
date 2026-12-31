@@ -4,8 +4,8 @@
 mod columns;
 pub use columns::{Held, Pillar, Walk};
 mod details;
-pub use details::Column;
 pub(super) use details::excerpt;
+pub use details::{Column, permissions};
 mod flow;
 pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
@@ -15,16 +15,18 @@ pub use grid::STEPS;
 pub use grid::signs;
 
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
 use qxtui::core::canvas::{Canvas, PartState};
-use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, View, Widget};
+use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Ui, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
-pub use grid::{draw_folders, file_covers, fitting, folder_covers, has_pictures, resized, want};
+pub use grid::{
+    draw_folders, file_covers, fitting, folder_covers, has_pictures, middle, resized, want,
+};
 
 use super::carry;
 use super::model::Listing;
@@ -34,7 +36,7 @@ use super::places::ShelfKind;
 use super::{Files, Tab, rows};
 use crate::preview::Edge;
 use crate::read::{Entry, State};
-use crate::settings::{FolderView, GridSize, View as ViewKind};
+use crate::settings::{FolderView, GridSize, Rows, View as ViewKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -62,12 +64,20 @@ pub fn mode(view: FolderView, width: i32, depth: Option<usize>) -> Mode {
     }
 }
 
-/// Where the rows of `listing` go. `step`: the rows from one line of the list to the next.
-pub fn flow(listing: &Listing, mode: Mode, step: i32, width: i32) -> Flow {
+/// How close entries stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spacing {
+    /// The rows from one line of the list to the next.
+    pub step: i32,
+    pub rows: Rows,
+}
+
+/// Where the rows of `listing` go.
+pub fn flow(listing: &Listing, mode: Mode, spacing: Spacing, width: i32) -> Flow {
     let shape = match mode {
-        Mode::Details => details::flow(width, step),
-        Mode::Grid(size) => grid::flow(size, width),
-        Mode::Columns(place) => columns::flow(place, step),
+        Mode::Details => details::flow(width, spacing),
+        Mode::Grid(size) => grid::flow(size, spacing.rows, width),
+        Mode::Columns(place) => columns::flow(place, spacing.step),
     };
     shape.lay(starts(listing), listing.len())
 }
@@ -133,13 +143,14 @@ pub(super) fn note(tab: &Tab) -> Option<String> {
     Some(note.to_owned())
 }
 
-fn cut(app: &Files, entry: &Entry<'_>) -> bool {
+/// Whether it is cut or being dragged.
+fn pale(app: &Files, entry: &Entry<'_>) -> bool {
     let shown = app.seen().listing.shown.as_ref();
-    shown.is_some_and(|shown| app.is_cut(&shown.path_of(entry)))
+    shown.is_some_and(|shown| app.is_pale(&shown.path_of(entry)))
 }
 
 /// What a drop at a place would go into: the folder of the entry there, or of the column.
-struct Under {
+struct Target {
     into: PathBuf,
     /// The row of the folder in use that is it.
     row: Option<usize>,
@@ -147,17 +158,17 @@ struct Under {
     beside: Option<(usize, usize)>,
 }
 
-fn under(app: &Files, size: qxtui::Size, at: qxtui::Point) -> Option<Under> {
+fn under(app: &Files, size: qxtui::Size, at: qxtui::Point) -> Option<Target> {
     if let Some((column, pillar)) = Pane::beside(app, size, at.x) {
-        let row = pillar.row_at(at.y, app.step_of(app.tab()), size.h).filter(|row| row.2);
+        let row = pillar.row_at(at.y, app.spacing_of(app.tab()).step, size.h).filter(|row| row.2);
         let beside = row.as_ref().map(|row| (column, row.0));
         let into = row.map_or_else(|| pillar.path.to_path_buf(), |row| row.1);
-        return Some(Under { into, row: None, beside });
+        return Some(Target { into, row: None, beside });
     }
     let row = Pane::index(app, size.w, at.x, at.y)?;
     let entry = app.listing().entry(row).filter(Entry::is_folder)?;
     let into = app.listing().shown.as_ref()?.path_of(&entry);
-    Some(Under { into, row: Some(row), beside: None })
+    Some(Target { into, row: Some(row), beside: None })
 }
 
 /// What the tiles that show want pictures of.
@@ -169,15 +180,30 @@ pub struct Wanted {
     wish: Option<Wish>,
 }
 
+#[cfg(test)]
+impl Wanted {
+    /// The names of the files, and which folders are to show theirs.
+    pub fn said(&self) -> String {
+        let names = self.pictures.iter().filter_map(|(path, _)| path.file_name());
+        format!("{:?} {:?}", names.collect::<Vec<_>>(), self.wish.map(|wish| wish.shown))
+    }
+}
+
 impl Files {
     /// Asks for what all sides want at once: one asking alone would have the other's given up.
-    pub(super) fn ask_pictures(&mut self, mut wanted: Wanted) {
+    pub(super) fn ask_pictures(&mut self, ui: &mut Ui<Files>, mut wanted: Wanted) {
         // both may show the same
         if self.tabs[self.current].other.is_some() {
             let (mut pictures, mut folders) = (HashSet::new(), HashSet::new());
             wanted.pictures.retain(|one| pictures.insert(one.clone()));
             wanted.folders.retain(|one| folders.insert(one.clone()));
         }
+        let pale = |(path, time): &(PathBuf, i128)| {
+            let shows = self.is_pale(path) && self.pictures.of(path).is_some();
+            wanted.edge.filter(|_| shows).map(|edge| (path.clone(), *time, edge))
+        };
+        let pale = wanted.pictures.iter().filter_map(pale).collect();
+        self.want_pale(ui, pale);
         match wanted.edge {
             Some(edge) => self.pictures.want(wanted.pictures, edge),
             None => self.pictures.rest(),
@@ -189,6 +215,14 @@ impl Files {
     }
 }
 
+/// The entries the pointer is over.
+#[derive(Clone, Copy)]
+struct Under {
+    /// The folder that what is dragged would go into.
+    into: Option<usize>,
+    hover: Option<usize>,
+}
+
 pub struct Pane {
     /// The side of the window it is on.
     right: bool,
@@ -198,7 +232,7 @@ pub struct Pane {
     /// A press that may yet become a drag.
     press: Option<carry::Press>,
     /// The folder that what is dragged over the window would go into.
-    over: Option<usize>,
+    over: Option<(usize, PathBuf)>,
     /// The column and row beside the folder in use under the pointer, and under a drag.
     beside: Option<(usize, usize)>,
     over_beside: Option<(usize, usize)>,
@@ -228,7 +262,7 @@ impl Pane {
             return None;
         }
         let tab = app.tab();
-        let flow = flow(&tab.listing, tab.mode_in(width), app.step_of(tab), width);
+        let flow = flow(&tab.listing, tab.mode_in(width), app.spacing_of(tab), width);
         flow.at(x, y, tab.listing.offset)
     }
 
@@ -343,7 +377,7 @@ impl Widget<Files> for Pane {
         let at = usize::try_from(item).ok()?;
         cx.app.look_at_side(self.right);
         let tab = cx.app.tab();
-        let flow = flow(&tab.listing, tab.mode_in(self.width), cx.app.step_of(tab), self.width);
+        let flow = flow(&tab.listing, tab.mode_in(self.width), cx.app.spacing_of(tab), self.width);
         let tile = flow.rect(at, tab.listing.offset);
         cx.app.aside.set(false);
         let pane = cx.rect();
@@ -370,29 +404,35 @@ impl Widget<Files> for Pane {
         };
         // beside search results lies no folder of theirs
         let beside_results = under.is_none() && cx.app.tab().find.is_some();
-        let effect = match beside_results && drag.offer().is_none() {
+        // where a folder is taken the pointer is over that folder, which is no refusal yet
+        let own = under.is_some() && cx.app.taken.holds(&into);
+        let effect = match beside_results && drag.offer().is_none() || own {
             true => DropEffect::None,
-            false => cx.app.drop_effect(drag, &into),
+            false => cx.app.drop_answer(drag, &into),
         };
         let takes = effect != DropEffect::None;
-        let over = under.as_ref().filter(|_| takes).and_then(|under| under.row);
         let beside = under.as_ref().filter(|_| takes).and_then(|under| under.beside);
+        let row = under.as_ref().filter(|_| takes).and_then(|under| under.row);
+        drag.makes_way |= row.is_some() || beside.is_some();
         let whole = placed && takes && under.is_none();
+        let over = row.map(|row| (row, into.clone()));
         if takes {
-            let opens = over.or(beside.map(|beside| beside.1)).map(|_| Some(self.right));
-            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens });
+            let opens = row.or(beside.map(|beside| beside.1)).map(|_| Some(self.right));
+            *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens, marks: false });
         }
         cx.app.aside.set(false);
-        if (self.over, self.over_beside, self.whole) != (over, beside, whole) {
-            (self.over, self.over_beside, self.whole) = (over, beside, whole);
+        self.comes_over(cx, over, whole);
+        if std::mem::replace(&mut self.over_beside, beside) != beside {
             cx.ui.repaint();
         }
         effect
     }
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
-        (self.over, self.over_beside, self.whole) = (None, None, false);
-        cx.ui.repaint();
+        self.comes_over(cx, None, false);
+        if self.over_beside.take().is_some() {
+            cx.ui.repaint();
+        }
     }
 
     fn dropped(
@@ -423,13 +463,31 @@ impl Widget<Files> for Pane {
 }
 
 impl Pane {
+    /// What is dragged would go into the folder `over` it is over, or into the `whole` shown.
+    fn comes_over(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        over: Option<(usize, PathBuf)>,
+        whole: bool,
+    ) {
+        if self.over == over && self.whole == whole {
+            return;
+        }
+        fn path(over: &Option<(usize, PathBuf)>) -> Option<&Path> {
+            over.as_ref().map(|(_, path)| path.as_path())
+        }
+        cx.app.open_under(&mut cx.ui, path(&self.over), path(&over));
+        (self.over, self.whole) = (over, whole);
+        cx.ui.repaint();
+    }
+
     fn draw(&mut self, cx: &View<'_, Files>, canvas: &mut Canvas<'_>) {
         let theme = canvas.theme();
         self.width = canvas.width();
         canvas.fill(theme.panel_bg);
         let seen = cx.app.seen();
         let (listing, mode) = (seen.listing, mode(seen.view, canvas.width(), seen.depth));
-        let flow = flow(listing, mode, seen.step, canvas.width());
+        let flow = flow(listing, mode, seen.spacing, canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
         if let Some(note) = cx.app.note() {
             canvas.text_centered(canvas.height() / 2, &note, ink(theme.dim, theme.panel_bg));
@@ -442,12 +500,16 @@ impl Pane {
         };
         canvas.scrolls(Rect::new(left, head, bar - left, height), flow.scrolled(view.offset));
         let shown = flow.shown(view.offset, canvas.height());
-        let hover = self.over.or_else(|| self.hover.filter(|_| cx.hovered()));
+        let under = Under {
+            into: self.over.as_ref().map(|over| over.0),
+            hover: self.hover.filter(|_| cx.hovered()),
+        };
         match mode {
-            Mode::Details => details::paint(cx, canvas, &flow, shown, hover),
-            Mode::Grid(size) => grid::paint(cx, canvas, size, &flow, shown, hover),
+            Mode::Details => details::paint(cx, canvas, &flow, shown, under),
+            Mode::Grid(size) => grid::paint(cx, canvas, size, &flow, shown, under),
             Mode::Columns(place) => {
                 let beside = self.over_beside.or_else(|| self.beside.filter(|_| cx.hovered()));
+                let hover = under.into.or(under.hover);
                 columns::paint(cx, canvas, place, &flow, shown, (hover, beside));
             }
         }
@@ -482,8 +544,7 @@ impl Pane {
         }
         let tab = cx.app.tab();
         let mode = tab.mode_in(rect.w);
-        let step = cx.app.step_of(tab);
-        let flow = flow(&tab.listing, mode, step, rect.w);
+        let flow = flow(&tab.listing, mode, cx.app.spacing_of(tab), rect.w);
         let bar = match mode {
             Mode::Columns(place) => place.x + place.wide - 1,
             _ => rect.w - 1,
@@ -526,6 +587,9 @@ impl Pane {
                 }
                 None => {
                     let at = Pane::index(cx.app, rect.w, x, y);
+                    if at.is_some() {
+                        cx.app.expect_drag(&mut cx.ui);
+                    }
                     return std::mem::replace(&mut self.hover, at) != at;
                 }
             },
@@ -544,6 +608,9 @@ impl Pane {
             MouseKind::Press => {
                 let at = Pane::index(cx.app, rect.w, x, y);
                 self.press = cx.app.may_carry(event, at);
+                if self.press.is_some() {
+                    cx.app.expect_drag(&mut cx.ui);
+                }
                 if self.press.as_ref().is_some_and(carry::Press::holds_back) {
                 } else if !rows::press(cx, event, at) {
                     return false;
@@ -565,7 +632,7 @@ impl Pane {
         y: i32,
     ) -> bool {
         let height = cx.ui.rect().h;
-        let step = cx.app.step_of(cx.app.tab());
+        let step = cx.app.spacing_of(cx.app.tab()).step;
         let pillar = &mut cx.app.tab_mut().walk[column].pillar;
         let found = pillar.row_at(y, step, height);
         match event.kind {

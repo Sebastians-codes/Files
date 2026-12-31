@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Drag, DragData, DropEffect, MenuItem, Offer, Ui};
+use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, Offer, Ui};
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
@@ -22,6 +22,7 @@ pub struct Carried {
     pub paths: Vec<PathBuf>,
     /// Some of them are folders: they are not all "files" then.
     folders: bool,
+    all_folders: bool,
     /// The mount table as the drag began. The kernel answers it at once, where a question
     /// to a disk could hang.
     mounts: Vec<u8>,
@@ -30,10 +31,27 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// As it would be with `folder` on a disk of its own.
+    #[cfg(test)]
+    pub fn across(&self, folder: &Path) -> Self {
+        let mounts = format!("1 0 8:1 / / rw\n2 1 8:2 / {} rw\n", folder.display()).into_bytes();
+        Self { paths: self.paths.clone(), unpacked: self.unpacked.clone(), mounts, ..*self }
+    }
+
+    /// All of them, where each is a folder of the disk: what can be kept in the sidebar.
+    pub fn only_folders(&self) -> Option<&[PathBuf]> {
+        (self.all_folders && self.unpacked.is_none()).then_some(&self.paths)
+    }
+
     /// Those of them that a drop into `into` would do something with.
     fn sources(&self, into: &Path) -> Vec<PathBuf> {
         let moves = |path: &&PathBuf| path.parent() != Some(into) && !into.starts_with(path);
         self.paths.iter().filter(moves).cloned().collect()
+    }
+
+    /// Whether `into` is one of them or lies in one.
+    pub(super) fn holds(&self, into: &Path) -> bool {
+        self.paths.iter().any(|path| into.starts_with(path))
     }
 
     /// Whether all of them lie on the disk `into` is on.
@@ -77,6 +95,8 @@ pub struct Spot {
     pub into: PathBuf,
     /// Resting here opens it, in the half of this side; `None`: the half in use.
     pub opens: Option<Option<bool>>,
+    /// It would be kept in the sidebar, and nothing moved.
+    pub marks: bool,
 }
 
 /// A press that may become a drag, or a click.
@@ -165,12 +185,24 @@ impl Files {
         let carried = Carried {
             unpacked,
             folders,
+            all_folders: match &press.beside {
+                Some((_, folder)) => *folder,
+                None => self.listing().targets_all_folders(),
+            },
             mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
             paths,
         };
-        let count = carried.paths.len();
-        let data = DragData { payload: Box::new(carried), label, count, lift: None };
-        ui.begin_drag(pane, data, Point::new(event.x, event.y))
+        let (count, taken) = (carried.paths.len(), carried.paths.iter().cloned().collect());
+        let look = DragLook { coming: true, ..DragLook::default() };
+        let said = label.clone();
+        let data =
+            DragData { payload: Box::new(carried), label, count, look, ..DragData::default() };
+        let begun = ui.begin_drag(pane, data, Point::new(event.x, event.y));
+        if begun {
+            self.dress_drag(ui, press.at, &said, taken);
+            self.status(ui);
+        }
+        begun
     }
 
     /// The press ended where it began, so it was a click.
@@ -294,7 +326,10 @@ impl Files {
         let spot = drag.target().and_then(|_| self.spot.borrow().clone());
         self.says =
             spot.as_ref().zip(drag.payload().downcast_ref::<Carried>()).map(|(spot, carried)| {
-                let sources = carried.sources(&spot.into);
+                let sources = match spot.marks {
+                    true => carried.paths.clone(),
+                    false => carried.sources(&spot.into),
+                };
                 let what = match &sources[..] {
                     [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                     many => format!(
@@ -313,11 +348,15 @@ impl Files {
                     Some(name) => name.to_string_lossy().into_owned(),
                     None => "/".to_owned(),
                 };
+                if spot.marks {
+                    return format!("Add {what} to the sidebar");
+                }
                 match super::inside::within(&spot.into) {
                     true => super::inside::ONLY_LOOKED_INTO.to_owned(),
                     false => format!("{verb} {what} to {to}"),
                 }
             });
+        self.says = self.says.take().or_else(|| self.taken_said());
         let rests = spot.and_then(|spot| Some((spot.into, spot.opens?)));
         if self.rest.as_ref().map(|rest| &rest.0) != rests.as_ref() {
             if let Some((_, timer)) = self.rest.take() {
@@ -336,6 +375,7 @@ impl Files {
         if let Some((_, timer)) = self.rest.take() {
             ui.cancel(timer);
         }
+        self.undress_drag(ui);
         self.status(ui);
     }
 
@@ -349,7 +389,7 @@ impl Files {
         };
         let effect = self.drop_effect(drag, &into);
         if effect != DropEffect::None {
-            *self.spot.borrow_mut() = Some(Spot { into, opens: None });
+            *self.spot.borrow_mut() = Some(Spot { into, opens: None, marks: false });
         }
         effect
     }
