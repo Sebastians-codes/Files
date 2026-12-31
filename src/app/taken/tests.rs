@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use qxtui::core::DropEffect;
 use qxtui::terminal::{Key, MouseKind};
 
@@ -131,5 +133,41 @@ fn a_folder_that_is_taken_shows_as_one_in_cells_too() {
     ui.clock_mut().advance(WAIT);
     frames(&mut ui, &mut app);
     assert!(fronts(&ui) >= 6, "{}", fronts(&ui));
+    key(&mut ui, &mut app, Key::Escape);
+}
+
+#[test]
+fn a_photo_without_a_small_picture_is_a_page_until_that_is_made() {
+    let (mut ui, mut app, home) = carrying("app-taken-photo");
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=red:s=40x30"]);
+    ffmpeg.args(["-frames:v", "1"]).arg(home.join("red.png"));
+    assert!(ffmpeg.status().unwrap().success());
+    until(&mut ui, &mut app, |app| app.listing().len() == 4);
+    let red = |ui: &Ui<Files>| {
+        let near = (10..FREE.1).flat_map(|y| (FREE.0..FREE.0 + 9).map(move |x| (x, y)));
+        let cells = near.filter_map(|(x, y)| ui.screen().get(x, y));
+        cells.filter(|cell| cell.fg.r() > 200 && cell.fg.g() < 60).count()
+    };
+    let drawn = |ui: &mut Ui<Files>, app: &mut Files, done: &dyn Fn(&Ui<Files>) -> bool| {
+        let limit = std::time::Instant::now() + Duration::from_secs(5);
+        while !done(ui) {
+            assert!(std::time::Instant::now() < limit, "{:#?}", rows(ui));
+            frames(ui, app);
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    let page = |ui: &Ui<Files>| {
+        rows(ui)[10..20].iter().any(|row| row.chars().skip(60).collect::<String>().contains("PNG"))
+    };
+    // no picture is made while others have all the turns
+    let (thumbs, cancel) = (app.thumbs.clone(), Cancel::default());
+    let turns: Vec<_> = (0..thumbs.at_once()).map(|_| thumbs.turn(&cancel).unwrap()).collect();
+    carry(&mut ui, &mut app, "red.png", FREE, false);
+    drawn(&mut ui, &mut app, &page);
+    assert_eq!(red(&ui), 0);
+    drop(turns);
+    drawn(&mut ui, &mut app, &|ui| red(ui) >= 20);
+    assert!(!page(&ui), "{:#?}", rows(&ui));
     key(&mut ui, &mut app, Key::Escape);
 }

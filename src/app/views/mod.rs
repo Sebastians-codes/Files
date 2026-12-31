@@ -27,8 +27,8 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
 pub use grid::{
-    draw_folders, file_covers, fitting, folder_covers, has_pictures, large_sign, middle, resized,
-    sign_size, want,
+    draw_folders, file_covers, fitting, folder_covers, has_pictures, is_pictured, large_sign,
+    middle, resized, sign_size, want,
 };
 
 use super::carry;

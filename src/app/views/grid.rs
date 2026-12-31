@@ -19,7 +19,7 @@ use super::{Files, Flow, Shape, Under, Wanted, pale};
 use crate::app::Msg;
 use crate::preview::Edge;
 use crate::read::Entry;
-use crate::settings::{Choice, FolderPictures, GridSize, Rows};
+use crate::settings::{Choice, FolderPictures, GridSize, Rows, Settings};
 
 /// The steps a folder's pictures come up in.
 pub const STEPS: f32 = 8.0;
@@ -140,23 +140,27 @@ pub fn flow(size: GridSize, rows: Rows, width: i32) -> Shape {
     }
 }
 
+/// Whether `entry` has a small picture made of it: the settings leave out large files, or all.
+pub fn is_pictured(settings: &Settings, entry: &Entry<'_>) -> bool {
+    let limit = u64::from(settings.thumbnail_limit).saturating_mul(1_000_000);
+    settings.thumbnails
+        && matches!(Kind::of(entry.kind, entry.name), Kind::Picture | Kind::Video | Kind::Pdf)
+        && entry.facts.is_some_and(|facts| limit == 0 || facts.size <= limit)
+}
+
 /// Adds the pictures of the tiles that show to what is `wanted`.
 pub fn want(app: &mut Files, size: GridSize, cell: Size, shown: Range<usize>, wanted: &mut Wanted) {
     let settings = &app.settings;
     if !settings.thumbnails {
         return;
     }
-    let limit = u64::from(settings.thumbnail_limit).saturating_mul(1_000_000);
     let art = art(size);
     let edge = Edge::filling((art.w * cell.w).max(art.h * cell.h));
     let listing = app.listing();
     let pictures = shown.clone().filter_map(|at| {
-        let entry = listing.entry(at)?;
-        let pictured =
-            matches!(Kind::of(entry.kind, entry.name), Kind::Picture | Kind::Video | Kind::Pdf);
-        let facts = entry.facts.filter(|facts| limit == 0 || facts.size <= limit)?;
+        let entry = listing.entry(at).filter(|entry| is_pictured(settings, entry))?;
         let path = listing.shown.as_ref()?.path_of(&entry);
-        pictured.then_some((path, facts.modified.into()))
+        Some((path, entry.facts?.modified.into()))
     });
     wanted.pictures.extend(pictures);
     wanted.edge = wanted.edge.max(Some(edge));

@@ -252,7 +252,7 @@ pub enum Msg {
     Pale(thumbs::Of, Picture, Size),
     /// The letters of a drag's look are drawn.
     Lettered,
-    /// The look of the drag with this number; `None`: it is taking long.
+    /// A look of the drag with this number; `None`: none so far, or no better one comes.
     Dressed(u32, Option<taken::Made>),
     CutOff(Vec<ops::Unfinished>),
     Offered(Id<Modal<Files>>, Option<usize>),

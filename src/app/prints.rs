@@ -6,7 +6,7 @@ mod small;
 
 use std::f32::consts::PI;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, mpsc};
 
 use qxtui::core::theme::{Theme, ThemeRole};
 use qxtui::core::{Cancel, DragPicture, DropEffect};
@@ -18,7 +18,7 @@ use super::image::{self, Image, Rgb, circle, rgb, rounded};
 use super::kind::Kind;
 use super::letters::{Letters, Weight, Words};
 use crate::desktop::places::PlaceKind;
-use crate::preview::{Edge, Thumbs, cut, media};
+use crate::preview::{Edge, Thumb, Thumbs, Types, cut, media};
 
 pub use small::Small;
 
@@ -32,6 +32,8 @@ pub struct Thing {
     pub ink: Color,
     pub ending: String,
     pub known: Option<PlaceKind>,
+    /// Whether its small picture is made where there is none yet.
+    pub pictured: bool,
     /// What a folder shows of its inside.
     pub photos: Arc<[Image]>,
 }
@@ -138,18 +140,27 @@ impl Order {
         wide * FINE * self.cell.h as f32 / CELL
     }
 
+    /// The size of the small pictures that fill a print.
+    fn edge(&self) -> Edge {
+        Edge::filling(self.wide() as i32)
+    }
+
+    /// As much of a small picture as its print holds.
+    fn photo(&self, thumb: Thumb, cancel: &Cancel) -> Option<Image> {
+        let (_, inner) = print_sizes(self.wide(), thumb.size.w >= thumb.size.h);
+        let rgba = media::cover(thumb.png, inner, cancel).ok()?;
+        Some(Image { w: inner.w as usize, h: inner.h as usize, rgba })
+    }
+
     /// The small pictures there are of the things, each as large as its print holds. For a job.
     pub fn photos(&self, thumbs: &Thumbs, cancel: &Cancel) -> Vec<Option<Image>> {
-        let wide = self.wide();
         let photo = |thing: &Thing| {
             if thing.kind == Kind::Folder {
                 return None;
             }
-            let edges = [Edge::filling(wide as i32), Edge::Normal];
+            let edges = [self.edge(), Edge::Normal];
             let thumb = edges.into_iter().find_map(|edge| thumbs.cached(&thing.path, edge))?;
-            let (_, inner) = print_sizes(wide, thumb.size.w >= thumb.size.h);
-            let rgba = media::cover(thumb.png, inner, cancel).ok()?;
-            Some(Image { w: inner.w as usize, h: inner.h as usize, rgba })
+            self.photo(thumb, cancel)
         };
         // each a program of its own
         std::thread::scope(|all| {
@@ -158,6 +169,40 @@ impl Order {
                 self.things.iter().map(|thing| all.spawn(move || photo(thing))).collect();
             made.into_iter().map(|made| made.join().ok().flatten()).collect()
         })
+    }
+
+    /// Makes the small pictures that `photos` lacks, and tells `more` whenever some are there:
+    /// a video's takes long, and holds up no other. What can't be read stays without. For a job.
+    pub fn make_photos(
+        &self,
+        photos: &mut [Option<Image>],
+        (thumbs, types): (&Thumbs, &Types),
+        cancel: &Cancel,
+        mut more: impl FnMut(&[Option<Image>]),
+    ) {
+        let (done, made) = mpsc::channel();
+        std::thread::scope(|all| {
+            for (at, thing) in self.things.iter().enumerate() {
+                if !thing.pictured || photos[at].is_some() {
+                    continue;
+                }
+                let done = done.clone();
+                all.spawn(move || {
+                    let mime = types(&thing.path);
+                    let thumb = thumbs.get(&thing.path, &mime, self.edge(), cancel).ok();
+                    if let Some(photo) = thumb.and_then(|thumb| self.photo(thumb, cancel)) {
+                        _ = done.send((at, photo));
+                    }
+                });
+            }
+            drop(done);
+            while let Ok(first) = made.recv() {
+                for (at, photo) in std::iter::once(first).chain(made.try_iter()) {
+                    photos[at] = Some(photo);
+                }
+                more(photos);
+            }
+        });
     }
 
     /// The things as prints that hold these photos, each flat. For a job.
