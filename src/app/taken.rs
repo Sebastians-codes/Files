@@ -1,5 +1,6 @@
 //! What follows the pointer as files are dragged: put together when the drag begins, made
-//! beside the window, which goes on meanwhile, and handed over when it is there.
+//! beside the window, which goes on meanwhile, and handed over when it is there. A photo without
+//! a small picture is a page until that has been made.
 
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -10,10 +11,11 @@ use qxtui::anim::AnimId;
 use qxtui::core::{Cancel, DragLook, DragPicture, PaintDrag, Ui};
 use qxtui::terminal::pictures::Colors;
 
+use super::image::Image;
 use super::kind::Kind;
 use super::letters::Letters;
 use super::prints::{self, Colours, Order, Small, Thing};
-use super::views::middle;
+use super::views::{is_pictured, middle};
 use super::{Files, Msg, format};
 
 /// How long nothing shows at the pointer at most: then it is what needs no disk.
@@ -96,6 +98,7 @@ impl Files {
                 ink: kind.colour(ui.theme()),
                 ending: String::from_utf8_lossy(entry.extension()).to_uppercase(),
                 known: self.known.get(&path).copied(),
+                pictured: is_pictured(&self.settings, &entry),
                 photos: self
                     .peeks
                     .held
@@ -134,27 +137,37 @@ impl Files {
         let turn = self.taken.turn;
         let (sharp, coloured) = (shows_pictures(ui), ui.pictures_can().colors != Colors::None);
         let plain = Some(Small::new(&order, &[]));
-        let (thumbs, letters) = (self.thumbs.clone(), self.taken.letters.clone());
+        let (thumbs, types) = (self.thumbs.clone(), self.types.clone());
+        let (letters, sender) = (self.taken.letters.clone(), ui.sender());
         let job = ui.spawn(move |cancel| {
-            let photos = if coloured { order.photos(&thumbs, cancel) } else { Vec::new() };
-            let pictures = match sharp {
-                true => order.pictures(&photos, &letters, cancel),
-                false => Vec::new(),
+            let show = |photos: &[Option<Image>]| {
+                let pictures = match sharp {
+                    true => order.pictures(photos, &letters, cancel),
+                    false => Vec::new(),
+                };
+                let small = Small::new(&order, photos);
+                sender.post(Msg::Dressed(turn, Some(Made { pictures, small })));
             };
-            let small = Small::new(&order, &photos);
-            Msg::Dressed(turn, Some(Made { pictures, small }))
+            let mut photos = if coloured { order.photos(&thumbs, cancel) } else { Vec::new() };
+            show(&photos);
+            if coloured {
+                order.make_photos(&mut photos, (&thumbs, &types), cancel, show);
+            }
+            Msg::Dressed(turn, None)
         });
         let wait = ui.after(WAIT, move || Msg::Dressed(turn, None));
         self.taken.running = Some(Running { paths, job, wait, plain, said });
     }
 
-    /// The look of the drag `turn` is there; without one, it takes longer than it may.
+    /// A look of the drag `turn` is there, in place of the one before; without one, it has to do
+    /// with what it has, or with the plain one.
     pub(super) fn dressed(&mut self, ui: &mut Ui<Self>, turn: u32, made: Option<Made>) {
         let running = self.taken.running.as_mut().filter(|_| turn == self.taken.turn);
         let Some(running) = running else { return };
         let made = match made {
             Some(made) => {
                 ui.cancel(running.wait);
+                running.plain = None;
                 Some(made)
             }
             None => running.plain.take().map(|small| Made { pictures: Vec::new(), small }),
