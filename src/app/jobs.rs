@@ -197,7 +197,11 @@ impl Files {
     pub fn answer(&mut self, ui: &mut Ui<Self>, id: u64, chip: Option<usize>) {
         let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else { return };
         let answer = match chip {
-            None => Answer::Cancel,
+            // Escape: nothing is overwritten and the job goes on; stopping it has its own button
+            None => {
+                job.for_all = false;
+                Answer::Skip
+            }
             Some(chip) => match job.answers.get(chip) {
                 Some(Some(answer)) => *answer,
                 // the one button that is no answer turns "for all" on and off

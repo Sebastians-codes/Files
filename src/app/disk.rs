@@ -124,6 +124,16 @@ impl Files {
         self.go_to(ui, Spot { path, usage: false });
     }
 
+    /// Escape's way out of disk use: a step backwards, which adds nothing to go back to.
+    fn close_usage(&mut self, ui: &mut Ui<Self>) {
+        let now = self.spot();
+        let list = Spot { path: now.path.clone(), usage: false };
+        let tab = &mut self.tabs[self.current];
+        tab.back.pop_if(|spot| *spot == list);
+        tab.forward.push(now);
+        self.show(ui, list);
+    }
+
     /// The list of the folder `path` is in, with the cursor on it.
     pub(super) fn reveal(&mut self, ui: &mut Ui<Self>, path: &Path) {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
@@ -386,7 +396,7 @@ impl Files {
             self.leave_usage(ui);
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Escape {
-            self.leave_usage(ui);
+            self.close_usage(ui);
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
             self.new_tab(ui, path);
