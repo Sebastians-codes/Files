@@ -2807,6 +2807,9 @@ pub(super) mod tests {
     fn a_pasted_path_goes_where_the_desktop_says_the_pointer_is() {
         let (mut ui, mut app, home, from, input) = dropping("app-paste-placed");
         let (x, y) = cell_of(&mut ui, &mut app, "box");
+        // the pointer was elsewhere when the terminal last told of it
+        input.input(b"\x1b[<35;100;30M");
+        ui.turn(&mut app);
         input.point_at(Some(qxtui::Point::new(x as i32, y as i32)));
         input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
         ui.turn(&mut app);

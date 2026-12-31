@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, Ui};
+use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, Offer, Ui};
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
@@ -413,7 +413,7 @@ impl Files {
 
     pub fn over_tab(&self, drag: &Drag, tab: usize) -> DropEffect {
         // where it was let go nobody says: no tab is meant
-        if drag.offer().is_some_and(|offer| !offer.is_placed()) {
+        if drag.offer().is_some_and(|offer: &Offer| !offer.is_placed()) {
             return DropEffect::None;
         }
         let Some(into) = self.tabs.get(tab).map(|tab| tab.folder.path().to_owned()) else {
