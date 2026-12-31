@@ -78,6 +78,7 @@ pub enum Act {
     Loaded(u64, Loaded),
     Open(PathBuf),
     OpenTab(PathBuf),
+    OpenWindow(PathBuf),
     PutBack,
     AskEmpty,
     Purge(qxtui::core::Id<Modal<Files>>, Vec<Trashed>),
@@ -110,6 +111,15 @@ fn act(act: Act) -> Msg {
 
 fn item(label: &str, msg: Act) -> MenuItem<Msg> {
     MenuItem::new(label, act(msg))
+}
+
+/// The ways to open the folder at `path`, for a menu.
+pub(super) fn open_here(path: &Path) -> Vec<MenuItem<Msg>> {
+    vec![
+        item("Open", Act::Open(path.to_owned())),
+        item("Open in new tab", Act::OpenTab(path.to_owned())),
+        item("Open in new window", Act::OpenWindow(path.to_owned())),
+    ]
 }
 
 fn hit(path: PathBuf, said: String) -> Option<Hit> {
@@ -411,7 +421,9 @@ impl Files {
             }
         }
         if !on_row {
+            let shown = self.tab().folder.path().to_owned();
             items.extend([
+                hinted("New window", Some(Do::NewWindow), Msg::NewWindow(vec![shown])),
                 hinted("Back", Some(Do::Back), Msg::Back),
                 hinted("Commands…", Some(Do::Commands), Msg::Commands(false)),
                 hinted("Settings…", Some(Do::Settings), Msg::OpenSettings),
@@ -422,12 +434,7 @@ impl Files {
 
     /// What a right click on a place offers.
     pub(super) fn place_menu(&self, path: &Path, role: &Role) -> Vec<MenuItem<Msg>> {
-        let open = || {
-            vec![
-                item("Open", Act::Open(path.to_owned())),
-                item("Open in new tab", Act::OpenTab(path.to_owned())),
-            ]
-        };
+        let open = || open_here(path);
         let mut items = Vec::new();
         match role {
             Role::Folder => items = open(),
@@ -493,6 +500,7 @@ impl Files {
             Act::Loaded(serial, loaded) => self.loaded(ui, serial, loaded),
             Act::Open(path) => self.open(ui, path),
             Act::OpenTab(path) => self.new_tab(ui, path),
+            Act::OpenWindow(path) => self.new_windows(ui, vec![path]),
             Act::PutBack => {
                 let items = self.chosen_trash();
                 if !items.is_empty() {

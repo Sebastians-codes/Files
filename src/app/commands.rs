@@ -117,6 +117,7 @@ commands! {
     Reveal "reveal" "Open the folder of a result" ROWS "L";
 
     NewTab "new_tab" "New tab" ALL "Ctrl+T";
+    NewWindow "new_window" "New window" ALL "Ctrl+N";
     CloseTab "close_tab" "Close the tab" ALL "Ctrl+W";
     NextTab "next_tab" "Next tab" ROWS "Tab";
     PreviousTab "previous_tab" "Previous tab" ROWS "Shift+Tab";
@@ -321,6 +322,10 @@ impl Files {
             Do::Search => self.open_find(ui, Within::Names),
             Do::SearchContents => self.open_find(ui, Within::Contents),
             Do::Reveal => self.reveal_in_folder(ui),
+            Do::NewWindow => {
+                let shown = self.tab().folder.path().to_owned();
+                self.new_windows(ui, vec![shown]);
+            }
             Do::NewTab => {
                 let path = self.tab().folder.path().to_owned();
                 self.new_tab(ui, path);

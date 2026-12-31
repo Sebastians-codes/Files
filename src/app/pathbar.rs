@@ -3,15 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
+use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Styled, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
-use super::Files;
 use super::carry;
 use super::paint::ink;
-use super::places::ShelfKind;
+use super::places::{self, ShelfKind};
+use super::{Files, Msg};
 use crate::read::Within;
 use crate::settings::View as ViewKind;
 
@@ -208,6 +209,13 @@ impl Widget<Files> for PathBar {
 
     fn pointer_shape(&self, cx: &View<'_, Files>, at: qxtui::Point) -> Option<PointerShape> {
         self.spot(at.x - cx.rect().x).map(|_| PointerShape::Hand)
+    }
+
+    fn menu(&self, _cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {
+        match self.spot(at.x) {
+            Some((_, _, Act::Go(path))) => places::open_here(path),
+            _ => Vec::new(),
+        }
     }
 
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {

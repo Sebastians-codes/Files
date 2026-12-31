@@ -29,9 +29,12 @@ fn look(path: &Path) -> (PathBuf, bool) {
 fn start(words: &[OsString]) -> io::Result<Start> {
     let mut paths = Vec::new();
     let mut select = false;
+    let mut at = false;
     for word in words {
         match word.to_str() {
             Some("--window") => {}
+            // from a window already open: the place is taken as it is named
+            Some("--at") => at = true,
             // properties have no window of their own yet: the file is picked
             Some("--select" | "--properties") => select = true,
             Some(option) if option.starts_with("--") => {
@@ -41,6 +44,9 @@ fn start(words: &[OsString]) -> io::Result<Start> {
         }
     }
     let Some(first) = paths.first() else { return Ok(Start::default()) };
+    if at {
+        return Ok(Start { folder: Some(first.clone()), select: Vec::new() });
+    }
     let (first, folder) = look(first);
     let first = &first;
     if !select && folder {

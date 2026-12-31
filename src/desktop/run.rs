@@ -5,6 +5,7 @@ use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::PathBuf;
 use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// A program to start.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -17,6 +18,25 @@ pub struct Cmd {
 /// Starts `cmd` and lets it go: it gets no input, prints nowhere and, where `setsid`
 /// is there, is in a session of its own, so it outlives our window.
 pub fn detached(dirs: &Dirs, cmd: &Cmd) -> io::Result<()> {
+    spawn(dirs, cmd, None)
+}
+
+/// [`detached`], and `failed` hears of a program that ends badly as soon as it was started:
+/// a terminal that could not make its window.
+pub fn watched(
+    dirs: &Dirs,
+    cmd: &Cmd,
+    failed: impl FnOnce(String) + Send + 'static,
+) -> io::Result<()> {
+    spawn(dirs, cmd, Some(Box::new(failed)))
+}
+
+/// Ending badly later than this is a window that was there and is gone.
+const STARTING: Duration = Duration::from_secs(5);
+
+type Failed = Box<dyn FnOnce(String) + Send>;
+
+fn spawn(dirs: &Dirs, cmd: &Cmd, failed: Option<Failed>) -> io::Result<()> {
     let program = dirs.which(&cmd.program).ok_or_else(|| {
         io::Error::new(
             io::ErrorKind::NotFound,
@@ -28,6 +48,10 @@ pub fn detached(dirs: &Dirs, cmd: &Cmd) -> io::Result<()> {
         Some(setsid) => {
             let mut c = Command::new(setsid);
             c.arg("-f");
+            if failed.is_some() {
+                // setsid then answers with how the program ended
+                c.arg("-w");
+            }
             // a terminal ends all that was started in it when its tab closes: a
             // scope of its own keeps the program
             let scope = dirs.which("systemd-run").and_then(|p| scope(&[p.into()]));
@@ -45,7 +69,18 @@ pub fn detached(dirs: &Dirs, cmd: &Cmd) -> io::Result<()> {
     }
     let mut child = command.spawn()?;
     // waited for on a thread of its own, so none is left a zombie
-    std::thread::spawn(move || child.wait());
+    let started = Instant::now();
+    std::thread::spawn(move || {
+        let ended = child.wait();
+        if let Some(failed) = failed
+            && let Ok(ended) = ended
+            && !ended.success()
+            && started.elapsed() < STARTING
+        {
+            let name = program.file_name().unwrap_or_default().to_string_lossy().into_owned();
+            failed(format!("{name} failed ({ended})"));
+        }
+    });
     Ok(())
 }
 

@@ -41,6 +41,7 @@ mod status;
 mod taken;
 mod thumbs;
 mod views;
+mod windows;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -208,6 +209,8 @@ pub enum Msg {
     Walked(Shown),
     Enter,
     OpenInTab,
+    NewWindow(Vec<PathBuf>),
+    NewWindows(Id<Modal<Files>>, Vec<PathBuf>),
     Back,
     Cut,
     Copy,
@@ -1100,6 +1103,14 @@ impl Files {
                     item("Open with…", None, Msg::OpenWith(false)),
                     item("Always open with…", None, Msg::OpenWith(true)),
                     item("Open in new tab", None, Msg::OpenInTab),
+                    {
+                        let folders = self.listing().targets_all_folders();
+                        let targets = if folders { self.listing().targets() } else { Vec::new() };
+                        let msg = Msg::NewWindow(targets);
+                        let mut window = item("Open in new window", None, msg);
+                        window.enabled = folders;
+                        window
+                    },
                     MenuItem::separator(),
                     item("Cut", Some(Do::Cut), Msg::Cut),
                     item("Copy", Some(Do::Copy), Msg::Copy),
@@ -1114,10 +1125,10 @@ impl Files {
                     item("Delete for good", Some(Do::Delete), Msg::DeleteAsk),
                 ];
                 if let Some((path, true)) = self.here() {
-                    items.insert(4, item("Open beside", None, Msg::Beside(path.clone())));
-                    items.insert(5, item("Disk use", None, Msg::ShowUsage(path.clone())));
+                    items.insert(5, item("Open beside", None, Msg::Beside(path.clone())));
+                    items.insert(6, item("Disk use", None, Msg::ShowUsage(path.clone())));
                     let mark = Msg::Side(places::Act::Mark(path));
-                    items.insert(6, item("Add to the sidebar", None, mark));
+                    items.insert(7, item("Add to the sidebar", None, mark));
                 }
                 if self.tab().other.is_some() {
                     let at = items.iter().position(|item| item.label == "Rename").unwrap_or(0);
@@ -1143,6 +1154,11 @@ impl Files {
                 item("New file", Some(Do::NewFile), Msg::NewFile),
                 paste,
                 MenuItem::separator(),
+                item(
+                    "New window",
+                    Some(Do::NewWindow),
+                    Msg::NewWindow(vec![self.tab().folder.path().to_owned()]),
+                ),
                 item("Search below…", Some(Do::Search), Msg::Search),
                 item("View…", Some(Do::Views), Msg::ViewMenu(at)),
                 item("Group by…", None, Msg::GroupMenu(at)),
@@ -1549,6 +1565,11 @@ impl App for Files {
                 if let Some((path, true)) = self.here() {
                     self.open_folder(ui, path, true);
                 }
+            }
+            Msg::NewWindow(folders) => self.new_windows(ui, folders),
+            Msg::NewWindows(asked, folders) => {
+                ui.close(asked);
+                self.start_windows(ui, &folders);
             }
             Msg::Back => self.back(ui),
             Msg::Cut => self.hold(ui, true),
@@ -3951,7 +3972,7 @@ pub(super) mod tests {
         (0..30).map(|y| ui.screen().row_text(y) + "\n").collect()
     }
 
-    fn right_click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
+    pub(super) fn right_click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
         for kind in [MouseKind::Press, MouseKind::Release] {
             let (px, py, button, shift, ctrl, alt) = (-1, -1, 2, false, false, false);
             let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
