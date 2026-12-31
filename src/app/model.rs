@@ -1,9 +1,13 @@
 //! The folder a tab shows: the rows as read, the cursor and what is picked.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::ffi::OsString;
+use std::os::unix::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use qxtui::render::width;
 
 use super::views::Flow;
 use crate::read::{Entry, Id, Look, Shown, Sort};
@@ -33,6 +37,8 @@ pub fn tick() -> u64 {
 #[derive(Clone, Default)]
 pub struct Listing {
     pub shown: Option<Shown>,
+    /// The columns of its longest name, once a view has asked.
+    longest: Cell<Option<i32>>,
     pub look: Look,
     picked: HashSet<Id>,
     pub cursor: usize,
@@ -66,6 +72,20 @@ impl Listing {
 
     pub fn len(&self) -> usize {
         self.shown.as_ref().map_or(0, Shown::len)
+    }
+
+    /// The columns that the longest name takes.
+    pub fn longest(&self) -> i32 {
+        self.longest.get().unwrap_or_else(|| {
+            let wide = |entry: Entry<'_>| match entry.name.as_bytes() {
+                // most are, and there may be a hundred thousand of them
+                name if name.is_ascii() => i32::try_from(name.len()).unwrap_or(i32::MAX),
+                _ => width::of_text(&entry.name.to_string_lossy()),
+            };
+            let longest = self.shown.iter().flat_map(Shown::iter).map(wide).max().unwrap_or(0);
+            self.longest.set(Some(longest));
+            longest
+        })
     }
 
     pub fn entry(&self, at: usize) -> Option<Entry<'_>> {
@@ -211,6 +231,7 @@ impl Listing {
     pub fn update(&mut self, shown: Shown) {
         let ready = !matches!(shown.state, crate::read::State::Reading);
         self.shown = Some(shown);
+        self.longest.set(None);
         let Some(shown) = &self.shown else { return };
         if !self.picked.is_empty() {
             // what is hidden from sight must not be acted on

@@ -848,10 +848,23 @@ impl Files {
         Spacing { step: if lines || rows == settings::Rows::Roomy { 2 } else { 1 }, rows }
     }
 
-    /// A line up or down, over a section's heading.
+    /// An entry up or down, over a section's heading.
     fn step_line(&mut self, down: bool, extend: bool) {
-        let across = self.tab().across.unsigned_abs();
-        let by = views::beside(self.listing(), across, down);
+        self.step(self.tab().view.view != ViewKind::Compact, down, extend);
+    }
+
+    /// An entry to the side.
+    fn step_aside(&mut self, right: bool, extend: bool) {
+        self.step(self.tab().view.view == ViewKind::Compact, right, extend);
+    }
+
+    /// To the next line of the view, or along the one the cursor is on.
+    fn step(&mut self, line: bool, on: bool, extend: bool) {
+        let by = match line {
+            true => views::beside(self.listing(), self.tab().across.unsigned_abs(), on),
+            false if on => 1,
+            false => -1,
+        };
         self.moving().step(by, extend);
     }
 
@@ -1033,6 +1046,7 @@ impl Files {
     fn view_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
         let views = [
             (ViewKind::Details, "Details", "Ctrl+1"),
+            (ViewKind::Compact, "Compact", ""),
             (ViewKind::Grid, "Grid", "Ctrl+2"),
             (ViewKind::Columns, "Columns", ""),
             (ViewKind::Gallery, "Gallery", ""),
@@ -1463,7 +1477,9 @@ impl Files {
             return true;
         }
         let page = 20;
-        let (grid, gallery) = (self.is_grid(), self.tab().view.view == ViewKind::Gallery);
+        let grid = self.is_grid();
+        let aside =
+            matches!(self.tab().view.view, ViewKind::Grid | ViewKind::Gallery | ViewKind::Compact);
         if key.key == Key::F3 {
             self.toggle_two(ui);
             return true;
@@ -1527,8 +1543,8 @@ impl Files {
             match key.key {
                 Key::Up => self.step_line(false, key.shift),
                 Key::Down => self.step_line(true, key.shift),
-                Key::Left if grid || gallery => self.moving().step(-1, key.shift),
-                Key::Right if grid || gallery => self.moving().step(1, key.shift),
+                Key::Left if aside => self.step_aside(false, key.shift),
+                Key::Right if aside => self.step_aside(true, key.shift),
                 Key::Home => self.moving().step(isize::MIN, key.shift),
                 Key::End => self.moving().step(isize::MAX, key.shift),
                 Key::Backspace if self.settings.backspace == settings::Backspace::Back => {
@@ -3951,6 +3967,103 @@ pub(super) mod tests {
         let pane = ui.rect(app.pane());
         let row = ui.screen().row_text(pane.bottom() - 1);
         assert!(row.contains("box") && row.contains("note"), "{}", screen(&ui));
+    }
+
+    /// A window that shows `n000` and on, so many of them, after a box and a note, by `settings`.
+    fn numbered(test: &str, settings: &str, many: usize) -> (Ui<Files>, Files, PathBuf) {
+        let (mut ui, mut app, home) = window_with(test, settings);
+        for at in 0..many {
+            std::fs::write(home.join(format!("n{at:03}")), "x").unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == many + 2);
+        frames(&mut ui, &mut app);
+        (ui, app, home)
+    }
+
+    fn wheel(ui: &mut Ui<Files>, app: &mut Files, at: Point, kind: MouseKind) {
+        let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
+        let event = MouseEvent { x: at.x, y: at.y, button, kind, px, py, shift, ctrl, alt };
+        ui.dispatch_mouse(app, &event);
+        frames(ui, app);
+    }
+
+    #[test]
+    fn compact_fills_columns_downwards_and_the_arrows_go_between_them() {
+        let (mut ui, mut app, _) = numbered("app-compact", "view = compact\n", 300);
+        let pane = ui.rect(app.pane());
+        let first = ui.screen().row_text(pane.y);
+        // the first row holds the box and the names that many rows further on
+        let rows = pane.h as usize - 1;
+        let named = |at: usize| format!("n{:03}", at - 1);
+        assert!(first.contains("box") && first.contains(&named(rows)), "{first}");
+        assert!(first.contains(&named(2 * rows)), "{first}");
+
+        for (press, cursor) in [(Key::Down, 1), (Key::Right, rows + 1), (Key::Down, rows + 2)] {
+            key(&mut ui, &mut app, press);
+            assert_eq!(app.listing().cursor, cursor);
+        }
+        key(&mut ui, &mut app, Key::Left);
+        assert_eq!(app.listing().cursor, 2);
+        // the end is in view, and no column before it is cut
+        key(&mut ui, &mut app, Key::End);
+        frames(&mut ui, &mut app);
+        assert!(app.listing().offset > 0 && screen(&ui).contains("n299"), "{}", screen(&ui));
+        let end = app.listing().offset;
+
+        // the wheel goes by columns, either way it is turned
+        let middle = Point::new(pane.x + 9, pane.y + 3);
+        wheel(&mut ui, &mut app, middle, MouseKind::WheelUp);
+        assert_eq!(app.listing().offset, end - 1);
+        wheel(&mut ui, &mut app, middle, MouseKind::WheelLeft);
+        assert_eq!(app.listing().offset, end - 2);
+        wheel(&mut ui, &mut app, middle, MouseKind::WheelRight);
+        assert_eq!(app.listing().offset, end - 1);
+
+        // so does the bar below them, which is on no entry
+        click(&mut ui, &mut app, pane.x, pane.bottom() - 1);
+        frames(&mut ui, &mut app);
+        assert_eq!((app.listing().offset, app.listing().cursor), (0, 301));
+        click(&mut ui, &mut app, pane.right() - 1, pane.bottom() - 1);
+        frames(&mut ui, &mut app);
+        assert_eq!(app.listing().offset, end);
+
+        let offset = app.listing().offset as usize;
+        click(&mut ui, &mut app, pane.x + 6, pane.y + 4);
+        assert_eq!(app.listing().cursor, offset * rows + 4);
+        assert!(app.listing().is_selected(offset * rows + 4));
+    }
+
+    #[test]
+    fn compact_names_its_groups_over_their_columns() {
+        let settings = "view = compact\ngroup = letter\n";
+        let (mut ui, mut app, home) = numbered("app-compact-groups", settings, 3);
+        std::fs::write(home.join("apple"), "x").unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 6);
+        frames(&mut ui, &mut app);
+        let pane = ui.rect(app.pane());
+        let (heads, names) = (ui.screen().row_text(pane.y), ui.screen().row_text(pane.y + 1));
+        let at = |row: &str, text: &str| row.find(text).map(|at| row[..at].chars().count());
+        // each group begins a column: what it is called, and its first name below that
+        assert!(at(&heads, "N").is_some() && at(&names, "n000").is_some(), "{}", screen(&ui));
+        assert!(at(&heads, "N").unwrap().abs_diff(at(&names, "n000").unwrap()) < 5, "{heads}");
+        assert!(at(&heads, "A").unwrap() < at(&heads, "N").unwrap(), "{heads}");
+        // sideways from the last group is the one before it
+        key(&mut ui, &mut app, Key::End);
+        key(&mut ui, &mut app, Key::Left);
+        let on = app.listing().entry(app.listing().cursor).unwrap();
+        assert_eq!(on.name, "apple");
+    }
+
+    #[test]
+    fn what_is_dropped_on_a_folder_in_compact_goes_into_it() {
+        let (mut ui, mut app, home, from, input) = dropping("app-compact-drop");
+        app.set_view(ViewKind::Compact);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        drop_on(&mut ui, &mut app, &input, "box", &from.join("c"));
+        until(&mut ui, &mut app, |_| home.join("box/c").exists());
+        // the view is remembered as any is
+        assert_eq!(app.look_at(&home, Look::default()).0.view, ViewKind::Compact);
     }
 
     #[test]

@@ -18,6 +18,7 @@ use super::model::Listing;
 use super::views::excerpt;
 use super::{Files, Msg, Spot, Tab};
 use crate::read::{Found, LIMIT, Look, Results, Search, Sort, Within};
+use crate::settings::View as ViewKind;
 
 pub struct Find {
     search: Search,
@@ -406,11 +407,11 @@ impl Files {
         }
     }
 
-    /// Where the hit on row `at` lives and, of a search in contents, its line: what a tile
-    /// has no room for and a row of the list shows by itself.
+    /// Where the hit on row `at` lives and, of a search in contents, its line: what only a
+    /// row of the list shows by itself.
     pub fn hit_hint(&self, at: usize, width: i32) -> Option<String> {
         let tab = self.tab();
-        if !self.is_grid() || tab.find.is_none() {
+        if tab.view.view == ViewKind::Details || tab.find.is_none() {
             return None;
         }
         let shown = tab.listing.shown.as_ref()?;

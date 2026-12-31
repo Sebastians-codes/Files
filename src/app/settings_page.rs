@@ -12,7 +12,7 @@ use crate::settings::{OPTIONS, Preview, Settings, Start, Values};
 const NOT_YET: &[&str] = &["git", "keys"];
 
 /// Choices of the others that do nothing yet.
-const NOT_YET_CHOICES: &[(&str, &str)] = &[("view", "compact"), ("view", "tree")];
+const NOT_YET_CHOICES: &[(&str, &str)] = &[("view", "tree")];
 
 #[cfg(test)]
 mod tests;

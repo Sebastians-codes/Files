@@ -194,7 +194,7 @@ impl Files {
 
     /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
     pub fn moving(&mut self) -> &mut Listing {
-        let waits = self.tab().view.view != ViewKind::Details;
+        let waits = !matches!(self.tab().view.view, ViewKind::Details | ViewKind::Compact);
         if waits && self.before.is_none() {
             self.leave();
             if let Some(before) = &mut self.before {
