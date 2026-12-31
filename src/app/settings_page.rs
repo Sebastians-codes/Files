@@ -107,7 +107,8 @@ impl Files {
             return;
         }
         self.start_in(ui, &before);
-        self.keymap = commands::keymap(&self.settings).0;
+        let keys = commands::keymap(&self.settings).0;
+        self.set_keys(ui, keys);
         let now = self.settings.clone();
         format::set_style(now.sizes, now.dates);
         self.hidden = now.hidden;

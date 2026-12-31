@@ -46,5 +46,5 @@ pub use kind::Kind;
 pub use load::kind_of;
 pub use thumbs::{Edge, Thumb, Thumbs};
 pub use tool::Failed;
-pub use view::{Facts, Preview, PreviewEvent, Types};
+pub use view::{Facts, IN_MEDIA, IN_PAPER, IN_VIEW, Preview, PreviewEvent, Types};
 pub use viewer::{Viewer, ViewerEvent};

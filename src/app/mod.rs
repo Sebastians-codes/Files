@@ -382,7 +382,7 @@ pub struct Files {
     /// The first `g` of `gg`, the first `y` of `yy` and so on.
     pending: Option<Chord>,
     /// The commands with their keys.
-    keymap: Keymap,
+    keymap: Arc<Keymap>,
     command_list: Option<commands::List>,
     capture: Option<commands::Capture>,
     jobs: Vec<Job>,
@@ -1985,7 +1985,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         asked: false,
         kept_tabs,
         pending: None,
-        keymap: Keymap::default(),
+        keymap: Arc::default(),
         command_list: None,
         capture: None,
         jobs: Vec::new(),

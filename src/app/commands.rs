@@ -1,6 +1,8 @@
 //! Every command of the window with its keys: the table, what each one does, the list of
 //! them, and keys of one's own.
 
+use std::sync::Arc;
+
 use qxtui::core::Ui;
 use qxtui::core::keymap::{Chord, Command, Hit, Keymap, Stroke, keys_text};
 use qxtui::terminal::{Key, KeyEvent, KeyKind};
@@ -8,6 +10,7 @@ use qxtui::text::fuzzy;
 use qxtui::widgets::{Modal, ModalEvent, Picker, PickerEvent};
 
 use super::{Files, Msg, ViewKind, Within};
+use crate::preview::{IN_MEDIA, IN_PAPER, IN_VIEW};
 use crate::settings::{self, Settings};
 
 #[cfg(test)]
@@ -115,6 +118,24 @@ commands! {
     Settings "settings" "Settings" ALL ",";
     Commands "commands" "All commands and their keys" ALL "Ctrl+P, F1" "Ctrl+P, F1, :";
     Quit "quit" "Quit" ALL "q";
+
+    ViewClose "view_close" "In the viewer: close" IN_VIEW "Space";
+    ViewQuit "view_quit" "In the viewer: quit" IN_VIEW "q";
+    ViewOpen "view_open" "In the viewer: open in its program" IN_VIEW "o";
+    ViewFind "view_find" "In the preview: find in the file" IN_VIEW "/, Ctrl+F";
+    ViewSource "view_source" "In the preview: a page or its source" IN_VIEW "s";
+    ViewWrap "view_wrap" "In the preview: wrap long lines" IN_VIEW "w";
+    MediaPlay "media_play" "Video and sound: play or pause" IN_MEDIA "p, Enter";
+    MediaSound "media_sound" "Video and sound: sound on or off" IN_MEDIA "m";
+    MediaMore "media_more" "Pictures and sound: closer, or louder" IN_MEDIA "+, =";
+    MediaLess "media_less" "Pictures and sound: further, or quieter" IN_MEDIA "-";
+    MediaFit "media_fit" "Pictures: the whole of it" IN_MEDIA "0";
+    MediaFull "media_full" "Pictures: its own size" IN_MEDIA "1";
+    MediaTurn "media_turn" "Pictures: turn" IN_MEDIA "r";
+    MediaWhole "media_whole" "Pictures and video: the whole window" IN_MEDIA "f";
+    PaperContents "paper_contents" "Documents: table of contents" IN_PAPER "t";
+    PaperNext "paper_next" "Documents: next chapter" IN_PAPER "n, ]";
+    PaperPrevious "paper_previous" "Documents: chapter before" IN_PAPER "p, [";
 }
 
 /// Where Left and "-" are not wanted for something else.
@@ -302,6 +323,24 @@ impl Files {
             Do::Settings => self.open_settings(ui),
             Do::Commands => self.open_commands(ui, false),
             Do::Quit => self.quit(ui),
+            // the preview's own: its places are none of the window's
+            Do::ViewClose
+            | Do::ViewQuit
+            | Do::ViewOpen
+            | Do::ViewFind
+            | Do::ViewSource
+            | Do::ViewWrap
+            | Do::MediaPlay
+            | Do::MediaSound
+            | Do::MediaMore
+            | Do::MediaLess
+            | Do::MediaFit
+            | Do::MediaFull
+            | Do::MediaTurn
+            | Do::MediaWhole
+            | Do::PaperContents
+            | Do::PaperNext
+            | Do::PaperPrevious => {}
         }
     }
 
@@ -325,10 +364,22 @@ impl Files {
         move |what| hints[what as usize].clone()
     }
 
+    /// Takes these keys, and hands them to the preview beside the folder.
+    pub(super) fn set_keys(&mut self, ui: &mut Ui<Self>, keys: Keymap) {
+        self.keymap = Arc::new(keys);
+        self.hand_keys(ui);
+    }
+
+    fn hand_keys(&self, ui: &mut Ui<Self>) {
+        if let Some(side) = ui.get_mut(self.panes.side) {
+            side.keys = Some(Arc::clone(&self.keymap));
+        }
+    }
+
     /// The keys as the settings and the user's own say, and what of those can't be read.
     pub(super) fn read_keys(&mut self, ui: &mut Ui<Self>) {
         let (keys, problems) = keymap(&self.settings);
-        self.keymap = keys;
+        self.set_keys(ui, keys);
         // one notice: each would cover the one before
         match problems.as_slice() {
             [] => {}
@@ -471,13 +522,14 @@ impl Files {
         match own {
             Some(own) if own != self.keymap.commands()[at].usual_keys() => {
                 self.settings.bound.insert(name, keys_text(&own));
-                self.keymap.bind(at, own);
+                Arc::make_mut(&mut self.keymap).bind(at, own);
             }
             _ => {
                 self.settings.bound.remove(&name);
-                self.keymap.reset(at);
+                Arc::make_mut(&mut self.keymap).reset(at);
             }
         }
+        self.hand_keys(ui);
         self.save();
         let Some(list) = &self.command_list else { return };
         let hints: Vec<String> = list

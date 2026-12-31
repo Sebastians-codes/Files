@@ -7,6 +7,7 @@ use qxtui::anim::Clock;
 use qxtui::core::{Id, Ui};
 
 use super::*;
+use qxtui::core::keymap::{Keymap, parse_keys};
 use crate::preview::bar::Does;
 use crate::preview::stage::Coming;
 use crate::testing::Keeper;
@@ -704,4 +705,23 @@ fn what_nobody_can_hear_says_why() {
     let says = |rig: &Rig| rig.widget().says(Does::Sound).unwrap_or_default();
     rig.wait_for("the reason", |rig| says(rig).starts_with("No sound: "));
     assert!(says(&rig).contains("no-such-player"), "{}", says(&rig));
+}
+
+#[test]
+fn a_key_the_user_chose_stands_for_the_one_it_took_the_place_of() {
+    let mut rig = Rig::new("view-own-key");
+    let mut keys = Keymap::default();
+    let find = keys.add("view_find", "Find", IN_VIEW, "/").unwrap();
+    keys.bind(find, parse_keys("z").unwrap());
+    rig.ui.get_mut(rig.preview).unwrap().keys = Some(Arc::new(keys));
+    let path = rig.file("words.txt", "one\ntwo\n");
+    rig.show(&path);
+    rig.settle();
+    assert!(!rig.press(KeyEvent::of_char('/')), "the key taken away still works");
+    assert!(rig.widget().find.is_none());
+    rig.press(KeyEvent::of_char('z'));
+    assert!(rig.widget().find.is_some());
+    // what is typed into the search is not a command
+    rig.write("z/");
+    assert!(rig.all().contains("z/"), "{}", rig.all());
 }
