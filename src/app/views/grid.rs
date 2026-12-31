@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::theme::Theme;
-use qxtui::core::{Picture, Ui, View};
+use qxtui::core::{Graphics, Picture, Ui, View};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::{Color, Rect, Size};
@@ -39,7 +39,7 @@ pub fn art(size: GridSize) -> Size {
 }
 
 /// The blank columns and rows after a tile.
-fn gap(rows: Rows) -> Size {
+pub fn gap(rows: Rows) -> Size {
     match rows {
         Rows::Tight => Size::new(0, 0),
         Rows::Normal => Size::new(1, 1),
@@ -129,7 +129,15 @@ fn wrapped(name: &str, room: i32) -> Vec<String> {
 
 pub fn flow(size: GridSize, rows: Rows, width: i32) -> Shape {
     let across = across(size, rows, width) as usize;
-    Shape { head: 0, left: 1, pitch: pitch(size, rows), gap: gap(rows), across, heading: 1 }
+    Shape {
+        head: 0,
+        left: 1,
+        pitch: pitch(size, rows),
+        gap: gap(rows),
+        across,
+        heading: 1,
+        sideways: None,
+    }
 }
 
 /// Adds the pictures of the tiles that show to what is `wanted`.
@@ -291,7 +299,8 @@ fn sign<'a>(app: &'a Files, theme: &Theme, path: &Path, size: Size) -> Option<&'
 pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
     let seen = app.seen();
     let pane = ui.rect(app.panes.folder[usize::from(app.sides().right)]);
-    let super::Mode::Grid(size) = super::mode(seen.view, pane.w, seen.depth) else {
+    let super::Mode::Grid(size) = super::mode(seen.view, Size::new(pane.w, pane.h), seen.depth)
+    else {
         return Vec::new();
     };
     let size = pixels(size, ui.cell_pixels());
@@ -303,25 +312,25 @@ pub fn signs<'a>(app: &'a Files, ui: &Ui<Files>) -> Vec<Option<&'a Picture>> {
 
 /// A folder's tile: its own picture where shapes are drawn, else the same from blocks.
 fn folder(
-    cx: &View<'_, Files>,
+    (app, graphics): (&Files, Graphics),
     canvas: &mut Canvas<'_>,
     size: GridSize,
     area: Rect,
     path: &Path,
     ground: Color,
 ) {
-    if canvas.has_shapes() && cx.graphics().colors != Colors::None {
-        let pixels = pixels(size, cx.graphics().cell);
-        if let Some(picture) = sign(cx.app, canvas.theme(), path, pixels) {
+    if canvas.has_shapes() && graphics.colors != Colors::None {
+        let pixels = pixels(size, graphics.cell);
+        if let Some(picture) = sign(app, canvas.theme(), path, pixels) {
             canvas.picture(area, picture.id(), canvas.bounds(), ground);
             return;
         }
     }
-    let known = cx.app.known.get(path).copied();
-    let held = cx.app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
+    let known = app.known.get(path).copied();
+    let held = app.peeks.held.get(path).filter(|held| !held.photos.is_empty());
     let photos = held.map_or(&[][..], |held| &held.photos[..]);
     let rise = held.map_or(1.0, |held| held.rise);
-    let pose = (Pose { rise, open: cx.app.openness(path) }, cx.app.is_pale(path));
+    let pose = (Pose { rise, open: app.openness(path) }, app.is_pale(path));
     folder_art::blocks(canvas, area, known, photos, pose, ground);
 }
 
@@ -331,7 +340,7 @@ pub fn paint(
     size: GridSize,
     flow: &Flow,
     shown: Range<usize>,
-    under: Under,
+    (under, whole_names): (Under, bool),
 ) {
     let theme = canvas.theme();
     let (listing, calm) = (cx.app.seen().listing, cx.app.seen().calm);
@@ -369,7 +378,9 @@ pub fn paint(
         let ground = if marked { bg } else { theme.panel_bg };
         let area = Rect::new(tile.x + 1, tile.y, art.w, art.h);
         match listing.shown.as_ref().filter(|_| Kind::of(entry.kind, entry.name) == Kind::Folder) {
-            Some(shown) => folder(cx, canvas, size, area, &shown.path_of(&entry), ground),
+            Some(shown) => {
+                folder((cx.app, cx.graphics()), canvas, size, area, &shown.path_of(&entry), ground)
+            }
             None => picture(cx, canvas, area, &entry, (pale, ground)),
         }
         let text = match () {
@@ -380,13 +391,16 @@ pub fn paint(
         let name = cx.app.name_of(&entry);
         let room = tile.w - 2;
         // the cursor's name is drawn whole, over its neighbours, so after all of them
-        if cursor && !calm {
+        if cursor && !calm && whole_names {
             whole = Some((tile, wrapped(&name, room), text, ground, lit || into));
         } else {
             let y = tile.y + art.h;
             let (left, wide) = line(canvas, tile, y, &middle(&name, room), ink(text, ground));
             if into {
                 canvas.style(left, y, wide, Style::BOLD);
+            }
+            if cursor && !calm {
+                canvas.style(left, y, wide, Style::BOLD | Style::UNDERLINE);
             }
         }
     }
@@ -411,6 +425,31 @@ fn line(canvas: &mut Canvas<'_>, tile: Rect, y: i32, said: &str, style: TextStyl
     let left = tile.x + 1 + (tile.w - 2 - wide) / 2;
     canvas.text_fit(left, y, tile.w - 2, said, style);
     (left, wide)
+}
+
+/// The largest tile picture that has room in so many cells.
+pub fn sign_size(room: Size) -> Option<GridSize> {
+    let fits = |size: &GridSize| art(*size).w <= room.w && art(*size).h <= room.h;
+    [GridSize::Huge, GridSize::Large, GridSize::Medium, GridSize::Small].into_iter().find(fits)
+}
+
+/// The sign of one entry, as large as `room` takes it: where it went.
+pub fn large_sign(
+    on: (&Files, Graphics),
+    canvas: &mut Canvas<'_>,
+    (entry, path): (&Entry<'_>, &Path),
+    room: Rect,
+) -> Option<Rect> {
+    let size = sign_size(Size::new(room.w, room.h))?;
+    let art = art(size);
+    let x = room.x + (room.w - art.w) / 2;
+    let y = room.y + (room.h - art.h) / 2;
+    let area = Rect::new(x, y, art.w, art.h);
+    match Kind::of(entry.kind, entry.name) {
+        Kind::Folder => folder(on, canvas, size, area, path, canvas.theme().panel_bg),
+        kind => card(canvas, area, kind, entry.extension(), None),
+    }
+    Some(area)
 }
 
 fn picture(
@@ -440,12 +479,13 @@ fn picture(
         canvas.picture(at, picture.id(), canvas.bounds(), under);
         return;
     }
-    card(canvas, area, Kind::of(entry.kind, entry.name), entry, pale.then_some(ground));
+    let kind = Kind::of(entry.kind, entry.name);
+    card(canvas, area, kind, entry.extension(), pale.then_some(ground));
 }
 
 /// The page that stands where there is no picture, and says what the file is. It is pale on the
 /// ground `on`.
-fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>, on: Option<Color>) {
+fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, extension: &[u8], on: Option<Color>) {
     let theme = canvas.theme();
     let shown = |colour| on.map_or(colour, |ground| paler(theme, ground, colour));
     let (tint, page) = (shown(kind.colour(theme)), shown(theme.faint));
@@ -457,7 +497,7 @@ fn card(canvas: &mut Canvas<'_>, area: Rect, kind: Kind, entry: &Entry<'_>, on: 
     let x = area.x + (area.w - wide) / 2;
     fill(canvas, Rect::new(x, area.y, wide, area.h), page);
     // an ending the card has no room for isn't said: the sign alone tells the kind
-    let ending = String::from_utf8_lossy(entry.extension()).to_uppercase();
+    let ending = String::from_utf8_lossy(extension).to_uppercase();
     let letters = width::of_text(&ending);
     let said = (1..wide).contains(&letters).then_some(ending);
     let middle = area.y + area.h / 2;

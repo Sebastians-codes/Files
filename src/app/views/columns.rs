@@ -50,7 +50,7 @@ pub fn place(width: i32, depth: Option<usize>) -> Place {
 pub fn flow(place: Place, step: i32) -> Shape {
     let pitch = qxtui::Size::new(place.wide.max(2), step);
     let gap = qxtui::Size::new(1, 0);
-    Shape { head: 0, left: place.x, pitch, gap, across: 1, heading: step }
+    Shape { head: 0, left: place.x, pitch, gap, across: 1, heading: step, sideways: None }
 }
 
 /// A column that is not the folder in use.

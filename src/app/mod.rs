@@ -13,6 +13,7 @@ mod escape_tests;
 mod find;
 mod folder_art;
 mod format;
+mod gallery;
 mod halves;
 mod image;
 mod inside;
@@ -105,6 +106,8 @@ struct Panes {
     content: Id<Split>,
     /// The preview beside the folder or under it.
     side: Id<Preview>,
+    /// The large preview of each half's gallery, over the top of its pane.
+    large: [Id<Preview>; 2],
 }
 
 struct Tab {
@@ -130,8 +133,9 @@ struct Tab {
     right: bool,
     /// Entries beside each other in the view: one in the list, more in the grid.
     across: isize,
-    /// The cells its rows have for their width.
+    /// The cells its rows have for their width, and the rows of them for their height.
     width: i32,
+    height: i32,
     /// The folders shown beside it in columns.
     walk: Vec<views::Held>,
 }
@@ -160,7 +164,7 @@ impl Tab {
     }
 
     fn mode_in(&self, width: i32) -> Mode {
-        views::mode(self.view, width, self.depth())
+        views::mode(self.view, Size::new(width, self.height), self.depth())
     }
 
     fn title(&self, home: &Path) -> String {
@@ -418,6 +422,8 @@ pub struct Files {
     renaming: Option<rename_many::RenameMany>,
     /// The file the preview or the viewer was last given, as it was then.
     previewing: Previewed,
+    /// What each half's gallery shows large.
+    larger: [Previewed; 2],
     open: Option<open::Open>,
     /// How many files were opened: what comes late is told by it.
     turn: u64,
@@ -519,6 +525,7 @@ impl Files {
             right: false,
             across: 1,
             width: 0,
+            height: 0,
             walk: Vec::new(),
         }
     }
@@ -704,7 +711,7 @@ impl Files {
             return;
         };
         let by_itself = self.settings.grid_for_pictures
-            && tab.view.view != ViewKind::Grid
+            && !matches!(tab.view.view, ViewKind::Grid | ViewKind::Gallery)
             && !self.folders.has(tab.folder.path(), &self.settings)
             && mostly_pictures(shown);
         let tab = &mut self.tabs[at];
@@ -1028,6 +1035,7 @@ impl Files {
             (ViewKind::Details, "Details", "Ctrl+1"),
             (ViewKind::Grid, "Grid", "Ctrl+2"),
             (ViewKind::Columns, "Columns", ""),
+            (ViewKind::Gallery, "Gallery", ""),
         ];
         let items = views.map(|(view, said, key)| {
             let mut item = MenuItem::new(said, Msg::ShowAs(view));
@@ -1147,10 +1155,25 @@ impl Files {
     }
 
     fn set_side(&mut self, ui: &mut Ui<Self>, side: bool) {
-        let was = std::mem::replace(&mut self.side, side);
-        ui.set_collapsed(self.panes.side, !side);
+        self.side = side;
+        self.fit_side(ui);
+    }
+
+    /// Whether the half in use shows the file under the cursor large by itself.
+    fn in_gallery(&self) -> bool {
+        self.tab().view.view == ViewKind::Gallery && self.tab().usage.is_none()
+    }
+
+    /// Shows the side preview where it is wanted: not beside a gallery, which would show the
+    /// same file twice.
+    fn fit_side(&mut self, ui: &mut Ui<Self>) {
+        let hidden = !self.side || self.in_gallery();
+        if ui.style(self.panes.side).is_none_or(|style| style.collapsed == hidden) {
+            return;
+        }
+        ui.set_collapsed(self.panes.side, hidden);
         // what is put away must not play or read on
-        if was && !side {
+        if hidden {
             ui.with(self, self.panes.side, |preview, cx| preview.clear(cx));
             self.previewing = None;
             // and keeps no keys
@@ -1196,6 +1219,10 @@ impl Files {
     }
 
     fn toggle_side(&mut self, ui: &mut Ui<Self>) {
+        if self.in_gallery() {
+            ui.toast("The gallery shows the file large already");
+            return;
+        }
         let side = !self.side;
         self.set_side(ui, side);
         self.settings.preview = if side { self.beside } else { settings::Preview::Off };
@@ -1204,7 +1231,7 @@ impl Files {
 
     /// Has the preview follow the cursor. While the viewer is open it is the other way round.
     fn follow(&mut self, ui: &mut Ui<Self>) {
-        if !self.side && self.open.is_none() {
+        if (!self.side || self.in_gallery()) && self.open.is_none() {
             return;
         }
         // of the folder that shows it shows the right one still
@@ -1287,9 +1314,8 @@ impl Files {
     fn tile_of(&self, path: &Path) -> Option<settings::GridSize> {
         let used = self.tabs[self.current].right;
         let halves = [used, !used].into_iter().map(|right| self.half(right));
-        let tiles = halves.filter_map(|half| match half.mode() {
-            Mode::Grid(tile) => Some((tile, path.parent() == Some(half.folder.path()))),
-            Mode::Details | Mode::Columns(_) => None,
+        let tiles = halves.filter_map(|half| {
+            Some((half.mode().tiles()?, path.parent() == Some(half.folder.path())))
         });
         // one that was found below it is in neither
         tiles.min_by_key(|&(_, own)| !own).map(|(tile, _)| tile)
@@ -1328,6 +1354,8 @@ impl Files {
         if ui.focused() == Some(other.raw()) {
             ui.focus(self.pane());
         }
+        self.fit_side(ui);
+        self.show_large(ui);
         // the cursor of a list nobody sees has nothing to preview
         if self.tab().usage.is_none() {
             self.follow(ui);
@@ -1435,7 +1463,7 @@ impl Files {
             return true;
         }
         let page = 20;
-        let grid = self.is_grid();
+        let (grid, gallery) = (self.is_grid(), self.tab().view.view == ViewKind::Gallery);
         if key.key == Key::F3 {
             self.toggle_two(ui);
             return true;
@@ -1499,8 +1527,8 @@ impl Files {
             match key.key {
                 Key::Up => self.step_line(false, key.shift),
                 Key::Down => self.step_line(true, key.shift),
-                Key::Left if grid => self.moving().step(-1, key.shift),
-                Key::Right if grid => self.moving().step(1, key.shift),
+                Key::Left if grid || gallery => self.moving().step(-1, key.shift),
+                Key::Right if grid || gallery => self.moving().step(1, key.shift),
                 Key::Home => self.moving().step(isize::MIN, key.shift),
                 Key::End => self.moving().step(isize::MAX, key.shift),
                 Key::Backspace if self.settings.backspace == settings::Backspace::Back => {
@@ -1836,10 +1864,11 @@ impl App for Files {
     }
 
     fn mouse_preview(&mut self, ui: &mut Ui<Self>, event: &MouseEvent) -> bool {
-        if event.kind == MouseKind::Press {
-            self.pressed_at(ui, event.x, event.y);
+        if event.kind != MouseKind::Press {
+            return false;
         }
-        false
+        self.pressed_at(ui, event.x, event.y);
+        self.pressed_large(ui, event)
     }
 
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
@@ -2088,13 +2117,23 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
     });
     let holder = column.map(|column| ui.add(column, Container::column()));
     let folder = [false, true].map(|right| ui.add(holder[usize::from(right)], Pane::on(right)));
-    let panes = Panes { content, folder, holder, column, path, page_path, halves, side };
+    let large = folder.map(|pane| {
+        let mut preview = Preview::new(Arc::clone(&types), thumbs.clone());
+        preview.detail = Some(detail);
+        preview.sign = Some(gallery::sign);
+        let large = ui.add(pane, preview);
+        ui.on(large, |event| Some(Msg::Preview(event)));
+        ui.set_collapsed(large, true);
+        large
+    });
+    let panes = Panes { content, folder, holder, column, path, page_path, halves, side, large };
     for id in [folder[0].raw(), folder[1].raw(), holder[0].raw(), holder[1].raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.grow = 1.0;
         }
     }
-    for id in holder {
+    // nor does what a pane holds say how much of it there is
+    for id in [holder[0].raw(), holder[1].raw(), folder[0].raw(), folder[1].raw()] {
         if let Some(style) = ui.style_mut(id) {
             style.basis = Some(0.0);
         }
@@ -2181,6 +2220,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         ajar: Vec::new(),
         known: HashMap::new(),
         previewing: None,
+        larger: [None, None],
         open: None,
         turn: 0,
         types,
@@ -3829,6 +3869,88 @@ pub(super) mod tests {
         ui.frame(&mut app, &mut Vec::new());
         click(&mut ui, &mut app, 0);
         until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box"));
+    }
+
+    /// What the large preview of the half `at` shows.
+    fn large(ui: &mut Ui<Files>, app: &Files, at: usize) -> Option<PathBuf> {
+        ui.get_mut(app.panes.large[at]).and_then(|preview| preview.path().map(Path::to_owned))
+    }
+
+    #[test]
+    fn a_gallery_shows_the_cursor_large_over_a_strip_that_the_arrows_walk() {
+        let (mut ui, mut app, home) = window_with("app-gallery", "view = gallery\n");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        press(&mut ui, &mut app, 'i', false);
+        frames(&mut ui, &mut app);
+
+        // the folder comes first, and stands as its sign and what it is
+        let at = usize::from(app.sides().right);
+        assert_eq!(large(&mut ui, &app, at), Some(home.join("box")));
+        until(&mut ui, &mut app, |_| true);
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !screen(&ui).contains("A folder") {
+            assert!(Instant::now() < limit, "{}", screen(&ui));
+            until(&mut ui, &mut app, |_| true);
+        }
+        // the file is not shown a second time beside
+        assert!(ui.style(app.panes.side).unwrap().collapsed);
+
+        let pane = ui.rect(app.pane());
+        let large_at = ui.rect(app.panes.large[at]);
+        assert!(large_at.h > pane.h / 2 && large_at.bottom() < pane.bottom(), "{large_at:?}");
+        key(&mut ui, &mut app, Key::Right);
+        frames(&mut ui, &mut app);
+        assert_eq!(large(&mut ui, &app, at), Some(home.join("note")));
+        key(&mut ui, &mut app, Key::Left);
+        assert_eq!(app.listing().cursor, 0);
+
+        // the strip is clicked as any view is
+        let (x, y) = (0..pane.h)
+            .flat_map(|y| (0..pane.w).map(move |x| (x, y)))
+            .find(|&(x, y)| Pane::index(&app, pane.w, x, y) == Some(1))
+            .unwrap();
+        assert!(y > large_at.h, "{y} in {large_at:?}");
+        click(&mut ui, &mut app, pane.x + x, pane.y + y);
+        assert_eq!(app.listing().cursor, 1);
+        assert_eq!(large(&mut ui, &app, at), Some(home.join("note")));
+
+        // the other views have no large preview, and the side one is back
+        press(&mut ui, &mut app, '1', true);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        assert!(ui.style(app.panes.large[at]).unwrap().collapsed);
+        assert_eq!(large(&mut ui, &app, at), None);
+    }
+
+    #[test]
+    fn a_gallery_of_many_files_wants_only_the_pictures_in_view() {
+        let (mut ui, mut app, home) = window_with("app-gallery-many", "view = gallery\n");
+        for at in 0..400 {
+            std::fs::write(home.join(format!("p{at:03}.png")), "x").unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 402);
+        frames(&mut ui, &mut app);
+        let shown = app.arrange(&mut ui);
+        let shown = shown[usize::from(app.sides().right)].clone().unwrap();
+        assert!(shown.start == 0 && shown.len() < 20, "{shown:?}");
+
+        // the end comes into view with the cursor, and nothing of the middle
+        key(&mut ui, &mut app, Key::End);
+        frames(&mut ui, &mut app);
+        let shown = app.arrange(&mut ui);
+        let shown = shown[usize::from(app.sides().right)].clone().unwrap();
+        assert!(shown.end == 402 && shown.len() < 20, "{shown:?}");
+    }
+
+    #[test]
+    fn a_strip_too_low_for_pictures_is_one_of_names() {
+        let (mut ui, mut app, _) = window_with("app-gallery-low", "view = gallery\n");
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        ui.resize(80, 14);
+        frames(&mut ui, &mut app);
+        let pane = ui.rect(app.pane());
+        let row = ui.screen().row_text(pane.bottom() - 1);
+        assert!(row.contains("box") && row.contains("note"), "{}", screen(&ui));
     }
 
     #[test]

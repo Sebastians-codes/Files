@@ -8,6 +8,8 @@ pub(super) use details::excerpt;
 pub use details::{Column, permissions};
 mod flow;
 pub use flow::{Flow, Line, Lines, Shape};
+mod gallery;
+pub use gallery::Strip;
 mod grid;
 
 pub use grid::STEPS;
@@ -25,7 +27,8 @@ use qxtui::terminal::{MouseEvent, MouseKind};
 use qxtui::widgets::vscroll::{self, Grab, Point, Track};
 
 pub use grid::{
-    draw_folders, file_covers, fitting, folder_covers, has_pictures, middle, resized, want,
+    draw_folders, file_covers, fitting, folder_covers, has_pictures, large_sign, middle, resized,
+    sign_size, want,
 };
 
 use super::carry;
@@ -38,28 +41,38 @@ use crate::preview::Edge;
 use crate::read::{Entry, State};
 use crate::settings::{FolderView, GridSize, Rows, View as ViewKind};
 
+/// A further view is a variant here, its place in `mode` and `flow`, its painting in
+/// `Pane::draw`, and its choice in the View menu and the settings page.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
     Details,
     Grid(GridSize),
     Columns(columns::Place),
+    Gallery(Strip),
 }
 
 impl Mode {
+    /// The size of the tiles; `None` where there are none.
+    pub fn tiles(self) -> Option<GridSize> {
+        match self {
+            Mode::Details | Mode::Columns(_) => None,
+            Mode::Grid(size) => Some(size),
+            Mode::Gallery(strip) => strip.tile,
+        }
+    }
+
     /// How wide the picture of a tile is; nothing where there are none.
     pub fn tile(self) -> i32 {
-        match self {
-            Mode::Details | Mode::Columns(_) => 0,
-            Mode::Grid(size) => grid::art(size).w,
-        }
+        self.tiles().map_or(0, |size| grid::art(size).w)
     }
 }
 
-/// How a folder looked at this way is drawn in a pane this wide.
-pub fn mode(view: FolderView, width: i32, depth: Option<usize>) -> Mode {
+/// How a folder looked at this way is drawn in a pane of this size.
+pub fn mode(view: FolderView, size: qxtui::Size, depth: Option<usize>) -> Mode {
     match view.view {
-        ViewKind::Grid => Mode::Grid(fitting(view.grid_size, width)),
-        ViewKind::Columns => Mode::Columns(columns::place(width, depth)),
+        ViewKind::Grid => Mode::Grid(fitting(view.grid_size, size.w)),
+        ViewKind::Columns => Mode::Columns(columns::place(size.w, depth)),
+        ViewKind::Gallery => Mode::Gallery(Strip::in_size(size)),
         _ => Mode::Details,
     }
 }
@@ -78,6 +91,8 @@ pub fn flow(listing: &Listing, mode: Mode, spacing: Spacing, width: i32) -> Flow
         Mode::Details => details::flow(width, spacing),
         Mode::Grid(size) => grid::flow(size, spacing.rows, width),
         Mode::Columns(place) => columns::flow(place, spacing.step),
+        // one row has no room for headings
+        Mode::Gallery(strip) => return strip.shape(spacing.rows).lay([], listing.len()),
     };
     shape.lay(starts(listing), listing.len())
 }
@@ -486,7 +501,8 @@ impl Pane {
         self.width = canvas.width();
         canvas.fill(theme.panel_bg);
         let seen = cx.app.seen();
-        let (listing, mode) = (seen.listing, mode(seen.view, canvas.width(), seen.depth));
+        let size = qxtui::Size::new(canvas.width(), canvas.height());
+        let (listing, mode) = (seen.listing, mode(seen.view, size, seen.depth));
         let flow = flow(listing, mode, seen.spacing, canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
         if let Some(note) = cx.app.note() {
@@ -498,7 +514,11 @@ impl Pane {
             Mode::Columns(place) => (place.x, place.x + place.wide - 1),
             _ => (0, canvas.width() - 1),
         };
-        canvas.scrolls(Rect::new(left, head, bar - left, height), flow.scrolled(view.offset));
+        let sideways = flow.shape.sideways.is_some();
+        if !sideways {
+            let rows = Rect::new(left, head, bar - left, height);
+            canvas.scrolls(rows, flow.scrolled(view.offset));
+        }
         let shown = flow.shown(view.offset, canvas.height());
         let under = Under {
             into: self.over.as_ref().map(|over| over.0),
@@ -506,7 +526,8 @@ impl Pane {
         };
         match mode {
             Mode::Details => details::paint(cx, canvas, &flow, shown, under),
-            Mode::Grid(size) => grid::paint(cx, canvas, size, &flow, shown, under),
+            Mode::Grid(size) => grid::paint(cx, canvas, size, &flow, shown, (under, true)),
+            Mode::Gallery(strip) => gallery::paint(cx, canvas, strip, &flow, shown, under),
             Mode::Columns(place) => {
                 let beside = self.over_beside.or_else(|| self.beside.filter(|_| cx.hovered()));
                 let hover = under.into.or(under.hover);
@@ -521,7 +542,7 @@ impl Pane {
             }
         }
         // a column's line stands where nothing scrolls
-        if matches!(mode, Mode::Columns(_)) && view.total <= view.visible {
+        if sideways || matches!(mode, Mode::Columns(_)) && view.total <= view.visible {
             return;
         }
         vscroll::draw(
@@ -563,6 +584,8 @@ impl Pane {
         let point = Point { y: event.y, pixel: (event.py >= 0).then_some(event.py) };
         // a row of tiles is as far as several rows of a list
         let wheel = if matches!(mode, Mode::Grid(_)) { 1 } else { 3 };
+        // no bar stands beside a row that goes sideways
+        let sideways = flow.shape.sideways.is_some();
         match event.kind {
             MouseKind::WheelUp => scroll(cx.app, view.offset - wheel),
             MouseKind::WheelDown => scroll(cx.app, view.offset + wheel),
@@ -593,7 +616,7 @@ impl Pane {
                     return std::mem::replace(&mut self.hover, at) != at;
                 }
             },
-            MouseKind::Press if y < head => match event.button {
+            MouseKind::Press if y < head && matches!(mode, Mode::Details) => match event.button {
                 0 => {
                     let sort = details::column(&cx.app.settings.columns, rect.w, x);
                     cx.app.sort_by(sort);
@@ -601,7 +624,7 @@ impl Pane {
                 2 => cx.app.column_menu(&mut cx.ui, qxtui::Point::new(event.x, event.y)),
                 _ => return false,
             },
-            MouseKind::Press if x == bar && view.total > view.visible => {
+            MouseKind::Press if x == bar && !sideways && view.total > view.visible => {
                 let cell = cx.ui.cell_pixels().h;
                 self.grab = Some(track.grab(point, cell, view));
             }

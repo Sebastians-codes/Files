@@ -71,6 +71,8 @@ const LIT: u32 = 10;
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
 
+pub type Sign = fn(&dyn Any, &Facts, Graphics, &mut Canvas<'_>, Rect) -> Option<Rect>;
+
 /// What is known of a file once it is shown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
@@ -124,6 +126,9 @@ pub struct Preview {
     /// A second line under the name, where the app has something to say of the file. A picture
     /// then stands right under it.
     pub detail: Option<fn(&Facts) -> String>,
+    /// Draws a sign over the words that stand for a file there is nothing to show of, and says
+    /// where it went. It gets the app, the file, and the room for it.
+    pub sign: Option<Sign>,
     /// Whether a video or a sound begins by itself.
     pub plays: bool,
     /// Whether the arrows ask for the next file; else they go through a long one.
@@ -283,6 +288,7 @@ impl Preview {
         Self {
             caption: true,
             detail: None,
+            sign: None,
             plays: true,
             steps: true,
             viewer: false,
@@ -1140,7 +1146,13 @@ impl Preview {
     }
 
     /// Paints the file whose content it has.
-    fn paint_shown(&mut self, graphics: Graphics, masks: Option<Size>, canvas: &mut Canvas<'_>) {
+    fn paint_shown(
+        &mut self,
+        app: &dyn Any,
+        graphics: Graphics,
+        masks: Option<Size>,
+        canvas: &mut Canvas<'_>,
+    ) {
         let bg = self.ground(canvas.theme());
         canvas.fill(bg);
         if self.caption {
@@ -1157,7 +1169,14 @@ impl Preview {
             Content::None => {}
             Content::Words(words) => {
                 let style = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
-                canvas.text_centered(area.y + area.h / 2, words, style);
+                // a row of air and one for the words under a sign
+                let room = Rect::new(area.x, area.y, area.w, area.h - 2);
+                let signed = self
+                    .sign
+                    .zip(self.facts.as_ref())
+                    .and_then(|(sign, facts)| sign(app, facts, graphics, canvas, room));
+                let y = signed.map_or(area.y + area.h / 2, |drawn| drawn.bottom() + 1);
+                canvas.text_centered(y, words, style);
             }
             Content::Code(code) => code.paint(canvas, area, bg),
             Content::Prose(prose) => prose.paint(canvas, area, bg),
@@ -1260,7 +1279,7 @@ where
         if let Some(left) = &mut left {
             self.swap(left);
         }
-        self.paint_shown(cx.graphics(), cx.mask_cell(), canvas);
+        self.paint_shown(cx.app, cx.graphics(), cx.mask_cell(), canvas);
         if let Some(left) = &mut left {
             self.swap(left);
         }
