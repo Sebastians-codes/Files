@@ -10,7 +10,8 @@ use std::time::Duration;
 use qxtui::anim::{AnimId, Easing, Transition};
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Tree};
-use qxtui::render::drawing::{Camera, Mark, Marks, Measure, Points};
+use qxtui::render::drawing::{Camera, Mark, Marks, Measure, Points, Units};
+use qxtui::render::shapes::{Kind, Shape as Drawn};
 use qxtui::render::{TextStyle, width};
 use qxtui::{Color, Point, Rect};
 
@@ -260,13 +261,31 @@ struct Press {
     moved: bool,
 }
 
-/// A name and where it goes.
+/// A name in its frame, and the line from the frame to its dot.
 struct Label {
     dot: u32,
-    at: Point,
-    columns: i32,
+    /// The cells of the name itself, of the chart.
+    text: Rect,
+    /// Where the frame's edges run, in units: close round the text.
+    edges: ([f32; 2], [f32; 2]),
+    border: Color,
     style: TextStyle,
+    /// From the dot's rim to the frame's edge, in units.
+    leader: [[f32; 2]; 2],
 }
+
+/// What a frame reaches beyond its text, in units: half a column and a quarter of a row, or
+/// for dots of braille the whole column a coloured ground takes.
+fn pad(coarse: bool, units: Units) -> [f32; 2] {
+    if coarse { [2.0, 0.0] } else { [1.0, units.row / 4.0] }
+}
+
+/// How many cells beside and above or below a dot its name's frame may stand.
+const BESIDE: i32 = 10;
+const ABOVE: i32 = 5;
+/// How far a frame stands off its dot at least and at most, in units.
+const NEAREST: f32 = 2.0;
+const FURTHEST: f32 = 28.0;
 
 /// The part of the line from `a` to `b` that lies in the box from `low` to `high`, as shares of
 /// the way.
@@ -329,7 +348,10 @@ pub(super) struct Graph {
     seen: Vec<u32>,
     lines: Vec<Line>,
     /// Which dots had a name at the last look: they keep it while they can.
-    named: Vec<bool>,
+    named: Vec<Option<(i32, i32)>>,
+    /// The frames as last painted, in units, by which they are pointed at.
+    frames: Vec<(u32, [f32; 2], [f32; 2])>,
+    leaders: (Points, Marks),
     /// Kept for cutting the lines at the names.
     cut: Vec<Line>,
     /// The pixels that have a dot.
@@ -815,22 +837,47 @@ impl Graph {
         let Some(camera) = self.camera else { return };
         self.lay(lit);
         let labels = self.names(canvas, area, inks, camera, lit);
-        let units = canvas.units();
-        let under: Vec<_> = labels
-            .iter()
-            .map(|label| {
-                let low = units.of(label.at.x, label.at.y);
-                (low, units.of(label.at.x + label.columns, label.at.y + 1))
-            })
-            .collect();
+        self.frames.clear();
+        self.frames.extend(labels.iter().map(|label| (label.dot, label.edges.0, label.edges.1)));
+        let under: Vec<_> = labels.iter().map(|label| label.edges).collect();
         self.cut_lines(camera, &under);
         self.mark(inks, lit);
         for (points, marks) in &self.layers {
             canvas.drawing(area, (points, marks), camera, inks.panel);
         }
+        let (points, marks) = (self.leaders.0.edit(), self.leaders.1.edit());
+        points.clear();
+        marks.clear();
+        for label in &labels {
+            let end = points.len() as u32;
+            points.extend(label.leader.map(|at| camera.point_at(at)));
+            let width = Measure::fixed(0.2);
+            marks.push(Mark::line(end, end + 1, width, label.border));
+        }
+        canvas.drawing(area, (&self.leaders.0, &self.leaders.1), camera, inks.panel);
         for label in labels {
+            let Rect { x, y, w, .. } = label.text;
+            let (x, y) = (area.x + x, area.y + y);
             let name = &self.dots[label.dot as usize].name;
-            canvas.text(area.x + label.at.x, area.y + label.at.y, name, label.style);
+            if self.cut_coarse {
+                canvas.text(x - 1, y, &format!(" {name} "), label.style);
+                continue;
+            }
+            // the box of three rows, drawn in as far as `pad` says
+            canvas.shape(Drawn {
+                kind: Kind::Box,
+                area: Rect::new(x - 1, y - 1, w + 2, 3),
+                inset: [8, 12, 8, 12],
+                radius: 20,
+                line_width: 4,
+                fill: label.style.bg,
+                fill_alpha: 255,
+                line: label.border,
+                line_alpha: 255,
+                stands: Some(label.style.bg),
+                ..Drawn::default()
+            });
+            canvas.text(x, y, name, label.style);
         }
     }
 
@@ -876,32 +923,21 @@ impl Graph {
     ) -> Vec<Label> {
         let mut labels = Vec::new();
         let units = canvas.units();
-        let mut taken = Taken::new(area.w, area.h);
+        let mut taken = Taken::new(area.w, area.h, units);
         let mut had = std::mem::take(&mut self.named);
-        had.resize(self.dots.len(), false);
+        had.resize(self.dots.len(), None);
         let place = |n: u32| {
             let at = camera.units_of(self.bodies[n as usize].at);
             (at, self.size(n).at(camera.zoom))
         };
         for &n in &self.seen {
-            let ([x, y], radius) = place(n);
-            let first = units.cell([x - radius, y - radius]);
-            // the top of a cell has no ink, so a dot may reach a little into it
-            let last = units.cell([x + radius, (y + radius - 0.6).max(y)]);
-            for row in first.y..=last.y {
-                taken.fill(first.x, row, last.x.saturating_sub(first.x).saturating_add(1), DOT);
-            }
+            let (centre, radius) = place(n);
+            taken.dot(n, centre, radius);
         }
         // nor over a line, where that can be helped
         // the faint ones lie everywhere, and a name may well lie on those
         for line in self.lines.iter().filter(|line| !line.faint) {
-            let [a, b] = [camera.units_of(line.ends[0]), camera.units_of(line.ends[1])];
-            let steps = ((a[0] - b[0]).hypot(a[1] - b[1]).ceil() as u32).min(512);
-            for step in 0..=steps {
-                let t = step as f32 / steps.max(1) as f32;
-                let cell = units.cell([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
-                taken.line(cell.x, cell.y);
-            }
+            taken.line(line.ends.map(|end| camera.units_of(end)));
         }
         // most of a great many are far too small for a name
         let named = |&n: &u32| {
@@ -917,14 +953,28 @@ impl Graph {
         order.sort_by_key(|&n| {
             let dot = &self.dots[n as usize];
             let large = dot.path.len() == 1 && dot.shape == Shape::Folder;
-            (Some(n) != lit, n != 0, !had[n as usize], !large, std::cmp::Reverse(dot.size))
+            (n != 0, had[n as usize].is_none(), Some(n) != lit, !large, std::cmp::Reverse(dot.size))
         });
+        // the frames that still stand where they stood are taken before any is looked for, so
+        // that none takes the place of another
+        let mut kept: Vec<Option<(Point, [[f32; 2]; 2])>> = vec![None; order.len()];
+        for (kept, &n) in kept.iter_mut().zip(&order) {
+            let Some((dx, dy)) = had[n as usize] else { continue };
+            let aim = self.aim(n, place, units);
+            let at = units.cell(aim.centre);
+            let corner = Point::new(at.x + dx, at.y + dy);
+            if let Some((_, leader)) = self.fits(&taken, &aim, corner) {
+                taken.frame(aim.edges(units, corner));
+                taken.leader(&leader, n);
+                *kept = Some((corner, leader));
+            }
+        }
         for (rank, n) in order.into_iter().enumerate() {
             // no more names than the chart could hold
             if labels.len() >= area.h as usize * 3 {
                 break;
             }
-            let ([x, y], radius) = place(n);
+            let (_, radius) = place(n);
             let must = Some(n) == lit || n == 0;
             let mut shown = ((radius - 3.0) / 1.4).clamp(0.0, 1.0);
             // what the middle holds itself is named where there is room
@@ -951,74 +1001,27 @@ impl Graph {
             if !must && !self.stays(n) {
                 shown *= 1.0 - 0.6 * self.fade;
             }
-            let name = &self.dots[n as usize].name;
-            let columns = width::of_text(name);
-            let middle = units.cell([x, y]).x;
-            let start = middle - columns / 2;
-            let under = units.cell([x, y + radius - 0.6]).y + 1;
-            let over = units.cell([x, y - radius]).y - 1;
-            // on the side the line to its folder leaves free
-            let held_below = n > 0 && place(dot.parent).0[1] > y + radius;
-            let (row, other) = if held_below { (over, under) } else { (under, over) };
-            // else beside it, or off to one side of those two rows
-            let level = units.cell([x, y]).y;
-            let right = units.cell([x + radius, y]).x + 1;
-            let left = units.cell([x - radius, y]).x - columns;
-            let tries = [
-                (start, row),
-                (start, other),
-                (right, level),
-                (left, level),
-                (middle, row),
-                (middle - columns + 1, row),
-                (middle, other),
-                (middle - columns + 1, other),
-                // beside a line that comes in or leaves straight, or cornerwise
-                (middle + 1, row),
-                (middle - columns, row),
-                (middle + 1, other),
-                (middle - columns, other),
-                (right - 1, row),
-                (left + 1, row),
-                (right - 1, other),
-                (left + 1, other),
-            ];
-            // a dot at the edge of the chart has its name moved in from there
-            let inside = (0.0..=self.room[0]).contains(&x) && (0.0..=self.room[1]).contains(&y);
-            // further from the dot, where all close by is taken
-            let further = [
-                (start, under + 1),
-                (start, over - 1),
-                (right + 2, level),
-                (left - 2, level),
-                (start, under + 2),
-                (start, over - 2),
-                (start, under + 3),
-                (start, over - 3),
-                (start, under + 4),
-                (start, over - 4),
-            ];
-            // the last of these are to get out of a crowd of its own, which the middle has
-            // none of: its name would seem another's so far off
-            let further = &further[..if n == 0 { 6 } else { further.len() }];
-            let mut free = |tries: &[(i32, i32)], over| {
-                tries.iter().find_map(|&(x, y)| {
-                    let x = if inside { x.min(area.w - columns).max(0) } else { x };
-                    taken.place(Point::new(x, y), columns, over)
-                })
-            };
-            // what was named stays so: coming nearer only adds
-            let keeps = must || top || had[n as usize];
-            // a large one's name may cut lines, and one that must be there lies where it can
-            let clear = free(&tries, FREE)
-                .or_else(|| if keeps { free(further, FREE) } else { None })
-                .map(|at| (at, false));
-            let at = clear
-                .or_else(|| {
-                    if keeps { free(&tries, LINE).map(|at| (at, false)) } else { None }
-                })
-                .or_else(|| if keeps { free(&tries, NAME).map(|at| (at, true)) } else { None });
-            let Some((at, covers)) = at else { continue };
+            let aim = self.aim(n, place, units);
+            // what was named stays so, coming nearer only adds, and the large folders belong to
+            // the first look: for those it is looked further
+            let large = top && dot.shape == Shape::Folder;
+            let stays = must || large || had[n as usize].is_some();
+            let found = kept[rank].or_else(|| {
+                let found = self
+                    .room_for(&taken, &aim, 1, true)
+                    .or_else(|| stays.then(|| self.room_for(&taken, &aim, 2, true))?)
+                    // the line to it may then cross a dot, the frame itself never
+                    .or_else(|| stays.then(|| self.room_for(&taken, &aim, 3, false))?)
+                    // seen so near that its ring fills the chart: the frame stands in it
+                    .or_else(|| stays.then(|| taken.within(&aim))?);
+                if let Some((corner, leader)) = found {
+                    taken.frame(aim.edges(units, corner));
+                    taken.leader(&leader, n);
+                }
+                found
+            });
+            let Some((corner, leader)) = found else { continue };
+            let text = Rect::new(corner.x, corner.y, aim.size, 1);
             let ink = if Some(n) == lit {
                 inks.title
             } else if must || top {
@@ -1027,23 +1030,95 @@ impl Graph {
                 inks.dim
             };
             let fg = inks.faint.faded(ink, shown);
-            // one that lies on dots has a ground of its own, so that they don't show through
-            let bg = match covers {
-                true => inks.ground.mix(inks.text.to_rgb(), 0.08),
-                false => inks.panel,
+            let hue = inks.of[n as usize];
+            let border = match Some(n) == lit {
+                true => hue.mix(inks.text.to_rgb(), 0.35),
+                false => hue.mix(inks.ground, 0.35 + 0.5 * (1.0 - shown)),
             };
+            // braille has no frame's line, so its ground says whose the name is
+            let tint = if self.cut_coarse { 0.22 } else { 0.08 };
+            // a grey folder's own hue would leave no ground at all
+            let bg = inks.ground.mix(hue.mix(inks.text.to_rgb(), 0.25).to_rgb(), tint);
             let style = TextStyle { fg, bg, bold: must };
-            labels.push(Label { dot: n, at, columns, style });
+            let edges = aim.edges(units, corner);
+            labels.push(Label { dot: n, text, edges, border, style, leader });
         }
-        had.fill(false);
-        labels.iter().for_each(|label| had[label.dot as usize] = true);
+        // places found while the web is still on its way would be odd ones to hold on to
+        let resting = self.shift.is_none() && !self.loose;
+        if resting {
+            had.fill(None);
+        }
+        for label in labels.iter().filter(|_| resting) {
+            let n = label.dot;
+            let at = units.cell(place(n).0);
+            had[n as usize] = Some((label.text.x - at.x, label.text.y - at.y));
+        }
         self.named = had;
         labels
+    }
+
+    /// What the frame of the name of `n` is looked for by; `place` has where a dot shows.
+    fn aim(&self, n: u32, place: impl Fn(u32) -> ([f32; 2], f32), units: Units) -> Aim {
+        let dot = &self.dots[n as usize];
+        let (centre @ [x, y], radius) = place(n);
+        let out = match n {
+            0 => [0.0, -1.0],
+            _ => {
+                let from = place(dot.parent).0;
+                [x - from[0], y - from[1]]
+            }
+        };
+        let pad = pad(self.cut_coarse, units);
+        Aim { dot: n, centre, radius, out, size: width::of_text(&dot.name), pad }
+    }
+
+    /// Whether a name may stand with its first cell at `corner`: how good a place that is, the
+    /// less the better, and the line from the dot to its frame.
+    fn fits(&self, taken: &Taken, aim: &Aim, corner: Point) -> Option<(f32, [[f32; 2]; 2])> {
+        let (cost, leader) = taken.cost(aim, corner, FURTHEST * 2.0)?;
+        taken.clear_way(&leader, aim, &self.dots, true).then_some((cost, leader))
+    }
+
+    /// The best place for a name, looking `far` times the usual way round. With `clear` its
+    /// line runs through no other dot, if it can between those of what its own dot holds.
+    fn room_for(
+        &self,
+        taken: &Taken,
+        aim: &Aim,
+        far: i32,
+        clear: bool,
+    ) -> Option<(Point, [[f32; 2]; 2])> {
+        let [x, y] = taken.units.cells(aim.centre);
+        let [rx, ry] = taken.units.cells([aim.radius, aim.radius]);
+        let xs = (x - rx) as i32 - aim.size - BESIDE * far..=(x + rx) as i32 + BESIDE * far;
+        let ys = (y - ry) as i32 - 1 - ABOVE * far..=(y + ry) as i32 + 1 + ABOVE * far;
+        let mut places = Vec::new();
+        for row in ys {
+            for column in xs.clone() {
+                let corner = Point::new(column, row);
+                if let Some((cost, leader)) = taken.cost(aim, corner, FURTHEST * far as f32) {
+                    places.push((cost, corner, leader));
+                }
+            }
+        }
+        places.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let first = |through_own: bool| {
+            places.iter().find(|(_, _, leader)| {
+                !clear || taken.clear_way(leader, aim, &self.dots, through_own)
+            })
+        };
+        first(false).or_else(|| first(true)).map(|&(_, corner, leader)| (corner, leader))
     }
 
     /// The dot under a place of the chart, in units.
     pub(super) fn at(&self, units: [f32; 2]) -> Option<u32> {
         let camera = self.camera?;
+        let within = |&&(_, low, high): &&(u32, [f32; 2], [f32; 2])| {
+            (0..2).all(|axis| (low[axis]..high[axis]).contains(&units[axis]))
+        };
+        if let Some(&(n, ..)) = self.frames.iter().find(within) {
+            return Some(n);
+        }
         let far = |n: u32| {
             let [x, y] = camera.units_of(self.bodies[n as usize].at);
             (x - units[0]).hypot(y - units[1]) - self.size(n).at(camera.zoom)
@@ -1246,63 +1321,224 @@ impl Graph {
     }
 }
 
-// what a cell has: nothing, a dot, or a name
+// what a grain of the chart has: nothing, a line, a dot, or a name
 const FREE: u8 = 0;
 const LINE: u8 = 1;
 const DOT: u8 = 2;
 const NAME: u8 = 3;
 
-/// Which cells have a name or a dot already.
+/// The dot a name's frame is looked for, and how large the frame is.
+struct Aim {
+    dot: u32,
+    /// In units, as `radius` and `pad`.
+    centre: [f32; 2],
+    radius: f32,
+    /// The way that leads off from the dot's folder.
+    out: [f32; 2],
+    /// The name's width in cells, and what the frame reaches beyond it.
+    size: i32,
+    pad: [f32; 2],
+}
+
+impl Aim {
+    /// Where the frame's edges run, with the name's first cell at `corner`.
+    fn edges(&self, units: Units, corner: Point) -> ([f32; 2], [f32; 2]) {
+        let [x, y] = units.of(corner.x, corner.y);
+        let [w, h] = units.of(self.size, 1);
+        let [px, py] = self.pad;
+        ([x - px, y - py], [x + w + px, y + h + py])
+    }
+}
+
+/// What the chart has where, in grains a unit wide and a quarter of a row high, which are
+/// braille's dots: a line, a dot and whose, or a name.
 struct Taken {
     cells: Vec<u8>,
+    owner: Vec<u32>,
     width: i32,
+    units: Units,
 }
 
 impl Taken {
-    fn new(width: i32, height: i32) -> Self {
-        Self { cells: vec![FREE; (width * height).max(0) as usize], width }
+    fn new(columns: i32, rows: i32, units: Units) -> Self {
+        let width = columns.max(0) * 2;
+        let cells = (width * rows.max(0) * 4) as usize;
+        Self { cells: vec![FREE; cells], owner: vec![0; cells], width, units }
     }
 
-    /// The cells of a row from `x` on, as many as lie inside: any numbers will do.
-    fn row(&mut self, x: i32, y: i32, columns: i32) -> &mut [u8] {
-        let rows = self.cells.len() as i32 / self.width.max(1);
-        if !(0..rows).contains(&y) {
-            return &mut [];
+    fn height(&self) -> i32 {
+        self.cells.len() as i32 / self.width.max(1)
+    }
+
+    /// The grain that `units` lie in.
+    fn grain(&self, [x, y]: [f32; 2]) -> Point {
+        Point::new(x.floor() as i32, (y * 4.0 / self.units.row).floor() as i32)
+    }
+
+    /// The grains of a row from `x` on, as many as lie inside: any numbers will do.
+    fn row(&self, x: i32, y: i32, columns: i32) -> std::ops::Range<usize> {
+        if !(0..self.height()).contains(&y) {
+            return 0..0;
         }
         let from = x.clamp(0, self.width);
         let to = x.saturating_add(columns).clamp(from, self.width);
-        &mut self.cells[(y * self.width + from) as usize..(y * self.width + to) as usize]
+        (y * self.width + from) as usize..(y * self.width + to) as usize
     }
 
-    fn fill(&mut self, x: i32, y: i32, columns: i32, with: u8) {
-        self.row(x, y, columns).fill(with);
-    }
-
-    fn line(&mut self, x: i32, y: i32) {
-        for cell in self.row(x, y, 1) {
-            *cell = (*cell).max(LINE);
+    /// Takes the grains a dot reaches into.
+    fn dot(&mut self, owner: u32, [x, y]: [f32; 2], radius: f32) {
+        let high = self.units.row / 4.0;
+        let first = self.grain([x, y - radius]).y.max(0);
+        let last = self.grain([x, y + radius]).y.min(self.height() - 1);
+        for row in first..=last {
+            let top = row as f32 * high;
+            let off = (top - y).max(y - top - high).max(0.0);
+            let half = (radius * radius - off * off).max(0.0).sqrt();
+            let from = (x - half).floor() as i32;
+            let columns = ((x + half).floor() as i32).saturating_sub(from).saturating_add(1);
+            for at in self.row(from, row, columns) {
+                if self.cells[at] < DOT {
+                    (self.cells[at], self.owner[at]) = (DOT, owner);
+                }
+            }
         }
     }
 
-    /// Takes the cells for a name at `at` where there is nothing worse than `over`: free cells
-    /// only, lines too, or dots as well. Never another name.
-    fn place(&mut self, at: Point, columns: i32, over: u8) -> Option<Point> {
-        if at.x < 0 || at.x.saturating_add(columns) > self.width {
+    fn line(&mut self, [a, b]: [[f32; 2]; 2]) {
+        let steps = (a[0] - b[0]).hypot(a[1] - b[1]).ceil().clamp(1.0, 1024.0) as u32;
+        for step in 0..=steps {
+            let t = step as f32 / steps as f32;
+            let grain = self.grain([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t]);
+            for at in self.row(grain.x, grain.y, 1) {
+                self.cells[at] = self.cells[at].max(LINE);
+            }
+        }
+    }
+
+    /// The grains between these edges, and `more` around them: from and to, across and down.
+    fn between(&self, (low, high): ([f32; 2], [f32; 2]), more: i32) -> (Point, Point) {
+        // the edges lie between grains, but for what floats add
+        let down = 4.0 / self.units.row;
+        let from = Point::new(low[0].round() as i32 - more, (low[1] * down).round() as i32 - more);
+        let to = Point::new(high[0].round() as i32 + more, (high[1] * down).round() as i32 + more);
+        (from, to)
+    }
+
+    fn has_name(&self, (from, to): (Point, Point)) -> bool {
+        (from.y..to.y).any(|y| self.cells[self.row(from.x, y, to.x - from.x)].contains(&NAME))
+    }
+
+    fn frame(&mut self, edges: ([f32; 2], [f32; 2])) {
+        let (from, to) = self.between(edges, 0);
+        for y in from.y..to.y {
+            let grains = self.row(from.x, y, to.x - from.x);
+            self.cells[grains].fill(NAME);
+        }
+    }
+
+    /// The place in the middle of the dot itself, where it is large enough to hold the frame.
+    fn within(&self, aim: &Aim) -> Option<(Point, [[f32; 2]; 2])> {
+        let (low, high) = aim.edges(self.units, Point::new(0, 0));
+        if (high[0] - low[0]).hypot(high[1] - low[1]) > 2.0 * aim.radius {
             return None;
         }
-        let apart =
-            self.row(at.x - 1, at.y, columns.saturating_add(2)).iter().all(|&has| has != NAME);
-        let fits = |has: u8| match over {
-            FREE => has == FREE,
-            LINE => has == FREE || has == LINE,
-            _ => has != NAME,
-        };
-        let cells = self.row(at.x, at.y, columns);
-        if apart && !cells.is_empty() && cells.iter().all(|&has| fits(has)) {
-            cells.fill(NAME);
-            return Some(at);
+        let at = self.units.cell(aim.centre);
+        let [columns, rows] = [self.width / 2, self.height() / 4];
+        let corner = Point::new(
+            (at.x - aim.size / 2).clamp(1, (columns - aim.size - 1).max(1)),
+            at.y.clamp(1, (rows - 2).max(1)),
+        );
+        let free = !self.has_name(self.between(aim.edges(self.units, corner), 1));
+        free.then_some((corner, [aim.centre; 2]))
+    }
+
+    fn leader(&mut self, leader: &[[f32; 2]; 2], owner: u32) {
+        for grain in self.along(leader) {
+            for at in self.row(grain.x, grain.y, 1) {
+                if self.cells[at] < DOT {
+                    (self.cells[at], self.owner[at]) = (DOT, owner);
+                }
+            }
         }
-        None
+    }
+
+    /// The grains a line runs through, short of the one it ends in, which is a frame's edge.
+    fn along(&self, leader: &[[f32; 2]; 2]) -> impl Iterator<Item = Point> + use<> {
+        let [a, b] = *leader;
+        let steps = (a[0] - b[0]).hypot(a[1] - b[1]).ceil().clamp(1.0, 96.0) as u32;
+        let down = 4.0 / self.units.row;
+        let grain = move |[x, y]: [f32; 2]| Point::new(x.floor() as i32, (y * down).floor() as i32);
+        let end = grain(b);
+        (1..steps)
+            .map(move |step| {
+                let t = step as f32 / steps as f32;
+                grain([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t])
+            })
+            .filter(move |&at| at != end)
+    }
+
+    /// How good a place for a name the one with its first cell at `corner` is, the less the
+    /// better, and the line to its frame: none where that would lie on a dot or a name, or off
+    /// the chart.
+    fn cost(&self, aim: &Aim, corner: Point, furthest: f32) -> Option<(f32, [[f32; 2]; 2])> {
+        let edges @ (low, high) = aim.edges(self.units, corner);
+        let (from, to) = self.between(edges, 0);
+        if from.x < 0 || from.y < 0 || to.x > self.width || to.y > self.height() {
+            return None;
+        }
+        let [x, y] = aim.centre;
+        let end = [x.clamp(low[0], high[0]), y.clamp(low[1], high[1])];
+        let long = (end[0] - x).hypot(end[1] - y);
+        let gap = long - aim.radius;
+        if !(NEAREST..=furthest).contains(&gap) {
+            return None;
+        }
+        let mut lines = 0;
+        for row in from.y..to.y {
+            for &has in &self.cells[self.row(from.x, row, to.x - from.x)] {
+                match has {
+                    FREE => {}
+                    LINE => lines += 1,
+                    _ => return None,
+                }
+            }
+        }
+        // and a grain between it and the next name
+        if self.has_name(self.between(edges, 1)) {
+            return None;
+        }
+        let start = [x + (end[0] - x) / long * aim.radius, y + (end[1] - y) / long * aim.radius];
+        let middle = [(low[0] + high[0]) / 2.0 - x, (low[1] + high[1]) / 2.0 - y];
+        let far = middle[0].hypot(middle[1]).max(f32::MIN_POSITIVE);
+        let outward = aim.out[0].hypot(aim.out[1]).max(f32::MIN_POSITIVE);
+        let toward = (middle[0] * aim.out[0] + middle[1] * aim.out[1]) / (far * outward);
+        // short, off from its folder, the line from a side's middle, and on no line
+        let over = (lines as f32 / 4.0).min(6.0);
+        let cost = gap + 4.0 * (1.0 - toward) + 0.15 * (far - long) + 1.5 * over;
+        Some((cost, [start, end]))
+    }
+
+    /// Whether the line to a frame runs through no name and no dot but its own, and with
+    /// `through_own` those of what its own holds.
+    fn clear_way(
+        &self,
+        leader: &[[f32; 2]; 2],
+        aim: &Aim,
+        dots: &[Dot],
+        through_own: bool,
+    ) -> bool {
+        self.along(leader).all(|grain| {
+            self.row(grain.x, grain.y, 1).all(|at| {
+                let owner = self.owner[at];
+                match self.cells[at] {
+                    NAME => false,
+                    DOT => {
+                        owner == aim.dot || through_own && dots[owner as usize].parent == aim.dot
+                    }
+                    _ => true,
+                }
+            })
+        })
     }
 }
 
@@ -1395,16 +1631,35 @@ mod tests {
     }
 
     #[test]
-    fn a_name_far_outside_takes_no_cells() {
-        let mut taken = Taken::new(46, 4);
-        for x in [i32::MIN, -5, 46, i32::MAX - 2, i32::MAX] {
-            for y in [i32::MIN, 0, 2, i32::MAX] {
-                assert_eq!(taken.place(Point::new(x, y), 7, NAME), None);
-                taken.fill(x, y, 7, DOT);
-                taken.line(x, y);
+    fn a_frame_lies_on_no_dot_and_no_other_frame() {
+        let units = Units { row: 4.0 };
+        let mut taken = Taken::new(46, 12, units);
+        for x in [f32::MIN, -5.0, 92.0, f32::MAX] {
+            for y in [f32::MIN, 0.0, 8.0, f32::MAX] {
+                taken.dot(1, [x, y], 7.0);
+                taken.line([[x, y], [y, x]]);
             }
         }
-        assert!(taken.place(Point::new(3, 1), 7, FREE).is_some());
+        let aim = Aim {
+            dot: 0,
+            centre: [40.0, 24.0],
+            radius: 3.0,
+            out: [1.0, 0.0],
+            size: 7,
+            pad: pad(false, units),
+        };
+        let at = |taken: &Taken, x, y| taken.cost(&aim, Point::new(x, y), FURTHEST);
+        assert!(at(&taken, 26, 5).is_some());
+        // off the chart, on the dot and too far off
+        assert!(at(&taken, 40, 5).is_none() && at(&taken, 17, 5).is_none());
+        assert!(at(&taken, 1, 1).is_none());
+        // a dot a quarter of a row above the text is under the frame, half a row above not
+        taken.dot(1, [54.0, 18.4], 0.3);
+        assert!(at(&taken, 26, 5).is_some());
+        taken.dot(1, [54.0, 19.5], 0.3);
+        assert!(at(&taken, 26, 5).is_none());
+        taken.frame(aim.edges(units, Point::new(14, 2)));
+        assert!(at(&taken, 16, 3).is_none() && at(&taken, 22, 2).is_none());
     }
 
     #[test]
