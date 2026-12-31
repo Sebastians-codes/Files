@@ -7,7 +7,9 @@ use qxtui::terminal::{Key, KeyEvent};
 
 use super::super::tests::{at, click, frames, key, right_click, until, window};
 use super::Files;
+use crate::app::model::Take;
 use crate::app::{Msg, build};
+use crate::read::Within;
 
 /// Puts a terminal of this name in the window's way, which writes down what it was asked
 /// to run and then does `then`.
@@ -109,6 +111,35 @@ fn the_sidebar_and_the_path_offer_it_too() {
     menu_on(&mut ui, &mut app, "⌂");
     choose(&mut ui, &mut app, "Open in new window");
     assert_eq!(asked(&mut ui, &mut app, &bin, 2).len(), 2);
+}
+
+#[test]
+fn what_is_found_in_a_marked_folder_is_still_a_row_of_its_own() {
+    let (mut ui, mut app, home) = window("windows-found");
+    std::fs::create_dir_all(home.join("reef/reef-in")).unwrap();
+    std::fs::write(home.join("reef/reef-file"), "x").unwrap();
+    until(&mut ui, &mut app, |app| app.listing().len() == 3);
+    let bin = terminal(&mut app, &home, "hyq", "");
+    app.open_find(&mut ui, Within::Names);
+    app.find_text("reef".to_owned());
+    until(&mut ui, &mut app, |app| {
+        app.tab().find.as_ref().unwrap().done(app.listing()) && app.listing().len() == 3
+    });
+    app.listing_mut().pick_all();
+
+    menu_on(&mut ui, &mut app, "reef-in");
+    choose(&mut ui, &mut app, "Open in new window");
+    assert_eq!(std::fs::read_dir(&bin).unwrap().count(), 1, "one of the rows is a file");
+
+    key(&mut ui, &mut app, Key::Escape);
+    let shown = app.listing().shown.clone().unwrap();
+    let file = home.join("reef/reef-file");
+    let row = shown.iter().position(|entry| shown.path_of(&entry) == file).unwrap();
+    app.listing_mut().take(row, Take::Toggle);
+    menu_on(&mut ui, &mut app, "reef-in");
+    choose(&mut ui, &mut app, "Open in new window");
+    let both = [text(&home.join("reef")), text(&home.join("reef/reef-in"))];
+    assert_eq!(asked(&mut ui, &mut app, &bin, 2), both);
 }
 
 #[test]

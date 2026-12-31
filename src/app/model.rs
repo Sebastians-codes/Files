@@ -193,6 +193,12 @@ impl Listing {
         self.targets_hold_folder() && self.taken_whole().all(|(_, entry)| entry.is_folder())
     }
 
+    /// Whether [`Listing::targets`] are folders and nothing else.
+    pub fn targets_are_folders(&self) -> bool {
+        let mut taken = self.taken().peekable();
+        taken.peek().is_some() && taken.all(|(_, entry)| entry.is_folder())
+    }
+
     /// What an action takes, in the order shown, but first what is reached through a link: once
     /// that has gone there is no way to it.
     pub fn targets(&self) -> Vec<PathBuf> {

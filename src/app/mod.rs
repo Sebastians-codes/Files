@@ -1129,7 +1129,8 @@ impl Files {
                     item("Always open with…", None, Msg::OpenWith(true)),
                     item("Open in new tab", None, Msg::OpenInTab),
                     {
-                        let folders = self.listing().targets_all_folders();
+                        // each row gets a window, also one that lies in another of them
+                        let folders = self.listing().targets_are_folders();
                         let targets = if folders { self.listing().targets() } else { Vec::new() };
                         let msg = Msg::NewWindow(targets);
                         let mut window = item("Open in new window", None, msg);
