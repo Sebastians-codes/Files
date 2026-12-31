@@ -12,6 +12,7 @@ use qxtui::terminal::MouseEvent;
 use super::model::Take;
 use super::{Files, Msg, peek};
 use crate::ops::{Op, in_drive_trash};
+use crate::read::State;
 use crate::settings::Drag as Rule;
 
 /// How long a drag rests on a folder before it is opened.
@@ -148,6 +149,26 @@ impl Files {
         let (Some(folder), Some(name)) = (path.parent(), path.file_name()) else { return };
         self.open(ui, folder.to_owned());
         self.listing_mut().seek(vec![name.to_owned()]);
+    }
+
+    /// Has the row menu of `path` open at `at` when its folder, just taken into use, shows it.
+    pub fn menu_once_there(&mut self, path: PathBuf, at: Point) {
+        self.menu_due = Some((path, at, self.listing().touched()));
+    }
+
+    /// Opens the menu that waits for its row, or forgets it once it can't come any more.
+    pub(super) fn open_menu_due(&mut self, ui: &mut Ui<Self>) {
+        let Some((path, at, touched)) = self.menu_due.take() else { return };
+        let listing = self.listing();
+        if listing.touched() != touched || path.parent() != Some(self.tab().folder.path()) {
+            return;
+        }
+        if listing.targets() == std::slice::from_ref(&path) {
+            return self.row_menu(ui, at);
+        }
+        if listing.shown.as_ref().is_none_or(|shown| matches!(shown.state, State::Reading)) {
+            self.menu_due = Some((path, at, touched));
+        }
     }
 
     /// The pointer moved with the button held: a drag, once it left the cell of the press.

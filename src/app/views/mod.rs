@@ -656,6 +656,8 @@ impl Pane {
                         cx.app.go_beside(&mut cx.ui, &path);
                         if button == 1 && is_folder {
                             cx.app.middle(&mut cx.ui);
+                        } else if button == 2 {
+                            cx.app.menu_once_there(path, qxtui::Point::new(event.x, event.y));
                         }
                     }
                     _ => return false,

@@ -61,7 +61,7 @@ pub struct Pillar {
     /// Which column it is, from the left.
     at: i32,
     /// The row that leads on to the folder in use.
-    on: Option<usize>,
+    pub(in crate::app) on: Option<usize>,
     /// The first row shown, once the wheel has said.
     offset: Option<i32>,
     /// The name of that row.
@@ -177,26 +177,30 @@ impl Files {
         if let Some((below, _)) = here.filter(|_| place.child) {
             wanted.push((below, place.parents as i32 + 1, None));
         }
-        let (hidden, folders_first) = (self.hidden, self.settings.folders_first);
-        let like = |held: &Held, path: &Path| {
-            let look = &held.look;
-            &*held.pillar.path == path
-                && (look.hidden, look.folders_first) == (hidden, folders_first)
+        // each with the order its folder is looked at in
+        let wanted: Vec<_> = wanted
+            .into_iter()
+            .map(|(path, at, leads)| {
+                let (_, look) = self.look_at(&path, Look::default());
+                (path, at, leads, Look { group: Group::None, ..look })
+            })
+            .collect();
+        let like = |held: &Held, path: &Path, look: &Look| {
+            let order = |l: &Look| (l.hidden, l.folders_first, l.sort, l.descending);
+            &*held.pillar.path == path && order(&held.look) == order(look)
         };
         let fits = tab.walk.len() == wanted.len()
-            && tab
-                .walk
-                .iter()
-                .zip(&wanted)
-                .all(|(held, (path, at, _))| like(held, path) && held.pillar.at == *at);
+            && tab.walk.iter().zip(&wanted).all(|(held, (path, at, leads, look))| {
+                like(held, path, look) && (held.pillar.at, &held.pillar.leads) == (*at, leads)
+            });
         if fits {
             return;
         }
         let mut old = std::mem::take(&mut self.tab_mut().walk);
         let walk = wanted
             .into_iter()
-            .map(|(path, at, leads)| {
-                if let Some(found) = old.iter().position(|held| like(held, &path)) {
+            .map(|(path, at, leads, look)| {
+                if let Some(found) = old.iter().position(|held| like(held, &path, &look)) {
                     let mut held = old.swap_remove(found);
                     let pillar = &mut held.pillar;
                     if pillar.leads != leads || pillar.at != at {
@@ -206,8 +210,6 @@ impl Files {
                     pillar.find();
                     return held;
                 }
-                let (_, look) = self.look_at(&path, Look::default());
-                let look = Look { group: Group::None, ..look };
                 let sender = ui.sender();
                 let send = move |shown| sender.post(Msg::Walked(shown));
                 let folder = Folder::open(path.clone(), look.clone(), send);

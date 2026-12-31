@@ -425,6 +425,8 @@ pub struct Files {
     thumbs: Thumbs,
     /// Set while the half not in use is drawn or scrolled.
     aside: std::cell::Cell<bool>,
+    /// A right click in another column: its row, the place and when the cursor last moved.
+    menu_due: Option<(PathBuf, Point, u64)>,
     counts: disk::Counts,
     cache: PathBuf,
     /// The disk use view that shows.
@@ -786,13 +788,23 @@ impl Files {
         self.saver.save(before, now);
     }
 
-    /// Has every tab show by the settings as they are now.
-    fn look_again(&mut self) {
+    /// Has every tab show by the settings as they are now. `walking`: columns that were only
+    /// taken along from folder to folder stay.
+    fn look_again(&mut self, walking: bool) {
         self.leave_all();
         self.each_half(|app, at| {
             let before = app.tabs[at].folder_listing().look.clone();
             let (view, look) = app.look_at(app.tabs[at].folder.path(), before);
             let shown = app.tabs[at].view.view;
+            let mut view = view;
+            let path = app.tabs[at].folder.path();
+            if walking
+                && shown == ViewKind::Columns
+                && !app.folders.has(path, &app.settings)
+                && app.shelf_at(path).is_none()
+            {
+                view.view = ViewKind::Columns;
+            }
             (app.tabs[at].view, app.tabs[at].by_itself) = (view, None);
             app.suit(at);
             let tab = &mut app.tabs[at];
@@ -1622,6 +1634,7 @@ impl App for Files {
                         }
                     }
                 });
+                self.open_menu_due(ui);
             }
             Msg::Walked(shown) => {
                 let mut shown = Some(shown);
@@ -2181,6 +2194,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         mode_changes: VecDeque::new(),
         renaming: None,
         aside: Default::default(),
+        menu_due: None,
         counts: disk::Counts::default(),
         cache,
         viewing: None,
@@ -2507,6 +2521,87 @@ pub(super) mod tests {
         until(&mut ui, &mut app, |app| {
             app.tab().folder.path() == home && app.listing().targets() == [home.join("note")]
         });
+        assert_eq!(app.tab().view.view, ViewKind::Columns);
+    }
+
+    /// A window in columns on `home/box`, which lies beside `home/other`, and the screen's place
+    /// of a line in the column of home.
+    fn in_box(name: &str) -> (Ui<Files>, Files, PathBuf, i32) {
+        let (mut ui, mut app, home) = window(name);
+        std::fs::create_dir_all(home.join("box")).unwrap();
+        std::fs::create_dir_all(home.join("other")).unwrap();
+        std::fs::write(home.join("box/hat"), "x").unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        app.set_view(ViewKind::Columns);
+        app.changed(&mut ui);
+        key(&mut ui, &mut app, Key::Right);
+        until(&mut ui, &mut app, |app| {
+            app.tab().folder.path() == home.join("box") && app.listing().len() == 1
+        });
+        let parents = app.tab().walk.len();
+        until(&mut ui, &mut app, |app| {
+            !app.stays() && column(app, parents - 1) == ["box", "other", "note"]
+        });
+        let width = ui.rect(app.panes.folder[0]).w;
+        let x = (parents as i32 - 1) * (width / (width / 20).clamp(2, 6)) + 5;
+        (ui, app, home, x)
+    }
+
+    /// The name that the column of the folder above marks as the way here.
+    fn way(app: &Files) -> Option<String> {
+        let path = app.tab().folder.path();
+        let at =
+            app.tab().walk.iter().position(|held| Some(&*held.pillar.path) == path.parent())?;
+        column(app, at).get(app.tab().walk[at].pillar.on?).cloned()
+    }
+
+    #[test]
+    fn the_column_above_marks_the_folder_one_is_in_now() {
+        let (mut ui, mut app, home, _) = in_box("app-columns-way");
+        assert_eq!(way(&app).as_deref(), Some("box"));
+        app.open(&mut ui, home.join("other"));
+        until(&mut ui, &mut app, |app| !app.stays() && way(app).as_deref() == Some("other"));
+        app.back(&mut ui);
+        until(&mut ui, &mut app, |app| !app.stays() && way(app).as_deref() == Some("box"));
+    }
+
+    #[test]
+    fn a_right_click_in_another_column_opens_the_menu_of_that_row() {
+        let (mut ui, mut app, home, x) = in_box("app-columns-menu");
+        // "other" in the folder above
+        let at = (x, 1);
+        let pane = ui.rect(app.panes.folder[0]);
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            let (x, y, button) = (pane.x + at.0, pane.y + at.1, 2);
+            let (px, py, shift, ctrl, alt) = (-1, -1, false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(&mut app, &event);
+            ui.turn(&mut app);
+        }
+        until(&mut ui, &mut app, |app| app.listing().targets() == [home.join("other")]);
+        until(&mut ui, &mut app, |app| app.menu_due.is_none());
+        frames(&mut ui, &mut app);
+        assert!((0..30).any(|y| ui.screen().row_text(y).contains("Open in new tab")));
+    }
+
+    #[test]
+    fn the_sort_chosen_reaches_the_columns_beside() {
+        let (mut ui, mut app, home) = window("app-columns-sort");
+        std::fs::create_dir_all(home.join("box/one")).unwrap();
+        std::fs::create_dir_all(home.join("box/two")).unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 2);
+        app.set_view(ViewKind::Columns);
+        app.changed(&mut ui);
+        key(&mut ui, &mut app, Key::Right);
+        until(&mut ui, &mut app, |app| !app.stays() && app.listing().len() == 2);
+        key(&mut ui, &mut app, Key::Right);
+        until(&mut ui, &mut app, |app| app.tab().folder.path() == home.join("box/one"));
+        // box keeps no view of its own, so it goes by the settings
+        let above = app.tab().walk.len() - 1;
+        until(&mut ui, &mut app, |app| column(app, above) == ["one", "two"]);
+        let option = crate::settings::OPTIONS.iter().position(|o| o.name == "descending");
+        app.update(&mut ui, Msg::Set(option.unwrap(), "on".to_owned()));
+        until(&mut ui, &mut app, |app| column(app, above) == ["two", "one"]);
         assert_eq!(app.tab().view.view, ViewKind::Columns);
     }
 
@@ -3131,7 +3226,7 @@ pub(super) mod tests {
         std::fs::write(home.join("a.png"), "x").unwrap();
         std::fs::write(home.join("b.png"), "x").unwrap();
         app.settings.group = crate::read::Group::Kind;
-        app.look_again();
+        app.look_again(true);
         until(&mut ui, &mut app, |app| {
             app.listing().len() == 4
                 && app.listing().shown.as_ref().is_some_and(|shown| shown.sections().len() == 3)
