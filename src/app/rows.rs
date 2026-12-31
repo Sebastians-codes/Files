@@ -41,8 +41,6 @@ pub fn press(cx: &mut Cx<'_, Files, ()>, event: &MouseEvent, at: Option<usize>) 
                 None => cx.app.menu(&mut cx.ui, point, false, None),
             }
         }
-        (8, _) => cx.app.back(&mut cx.ui),
-        (9, _) => cx.app.forward(&mut cx.ui),
         _ => return false,
     }
     true

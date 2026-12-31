@@ -414,6 +414,10 @@ where
         if asks && self.program.is_some() {
             cx.ui.emit(ViewerEvent::Elsewhere);
         }
+        // the window's way back; in a field the preview has taken it before it comes here
+        if key.key == Key::Left && key.alt && !key.ctrl && !key.shift {
+            self.close(cx);
+        }
         !key.is_ctrl('c')
     }
 
