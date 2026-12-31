@@ -37,6 +37,13 @@ impl Carried {
         self.unpacked.is_none().then(|| self.paths.clone())
     }
 
+    /// As it would be with `folder` on a disk of its own.
+    #[cfg(test)]
+    pub fn across(&self, folder: &Path) -> Self {
+        let mounts = format!("1 0 8:1 / / rw\n2 1 8:2 / {} rw\n", folder.display()).into_bytes();
+        Self { paths: self.paths.clone(), unpacked: self.unpacked.clone(), mounts, ..*self }
+    }
+
     /// All of them, where each is a folder of the disk: what can be kept in the sidebar.
     pub fn only_folders(&self) -> Option<&[PathBuf]> {
         (self.all_folders && self.unpacked.is_none()).then_some(&self.paths)
