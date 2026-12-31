@@ -2115,6 +2115,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         ui.toast(format!("Settings: {problem}"));
     }
     ui.accept_drops(true);
+    ui.offer_file_drags(true);
     let page = ui.root(Container::column());
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
