@@ -134,6 +134,15 @@ fn keys_are_changed_and_set_back_by_the_mouse_alone() {
     press(&mut ui, &mut app, "Set back");
     assert!(app.settings.bound.is_empty());
     assert!(app.command_list.is_some());
+
+    // the window for a new key shows no number: a digit and Enter are keys like any other
+    press(&mut ui, &mut app, "Go to your home");
+    assert!(!screen(&ui).contains("1 Cancel") && !screen(&ui).contains("1  Cancel"));
+    typed(&mut ui, &mut app, '2', false);
+    assert_eq!(app.settings.bound.get("home").map(String::as_str), Some("2"));
+    // the list's own key leaves a command without one
+    typed(&mut ui, &mut app, '\x18', true);
+    assert_eq!(app.settings.bound.get("home").map(String::as_str), Some(""));
 }
 
 #[test]
@@ -143,8 +152,25 @@ fn shift_takes_what_a_move_passes_but_nothing_else() {
     let shift = KeyEvent { shift: true, ..KeyEvent::of(Key::Down) };
     ui.dispatch_key(&mut app, &shift);
     assert_eq!(app.listing().picked_count(), 2);
+    // G goes to the last entry and takes nothing, though a capital comes with Shift
+    app.listing_mut().clear();
+    ui.dispatch_key(&mut app, &KeyEvent { ch: 'G', shift: true, ..KeyEvent::of(Key::Char) });
+    assert_eq!(app.listing().cursor, app.listing().len() - 1);
+    assert_eq!(app.listing().picked_count(), 0);
     let tabs = app.tabs.len();
     let shift = KeyEvent { shift: true, ..KeyEvent::of(Key::F3) };
     ui.dispatch_key(&mut app, &shift);
     assert!(app.tab().other.is_none() && app.tabs.len() == tabs);
+}
+
+#[test]
+fn a_gallery_is_walked_by_the_keys_and_gone_up_from_by_a_minus() {
+    let (mut ui, mut app, home) = window_with("commands-gallery", "view = gallery\n");
+    until(&mut ui, &mut app, |app| app.listing().len() == 2);
+    key(&mut ui, &mut app, Key::Right);
+    assert_eq!(app.listing().cursor, 1);
+    key(&mut ui, &mut app, Key::Left);
+    assert_eq!(app.listing().cursor, 0);
+    typed(&mut ui, &mut app, '-', false);
+    assert_eq!(app.tab().folder.path(), home.parent().unwrap());
 }

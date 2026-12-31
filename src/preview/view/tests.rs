@@ -7,10 +7,10 @@ use qxtui::anim::Clock;
 use qxtui::core::{Id, Ui};
 
 use super::*;
-use qxtui::core::keymap::{Keymap, parse_keys};
 use crate::preview::bar::Does;
 use crate::preview::stage::Coming;
 use crate::testing::Keeper;
+use qxtui::core::keymap::{Keymap, parse_keys};
 
 mod book;
 mod paper;

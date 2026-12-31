@@ -385,7 +385,8 @@ impl Files {
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
-        ui.toast(format!("{} {what}: paste with Ctrl+V", if cut { "Cut" } else { "Copied" }));
+        let done = if cut { "Cut" } else { "Copied" };
+        ui.toast(format!("{done} {what}{}", self.paste_with(ui)));
         self.held = paths.into_iter().collect();
         self.held_inside = None;
         self.cut = cut;

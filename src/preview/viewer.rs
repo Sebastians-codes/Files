@@ -1,13 +1,13 @@
 //! One large view of a file over the window: the file on a calm ground, its name above it, and
 //! the files beside it one step away.
 
-use std::sync::Arc;
 use std::any::Any;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
-use qxtui::anim::{AnimId, Easing, Transition};
 use super::view::IN_VIEW;
+use qxtui::anim::{AnimId, Easing, Transition};
 use qxtui::core::canvas::Canvas;
 use qxtui::core::keymap::Keymap;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
@@ -400,7 +400,12 @@ where
     }
 
     fn tooltip(&self, _cx: &View<'_, A>, _item: u64) -> Option<String> {
-        self.program.as_ref().map(|name| format!("Open in {name} (o)"))
+        let key = self.keys.as_ref().and_then(|keys| {
+            let open = keys.commands().iter().find(|command| command.name == "view_open")?;
+            open.keys().first().map(|key| format!(" ({key})"))
+        });
+        let key = key.unwrap_or_default();
+        self.program.as_ref().map(|name| format!("Open in {name}{key}"))
     }
 
     // the sign that closes it and the small pictures of the other files

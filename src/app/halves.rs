@@ -242,7 +242,9 @@ impl Files {
     /// Copies or moves what is chosen into the other half's folder.
     pub(super) fn send_across(&mut self, ui: &mut Ui<Self>, moving: bool) {
         let Some(other) = &self.tabs[self.current].other else {
-            ui.toast("Open a second folder with F3 first");
+            let key = self.key_hints(ui)(Do::TwoFolders);
+            let with = key.map_or_else(String::new, |key| format!(" with {key}"));
+            ui.toast(format!("Open a second folder{with} first"));
             return;
         };
         let into = other.folder.path().to_owned();

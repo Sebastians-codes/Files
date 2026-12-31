@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use qxtui::core::Ui;
-use qxtui::geom::Point;
 use qxtui::core::keymap::{Chord, Command, Hit, Keymap, Stroke, keys_text};
+use qxtui::geom::Point;
 use qxtui::terminal::{Key, KeyEvent, KeyKind};
 use qxtui::text::fuzzy;
 use qxtui::widgets::{Modal, ModalEvent, Picker, PickerEvent};
@@ -21,7 +21,9 @@ mod tests;
 const LIST: u32 = 1;
 const GRID: u32 = 2;
 const DISK: u32 = 4;
-const ROWS: u32 = LIST | GRID;
+const STRIP: u32 = 8;
+const TILES: u32 = GRID | STRIP;
+const ROWS: u32 = LIST | TILES;
 const ALL: u32 = ROWS | DISK;
 
 /// What the config and the list know a command by.
@@ -58,6 +60,7 @@ commands! {
     Into "into" "Go into the folder" LIST "Right" "Right, l";
     Parent "parent" "Go to the folder above" ALL "Backspace, h, Alt+Up" "Backspace, Alt+Up";
     ParentAside "parent_aside" "Go up, from a list or disk use" ASIDE "Left, -" "Left, h, -";
+    ParentStrip "parent_gallery" "Go up, from a gallery" STRIP "-";
     Back "back" "Back" ALL "b, Alt+Left";
     Forward "forward" "Forward" ALL "B, Alt+Right";
     Home "home" "Go to your home folder" ALL "~";
@@ -66,8 +69,8 @@ commands! {
 
     Up "up" "Move up" ROWS "Up, k";
     Down "down" "Move down" ROWS "Down, j";
-    Left "left" "Move left in the grid" GRID "Left" "Left, h";
-    Right "right" "Move right in the grid" GRID "Right" "Right, l";
+    Left "left" "Move left in the grid or gallery" TILES "Left" "Left, h";
+    Right "right" "Move right in the grid or gallery" TILES "Right" "Right, l";
     First "first" "Go to the first" ROWS "Home, g g";
     Last "last" "Go to the last" ROWS "End, G";
     PageDown "page_down" "Page down" ROWS "PgDn" "PgDn, Ctrl+D, Ctrl+F";
@@ -100,6 +103,7 @@ commands! {
     ListView "list_view" "Show as a list" ALL "Ctrl+1";
     GridView "grid_view" "Show as a grid" ALL "Ctrl+2";
     ColumnsView "columns_view" "Show as columns" ALL "";
+    GalleryView "gallery_view" "Show as a gallery" ALL "";
     Views "view_menu" "View…" ROWS "w";
     Bigger "bigger" "Larger pictures" GRID "+, =";
     Smaller "smaller" "Smaller pictures" GRID "-";
@@ -208,10 +212,12 @@ pub struct Capture {
 
 impl Files {
     fn place(&self) -> u32 {
-        match (self.tab().usage.is_some(), self.is_grid()) {
-            (true, _) => DISK,
-            (false, true) => GRID,
-            (false, false) => LIST,
+        let tab = self.tab();
+        match tab.view.view {
+            _ if tab.usage.is_some() => DISK,
+            ViewKind::Gallery => STRIP,
+            _ if self.is_grid() => GRID,
+            _ => LIST,
         }
     }
 
@@ -229,7 +235,8 @@ impl Files {
             };
         }
         match hit {
-            Hit::Run(at) => self.run(ui, ENTRIES[at].what, key.shift),
+            // a capital is its own key: only a Shift the chord kept takes what a move passes
+            Hit::Run(at) => self.run(ui, ENTRIES[at].what, chord.shift),
             Hit::Wait => self.pending = Some(chord),
             Hit::Nothing => return false,
         }
@@ -241,7 +248,7 @@ impl Files {
         let page = 20;
         match what {
             Do::Open | Do::Into => self.enter(ui),
-            Do::Parent | Do::ParentAside => self.up(ui),
+            Do::Parent | Do::ParentAside | Do::ParentStrip => self.up(ui),
             Do::Back => self.back(ui),
             Do::Forward => self.forward(ui),
             Do::Home => {
@@ -293,13 +300,14 @@ impl Files {
                 let pane = ui.rect(self.panes.folder[usize::from(self.sides().right)]);
                 self.view_menu(ui, Point::new(pane.x + 2, pane.y + 1));
             }
-            Do::ListView | Do::GridView | Do::ColumnsView => {
+            Do::ListView | Do::GridView | Do::ColumnsView | Do::GalleryView => {
                 if disk {
                     self.leave_usage(ui);
                 }
                 self.set_view(match what {
                     Do::GridView => ViewKind::Grid,
                     Do::ColumnsView => ViewKind::Columns,
+                    Do::GalleryView => ViewKind::Gallery,
                     _ => ViewKind::Details,
                 });
             }
@@ -371,6 +379,11 @@ impl Files {
         move |what| hints[what as usize].clone()
     }
 
+    /// How a notice says what pastes what was just taken, if a key does.
+    pub(super) fn paste_with(&self, ui: &Ui<Self>) -> String {
+        self.key_hints(ui)(Do::Paste).map_or_else(String::new, |key| format!(": paste with {key}"))
+    }
+
     /// Takes these keys, and hands them to the preview beside the folder.
     pub(super) fn set_keys(&mut self, ui: &mut Ui<Self>, keys: Keymap) {
         self.keymap = Arc::new(keys);
@@ -378,8 +391,10 @@ impl Files {
     }
 
     fn hand_keys(&self, ui: &mut Ui<Self>) {
-        if let Some(side) = ui.get_mut(self.panes.side) {
-            side.keys = Some(Arc::clone(&self.keymap));
+        for preview in [self.panes.side].into_iter().chain(self.panes.large) {
+            if let Some(preview) = ui.get_mut(preview) {
+                preview.keys = Some(Arc::clone(&self.keymap));
+            }
         }
     }
 
@@ -426,7 +441,7 @@ impl Files {
             titles.push("Change the keys…".to_owned());
         }
         let title = match changing {
-            true => "Change a key · Ctrl+R sets it back",
+            true => "Change a key · Ctrl+R sets back · Ctrl+X: none",
             false => "Commands · Ctrl+E changes a key",
         };
         let hints = lines.iter().map(|at| at.map_or_else(String::new, |at| self.line_hint(ui, at)));
@@ -451,7 +466,16 @@ impl Files {
         let Some(list) = &self.command_list else { return };
         let (picker, changing) = (list.picker, list.changing);
         match list.lines.get(item).copied().flatten() {
-            Some(at) if changing => self.ask_key(ui, at),
+            Some(at) if changing => {
+                // pressed by the pointer, it is still the line the list's keys are for
+                if let Some(picker) = ui.get_mut(picker)
+                    && let Some(row) =
+                        picker.shown().iter().position(|&shown| shown as usize == item)
+                {
+                    picker.set_cursor(row);
+                }
+                self.ask_key(ui, at);
+            }
             Some(at) => {
                 ui.close(picker);
                 self.command_list = None;
@@ -465,7 +489,7 @@ impl Files {
         }
     }
 
-    /// Ctrl+E or Ctrl+R on a line of the list.
+    /// Ctrl+E, Ctrl+R or Ctrl+X on a line of the list.
     pub(super) fn command_list_key(&mut self, ui: &mut Ui<Self>, ch: char, row: usize) {
         let Some(list) = &self.command_list else { return };
         let item = ui.get(list.picker).and_then(|picker| picker.shown().get(row).copied());
@@ -473,6 +497,7 @@ impl Files {
         match ch {
             '\x05' => self.ask_key(ui, at),
             '\x12' => self.bind(ui, at, None),
+            '\x18' => self.bind(ui, at, Some(Vec::new())),
             _ => {}
         }
     }
@@ -486,7 +511,10 @@ impl Files {
                 .line("This terminal can't send every key: Ctrl with a digit arrives as")
                 .line("another one, and Alt with a letter as two.");
         }
-        let window = ui.open(window.chip("Cancel").chip("No key").chip("Set back"));
+        let mut window = window.chip("Cancel").chip("No key").chip("Set back");
+        // every key is the new one, so none may seem to press a button
+        window.chips_by_pointer = true;
+        let window = ui.open(window);
         ui.on(window, |event| match event {
             ModalEvent::Chip(chip) => Some(Msg::KeyChip(chip)),
             _ => None,

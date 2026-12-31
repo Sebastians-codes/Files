@@ -194,7 +194,7 @@ impl Files {
             [one] => format!("“{}”", jobs::shown(one)),
             many => format!("{} items", many.len()),
         };
-        ui.toast(format!("Copied {what}: paste with Ctrl+V"));
+        ui.toast(format!("Copied {what}{}", self.paste_with(ui)));
         self.held.clear();
         self.held_inside = Some(held);
     }

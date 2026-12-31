@@ -15,8 +15,7 @@ const NOT_YET: &[&str] = &["git"];
 const KEYS: &str = "Behaviour";
 
 /// Choices of the others that do nothing yet.
-const NOT_YET_CHOICES: &[(&str, &str)] =
-    &[("view", "compact"), ("view", "gallery"), ("view", "tree")];
+const NOT_YET_CHOICES: &[(&str, &str)] = &[("view", "compact"), ("view", "tree")];
 
 #[cfg(test)]
 mod tests;

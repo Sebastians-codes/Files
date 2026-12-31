@@ -1,10 +1,10 @@
 //! Opening a file: in the viewer where the preview can show its kind, else with the program the
 //! desktop has for it. A file the viewer shows can be handed to that program from there.
 
-use std::sync::Arc;
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -208,7 +208,7 @@ impl Files {
         }
         let mut preview = Preview::new(self.types.clone(), self.thumbs.clone());
         // what plays beside the list goes on from there, and there only
-        ui.with(self, self.panes.side, |side, cx| {
+        ui.with(self, self.previewer(), |side, cx| {
             preview.go_on(side.standing());
             let (volume, heard) = side.volume();
             preview.set_volume(volume, heard);
@@ -330,7 +330,8 @@ impl Files {
             ViewerEvent::Closed { standing, volume: (volume, heard) } => {
                 self.open = None;
                 self.previewing = None;
-                ui.with(self, self.panes.side, |side, _| {
+                self.larger = [None, None];
+                ui.with(self, self.previewer(), |side, _| {
                     side.go_on(standing);
                     side.set_volume(volume, heard);
                 });
