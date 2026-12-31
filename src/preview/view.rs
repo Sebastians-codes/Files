@@ -1470,6 +1470,7 @@ where
         }
         match &mut self.content {
             Content::Code(code) => code.select_word(at),
+            Content::Prose(prose) => prose.select_word(at),
             Content::Book(book) => book.select_word(at),
             Content::Pages(pages) => {
                 pages.select_word(at);
@@ -1504,6 +1505,7 @@ where
         }
         match &mut self.content {
             Content::Code(code) => code.select_all(),
+            Content::Prose(prose) => prose.select_all(),
             Content::Book(book) => book.select_all(),
             Content::Pages(pages) => pages.select_all(),
             _ => false,
@@ -1516,6 +1518,7 @@ where
         }
         match &self.content {
             Content::Code(code) => code.selected_text(),
+            Content::Prose(prose) => prose.selected_text(),
             Content::Book(book) => book.selected_text(),
             Content::Pages(pages) => pages.selected_text().map(Cow::Owned),
             _ => None,
