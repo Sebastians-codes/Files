@@ -159,10 +159,10 @@ impl Files {
         if self.only_looked_into(ui) {
             return;
         }
-        let sources = self.listing().targets();
+        let sources = self.listing().targets_whole();
         let folder = match sources.first().and_then(|first| first.parent()) {
             Some(folder) if self.tab().find.is_some() => folder.to_owned(),
-            _ => self.tab().folder.path().to_owned(),
+            _ => self.place(),
         };
         let name = match sources.as_slice() {
             [] => return,
@@ -173,10 +173,9 @@ impl Files {
             [one] => shown(one),
             _ => folder.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
-        let prompt = ui.open(
-            Prompt::new("Compress into (.zip, .7z, .tar.gz, .tar.zst)", "name")
-                .text(&format!("{name}.zip")),
-        );
+        let within = self.said_of(&folder).map_or_else(String::new, |said| format!("{said} "));
+        let title = format!("Compress into {within}(.zip, .7z, .tar.gz, .tar.zst)");
+        let prompt = ui.open(Prompt::new(title, "name").text(&format!("{name}.zip")));
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(name) => {
                 Some(Msg::Compress(sources.clone(), folder.clone(), name.clone()))

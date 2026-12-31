@@ -3,15 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
+use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Styled, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
-use super::Files;
 use super::carry;
 use super::paint::ink;
-use super::places::ShelfKind;
+use super::places::{self, ShelfKind};
+use super::{Files, Msg};
 use crate::read::Within;
 use crate::settings::View as ViewKind;
 
@@ -210,6 +211,13 @@ impl Widget<Files> for PathBar {
         self.spot(at.x - cx.rect().x).map(|_| PointerShape::Hand)
     }
 
+    fn menu(&self, _cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {
+        match self.spot(at.x) {
+            Some((_, _, Act::Go(path))) => places::open_here(path),
+            _ => Vec::new(),
+        }
+    }
+
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
         let Some((_, _, act)) = self.spot(at.x) else { return };
         match act.clone() {
@@ -233,7 +241,7 @@ impl Widget<Files> for PathBar {
         at: qxtui::Point,
     ) -> DropEffect {
         let part = match self.spot(at.x) {
-            Some((_, _, Act::Go(path))) if !drag.offer().is_some_and(Offer::is_pasted) => {
+            Some((_, _, Act::Go(path))) if drag.offer().is_none_or(Offer::is_placed) => {
                 Some(path.clone())
             }
             _ => None,
@@ -244,6 +252,7 @@ impl Widget<Files> for PathBar {
             let spot = carry::Spot { into, opens: Some(self.side), marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
+        cx.app.coming(&mut cx.ui, drag, effect);
         if std::mem::replace(&mut self.hover, lit) != lit {
             cx.ui.repaint();
         }
@@ -252,6 +261,7 @@ impl Widget<Files> for PathBar {
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
         self.hover = None;
+        cx.app.gone(&mut cx.ui);
         cx.ui.repaint();
     }
 

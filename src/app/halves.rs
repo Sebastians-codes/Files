@@ -8,6 +8,7 @@ use qxtui::Rect;
 use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::Split;
 
+use super::commands::Do;
 use super::places::ShelfKind;
 use super::views::{Mode, Pane};
 use super::{Files, LEAST_BESIDE, Msg, Spot, Tab};
@@ -241,7 +242,9 @@ impl Files {
     /// Copies or moves what is chosen into the other half's folder.
     pub(super) fn send_across(&mut self, ui: &mut Ui<Self>, moving: bool) {
         let Some(other) = &self.tabs[self.current].other else {
-            ui.toast("Open a second folder with F3 first");
+            let key = self.key_hints(ui)(Do::TwoFolders);
+            let with = key.map_or_else(String::new, |key| format!(" with {key}"));
+            ui.toast(format!("Open a second folder{with} first"));
             return;
         };
         let into = other.folder.path().to_owned();
@@ -249,7 +252,7 @@ impl Files {
             ui.toast("The other side shows no folder");
             return;
         }
-        let sources = self.listing().targets();
+        let sources = self.listing().targets_whole();
         if sources.is_empty() {
             return;
         }
@@ -281,9 +284,9 @@ impl Files {
 }
 
 /// What the row menu of a folder and the menu of a half of two add.
-pub(super) fn to_other_items() -> [(&'static str, &'static str, Msg); 2] {
+pub(super) fn to_other_items() -> [(&'static str, Do, Msg); 2] {
     [
-        ("Copy to the other side", "C", Msg::ToOther(false)),
-        ("Move to the other side", "M", Msg::ToOther(true)),
+        ("Copy to the other side", Do::CopyAcross, Msg::ToOther(false)),
+        ("Move to the other side", Do::MoveAcross, Msg::ToOther(true)),
     ]
 }

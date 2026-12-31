@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use qxtui::anim::AnimId;
 use qxtui::color::Color;
 use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::keymap::Keymap;
 use qxtui::core::theme::ThemeRole;
 use qxtui::core::{App, Cancel, Cx, Flags, Graphics, Picture, View, Widget, WidgetId};
 use qxtui::render::{TextStyle, width};
@@ -71,6 +72,8 @@ const LIT: u32 = 10;
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
 
+pub type Sign = fn(&dyn Any, &Facts, Graphics, &mut Canvas<'_>, Rect) -> Option<Rect>;
+
 /// What is known of a file once it is shown.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Facts {
@@ -117,6 +120,12 @@ struct Ahead {
     limit: AnimId,
 }
 
+/// The places of an app's [`Keymap`] for the keys here: of any file, of pictures and of what
+/// plays, of documents and books.
+pub const IN_VIEW: u32 = 1 << 8;
+pub const IN_MEDIA: u32 = 1 << 9;
+pub const IN_PAPER: u32 = 1 << 10;
+
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
 pub struct Preview {
     /// Whether the first row says the file's name and what it is.
@@ -124,6 +133,9 @@ pub struct Preview {
     /// A second line under the name, where the app has something to say of the file. A picture
     /// then stands right under it.
     pub detail: Option<fn(&Facts) -> String>,
+    /// Draws a sign over the words that stand for a file there is nothing to show of, and says
+    /// where it went. It gets the app, the file, and the room for it.
+    pub sign: Option<Sign>,
     /// Whether a video or a sound begins by itself.
     pub plays: bool,
     /// Whether the arrows ask for the next file; else they go through a long one.
@@ -135,6 +147,9 @@ pub struct Preview {
     pub whole: bool,
     /// Whether there are other files to go to.
     pub many: bool,
+    /// The app's keys, where the user may change those here: the commands of [`IN_VIEW`] and
+    /// its like stand for them by their usual keys.
+    pub keys: Option<Arc<Keymap>>,
     types: Types,
     thumbs: Thumbs,
     players: &'static [Player],
@@ -283,11 +298,13 @@ impl Preview {
         Self {
             caption: true,
             detail: None,
+            sign: None,
             plays: true,
             steps: true,
             viewer: false,
             whole: false,
             many: false,
+            keys: None,
             types,
             thumbs,
             players: PLAYERS,
@@ -390,6 +407,22 @@ impl Preview {
         }
         // also what was ready is looked at again: it may have been written since
         self.look(cx);
+    }
+
+    /// Says what is known of a file that isn't there to be read, a member of an archive: its
+    /// sign, `facts` and `words`. Nothing at its path is opened.
+    pub fn listed<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        facts: Facts,
+        words: &'static str,
+    ) where
+        A::Msg: Send,
+    {
+        self.clear(cx);
+        self.path = Some(facts.path.clone());
+        self.facts = Some(facts);
+        self.set_content(cx, Content::Words(words.to_owned()));
     }
 
     /// For a file that was written since it was shown. What is on the screen stays until the new
@@ -1140,7 +1173,13 @@ impl Preview {
     }
 
     /// Paints the file whose content it has.
-    fn paint_shown(&mut self, graphics: Graphics, masks: Option<Size>, canvas: &mut Canvas<'_>) {
+    fn paint_shown(
+        &mut self,
+        app: &dyn Any,
+        graphics: Graphics,
+        masks: Option<Size>,
+        canvas: &mut Canvas<'_>,
+    ) {
         let bg = self.ground(canvas.theme());
         canvas.fill(bg);
         if self.caption {
@@ -1157,7 +1196,14 @@ impl Preview {
             Content::None => {}
             Content::Words(words) => {
                 let style = TextStyle { fg: canvas.color(ThemeRole::Dim), bg, bold: false };
-                canvas.text_centered(area.y + area.h / 2, words, style);
+                // a row of air and one for the words under a sign
+                let room = Rect::new(area.x, area.y, area.w, area.h - 2);
+                let signed = self
+                    .sign
+                    .zip(self.facts.as_ref())
+                    .and_then(|(sign, facts)| sign(app, facts, graphics, canvas, room));
+                let y = signed.map_or(area.y + area.h / 2, |drawn| drawn.bottom() + 1);
+                canvas.text_centered(y, words, style);
             }
             Content::Code(code) => code.paint(canvas, area, bg),
             Content::Prose(prose) => prose.paint(canvas, area, bg),
@@ -1232,6 +1278,17 @@ struct Areas {
     foot: Option<i32>,
 }
 
+impl Preview {
+    /// The key as the code here knows it, whichever the user presses for it.
+    fn meant(&self, key: &KeyEvent) -> KeyEvent {
+        let Some(keys) = &self.keys else { return *key };
+        let media = matches!(self.content, Content::Media(_));
+        let paper = self.reading.is_some();
+        let place = IN_VIEW | if media { IN_MEDIA } else { 0 } | if paper { IN_PAPER } else { 0 };
+        keys.translate(place, key)
+    }
+}
+
 impl<A: App> Widget<A> for Preview
 where
     A::Msg: Send,
@@ -1260,7 +1317,7 @@ where
         if let Some(left) = &mut left {
             self.swap(left);
         }
-        self.paint_shown(cx.graphics(), cx.mask_cell(), canvas);
+        self.paint_shown(cx.app, cx.graphics(), cx.mask_cell(), canvas);
         if let Some(left) = &mut left {
             self.swap(left);
         }
@@ -1274,9 +1331,11 @@ where
 
     fn key(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: &KeyEvent) -> bool {
         self.wake(cx);
+        // what is typed into the search stays as it is
         if self.find.is_some() && self.find_key(cx, key) {
             return true;
         }
+        let key = &self.meant(key);
         if self.reading_key(cx, key) {
             return true;
         }

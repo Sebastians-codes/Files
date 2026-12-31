@@ -3,10 +3,13 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use super::view::IN_VIEW;
 use qxtui::anim::{AnimId, Easing, Transition};
 use qxtui::core::canvas::Canvas;
+use qxtui::core::keymap::Keymap;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
 use qxtui::render::{Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
@@ -53,6 +56,7 @@ pub enum ViewerEvent {
 pub struct Viewer {
     /// Whether the files are shown small under the one on the screen.
     pub has_strip: bool,
+    keys: Option<Arc<Keymap>>,
     paths: Vec<PathBuf>,
     at: usize,
     whole: bool,
@@ -92,6 +96,7 @@ impl Viewer {
         strip.at = at as f32;
         Self {
             has_strip: true,
+            keys: preview.keys.clone(),
             at,
             paths,
             whole: false,
@@ -380,7 +385,8 @@ where
     /// The window under it gets none of what is typed, but for the key that copies: it takes the
     /// file shown.
     fn key(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
-        let asks = key.key == Key::Char && key.ch == 'o' && !key.ctrl && !key.alt;
+        let meant = self.keys.as_ref().map_or(*key, |keys| keys.translate(IN_VIEW, key));
+        let asks = meant.key == Key::Char && meant.ch == 'o' && !meant.ctrl && !meant.alt;
         if asks && self.program.is_some() {
             cx.ui.emit(ViewerEvent::Elsewhere);
         }
@@ -394,7 +400,12 @@ where
     }
 
     fn tooltip(&self, _cx: &View<'_, A>, _item: u64) -> Option<String> {
-        self.program.as_ref().map(|name| format!("Open in {name} (o)"))
+        let key = self.keys.as_ref().and_then(|keys| {
+            let open = keys.commands().iter().find(|command| command.name == "view_open")?;
+            open.keys().first().map(|key| format!(" ({key})"))
+        });
+        let key = key.unwrap_or_default();
+        self.program.as_ref().map(|name| format!("Open in {name}{key}"))
     }
 
     // the sign that closes it and the small pictures of the other files

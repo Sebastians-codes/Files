@@ -12,11 +12,11 @@ use qxtui::core::{Ui, View};
 use qxtui::render::{Style, TextStyle};
 
 use super::super::kind::Kind;
-use super::super::paint::{calm_colors, ink, row_colors};
+use super::super::paint::{calm_colors, ink, row_colors, target_colors};
 use super::super::place_look;
-use super::{Files, Mode, Shape, pale};
+use super::{Files, Mode, Shape, Under, pale};
 use crate::app::Msg;
-use crate::read::{Folder, Group, Look, Shown};
+use crate::read::{Entry, Folder, Group, Look, Shown};
 
 /// The cells a column has at least, where there are several.
 const NARROW: i32 = 20;
@@ -50,7 +50,7 @@ pub fn place(width: i32, depth: Option<usize>) -> Place {
 pub fn flow(place: Place, step: i32) -> Shape {
     let pitch = qxtui::Size::new(place.wide.max(2), step);
     let gap = qxtui::Size::new(1, 0);
-    Shape { head: 0, left: place.x, pitch, gap, across: 1, heading: step }
+    Shape { head: 0, left: place.x, pitch, gap, across: 1, heading: step, sideways: None }
 }
 
 /// A column that is not the folder in use.
@@ -220,30 +220,50 @@ impl Files {
     }
 }
 
-/// One row of a column.
-fn row(
+/// How a name in a column is shown.
+#[derive(Clone, Copy)]
+pub struct Shows {
+    /// It has the band of what is selected, or of where the way leads on.
+    pub lit: bool,
+    /// It is the one keys act on.
+    pub cursor: bool,
+    pub hover: bool,
+    /// What is dragged would go into it.
+    pub into: bool,
+    pub calm: bool,
+    /// A folder has a sign that it leads to a further column.
+    pub leads: bool,
+}
+
+/// One name in a column, with its sign before it.
+pub fn row(
     cx: &View<'_, Files>,
     canvas: &mut Canvas<'_>,
     area: Rect,
     shown: &Shown,
-    at: usize,
-    (lit, calm, hover, cursor): (bool, bool, bool, bool),
+    (entry, name): (&Entry<'_>, &str),
+    shows: Shows,
 ) {
-    let Some(entry) = shown.get(at) else { return };
     let theme = canvas.theme();
-    let (fg, bg) = if calm && lit { calm_colors(canvas) } else { row_colors(canvas, lit) };
-    let ground = if lit || hover { bg } else { theme.panel_bg };
-    if lit || hover {
+    let Shows { lit, cursor, hover, into, calm, leads } = shows;
+    let (fg, bg) = match () {
+        () if into => target_colors(theme),
+        () if calm && lit => calm_colors(canvas),
+        () => row_colors(canvas, lit),
+    };
+    let marked = lit || hover || into;
+    let ground = if marked { bg } else { theme.panel_bg };
+    if marked {
         let state = PartState { focus: !calm, hover: !lit, current: lit, ..PartState::default() };
         canvas.part(Part::Row(bg), area, state);
         canvas.fill_rect(area, bg);
     }
-    let cut = pale(cx.app, &entry);
+    let cut = pale(cx.app, entry);
     let strong = ink(if cut { theme.dim } else { fg }, ground);
     let kind = Kind::of(entry.kind, entry.name);
     let tint = if cut { theme.dim } else { kind.colour(theme) };
     let known =
-        (kind == Kind::Folder).then(|| cx.app.known.get(&shown.path_of(&entry)).copied()).flatten();
+        (kind == Kind::Folder).then(|| cx.app.known.get(&shown.path_of(entry)).copied()).flatten();
     let (sign, letter) = match known.and_then(|known| place_look(known, theme)) {
         Some((sign, letter, _)) => (sign, letter),
         None => (kind.sign(), kind.letter()),
@@ -257,14 +277,20 @@ fn row(
     }
     let end = x + area.w - 1;
     let quiet = TextStyle { fg: theme.dim, ..strong };
-    if entry.is_folder() && area.w > 8 {
-        canvas.text(end - 1, y, "›", if lit { strong } else { quiet });
-    } else if entry.link && area.w > 8 {
-        canvas.text(end - 1, y, "↗", quiet);
+    let after = match () {
+        () if entry.is_folder() && leads => Some(("›", if lit { strong } else { quiet })),
+        () if entry.link => Some(("↗", quiet)),
+        () => None,
+    };
+    let after = after.filter(|_| area.w > 8);
+    if let Some((sign, style)) = after {
+        canvas.text(end - 1, y, sign, style);
     }
-    let name = entry.name.to_string_lossy();
-    let wrote = canvas.text_fit(x + 4, y, end - x - 6, &name, strong);
-    if cursor && !calm {
+    let room = end - x - 4 - if leads || after.is_some() { 2 } else { 0 };
+    let wrote = canvas.text_fit(x + 4, y, room, name, strong);
+    if into {
+        canvas.style(x + 4, y, wrote, Style::BOLD);
+    } else if cursor && !calm {
         let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
         canvas.style(x + 4, y, wrote, mark);
     }
@@ -279,15 +305,16 @@ fn edge(canvas: &mut Canvas<'_>, x: i32) {
     }
 }
 
-/// What shows in the columns. `hover`: the column and row under the pointer, the folder in use
-/// being no column of its own here.
+/// What shows in the columns. `beside`: the column and row under the pointer that are not of the
+/// folder in use, and whether what is dragged would go into it.
 pub fn paint(
     cx: &View<'_, Files>,
     canvas: &mut Canvas<'_>,
     place: Place,
     flow: &super::Flow,
     shown: std::ops::Range<usize>,
-    hover: (Option<usize>, Option<(usize, usize)>),
+    under: Under,
+    beside: Option<((usize, usize), bool)>,
 ) {
     let seen = cx.app.seen();
     let (listing, calm, step) = (seen.listing, seen.calm, seen.spacing.step);
@@ -298,7 +325,16 @@ pub fn paint(
         let cursor = listing.cursor_row() == Some(at);
         // the cursor drives the next column: it has the band while nothing else is picked
         let lit = listing.is_selected(at) || (cursor && !calm && listing.picked().is_empty());
-        row(cx, canvas, area, list, at, (lit, calm, hover.0 == Some(at), cursor));
+        let Some(entry) = list.get(at) else { break };
+        let shows = Shows {
+            lit,
+            cursor,
+            hover: under.hover == Some(at),
+            into: under.into == Some(at),
+            calm,
+            leads: true,
+        };
+        row(cx, canvas, area, list, (&entry, &cx.app.name_of(&entry)), shows);
     }
     for (index, pillar) in seen.walk.iter().enumerate() {
         let area = pillar.area(place, canvas.width(), canvas.height());
@@ -309,9 +345,18 @@ pub fn paint(
                 let at = at as usize;
                 let line = Rect::new(area.x, y, area.w - 1, step);
                 let lit = pillar.on == Some(at);
-                let hovered = hover.1 == Some((index, at));
+                let into = beside.filter(|&(place, _)| place == (index, at)).map(|(_, into)| into);
                 // where the way leads on is no selection: it has the calm ground
-                row(cx, canvas, line, list, at, (lit, true, hovered, false));
+                let shows = Shows {
+                    lit,
+                    hover: into == Some(false),
+                    into: into == Some(true),
+                    calm: true,
+                    leads: true,
+                    cursor: false,
+                };
+                let Some(entry) = list.get(at) else { break };
+                row(cx, canvas, line, list, (&entry, &cx.app.name_of(&entry)), shows);
             }
         }
         if area.right() < canvas.width() {

@@ -262,3 +262,27 @@ fn an_archive_that_hides_its_names_asks_for_the_passphrase() {
     key(&mut ui, &mut app, Key::Space);
     until(&mut ui, &mut app, |app| app.open.is_some());
 }
+
+#[test]
+fn a_gallery_in_an_archive_draws_each_row_large_from_what_the_listing_says() {
+    let (mut ui, mut app, home) = packed("app-inside-gallery");
+    inside(&mut ui, &mut app, &home);
+    let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+    app.update(&mut ui, Msg::Set(view, "gallery".to_owned()));
+    for (row, words) in [("d", "A folder"), ("top", "No preview inside an archive")] {
+        match row {
+            "d" => go_to(&mut ui, &mut app, &home.join("box/pack.zip/d")),
+            _ => {
+                key(&mut ui, &mut app, Key::Right);
+            }
+        }
+        assert_eq!(app.listing().targets(), [home.join("box/pack.zip").join(row)]);
+        ui.frame(&mut app, &mut Vec::new());
+        let rows = (0..30)
+            .map(|y| (0..100).map(|x| ui.screen().get(x, y).unwrap().ch()).collect::<String>());
+        let text = rows.collect::<Vec<_>>().join("\n");
+        assert!(text.contains(words), "{text}");
+        // the size and date of its row, and no size for a folder
+        assert_eq!(text.contains("3 B · "), row == "top", "{text}");
+    }
+}

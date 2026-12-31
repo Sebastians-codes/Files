@@ -8,13 +8,11 @@ use std::time::SystemTime;
 
 use qxtui::Point;
 use qxtui::core::{ContextMenu, Id, MenuItem, Ui, WidgetId};
-use qxtui::terminal::{Key, KeyEvent};
 
 use super::jobs::shown;
 use super::{Files, Msg, Spot, format};
 use crate::ops::{self, Op, Step};
-use crate::read::{Count, Within};
-use crate::settings::View as ViewKind;
+use crate::read::Count;
 use crate::usage::{Cut, Piece, Saved, Scan, Source, UsageEvent, UsageView};
 
 /// Past this many, the oldest count that no tab shows is let go.
@@ -148,7 +146,7 @@ impl Files {
     }
 
     /// Escape's way out of disk use: a step backwards, which adds nothing to go back to.
-    fn close_usage(&mut self, ui: &mut Ui<Self>) {
+    pub(super) fn close_usage(&mut self, ui: &mut Ui<Self>) {
         let now = self.spot();
         let list = Spot { path: now.path.clone(), usage: false };
         let tab = &mut self.tabs[self.current];
@@ -410,76 +408,7 @@ impl Files {
         }
     }
 
-    /// The keys that mean something while disk use shows; the view has had them first. Those of
-    /// the list are not among them: they would act on rows nobody sees.
-    pub(super) fn disk_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
-        let ch = if key.key == Key::Char { key.ch } else { '\0' };
-        if key.ctrl && matches!(ch, '1' | '2') {
-            self.leave_usage(ui);
-            self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
-        } else if key.key == Key::Escape {
-            self.close_usage(ui);
-        } else if key.is_ctrl('t') {
-            let path = self.tab().folder.path().to_owned();
-            self.new_tab(ui, path);
-        } else if key.is_ctrl('w') {
-            self.close_tab(ui, self.current);
-        } else if key.is_ctrl('z') {
-            self.undo(ui, false);
-        } else if key.is_ctrl('y') {
-            self.undo(ui, true);
-        } else if key.is_ctrl('l') {
-            self.ask_path(ui);
-        } else if key.alt && key.key == Key::Left {
-            self.back(ui);
-        } else if key.alt && key.key == Key::Right {
-            self.forward(ui);
-        } else if key.alt && key.key == Key::Up {
-            self.up(ui);
-        } else if key.ctrl || key.alt {
-            return false;
-        } else {
-            match key.key {
-                Key::Backspace | Key::Left => self.up(ui),
-                Key::Delete => {
-                    let Some(path) = self.disk_chosen(ui) else { return true };
-                    if key.shift {
-                        self.disk_delete(ui, path);
-                    } else {
-                        self.disk_trash(ui, path);
-                    }
-                }
-                Key::F5 => self.count_again(),
-                Key::Char => match ch {
-                    // searching is of the list
-                    's' => self.open_find(ui, Within::Names),
-                    'S' => self.open_find(ui, Within::Contents),
-                    'h' | '-' => self.up(ui),
-                    'D' => {
-                        if let Some(path) = self.disk_chosen(ui) {
-                            self.disk_trash(ui, path);
-                        }
-                    }
-                    'u' => self.undo(ui, false),
-                    'R' => self.count_again(),
-                    ',' => self.open_settings(ui),
-                    'b' => self.back(ui),
-                    'B' => self.forward(ui),
-                    '~' => {
-                        let home = self.home().to_owned();
-                        self.open(ui, home);
-                    }
-                    'q' => self.quit(ui),
-                    ':' => self.ask_path(ui),
-                    _ => return false,
-                },
-                _ => return false,
-            }
-        }
-        true
-    }
-
-    fn disk_chosen(&self, ui: &mut Ui<Self>) -> Option<PathBuf> {
+    pub(super) fn disk_chosen(&self, ui: &mut Ui<Self>) -> Option<PathBuf> {
         let usage = self.tab().usage.as_ref()?;
         let keys = ui.get_mut(usage.view)?.on()?;
         usage.shown.path(&keys)
@@ -554,7 +483,7 @@ impl Files {
     }
 
     /// Counts the folder in the middle and all below it once more.
-    fn count_again(&mut self) {
+    pub(super) fn count_again(&mut self) {
         let Some(id) = self.tab().usage.as_ref().map(|usage| usage.count) else { return };
         if let Some(counting) = self.counts.kept.iter().find(|c| c.id == id) {
             counting.count.all_again(self.tab().folder.path());

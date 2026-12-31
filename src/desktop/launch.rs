@@ -24,6 +24,12 @@ pub fn window(dirs: &Dirs, exe: &Path, args: &[OsString]) -> Option<Cmd> {
     terminal::run_in(dirs, cmd)
 }
 
+/// A new window of `files` showing `folder`: an archive's inside, the trash and the other
+/// places that are no folder on the disk too.
+pub fn folder_window(dirs: &Dirs, exe: &Path, folder: &Path) -> Option<Cmd> {
+    window(dirs, exe, &["--at".into(), folder.into()])
+}
+
 /// hyq takes its command as text: a path that is none goes as a `file://` address,
 /// which `files` reads back byte for byte.
 fn as_text(word: &OsStr) -> OsString {

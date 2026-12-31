@@ -119,6 +119,13 @@ const PROBES: &[Probe] = &[
         key(&mut room.ui, &mut room.app, Key::Backspace);
         room.place()
     }),
+    // in the grid vi's "l" goes right, where files' own opens
+    probe("keys", GRID, |mut room| {
+        room.click("box");
+        let l = KeyEvent { ch: 'l', ..KeyEvent::of(Key::Char) };
+        room.ui.dispatch_key(&mut room.app, &l);
+        room.place()
+    }),
     probe("middle-click", LIST, |mut room| {
         let (x, y) = at(&mut room.ui, &mut room.app, "box");
         for kind in [MouseKind::Press, MouseKind::Release] {
@@ -314,11 +321,7 @@ fn check(probe: &Probe) {
     let Probe { option, beside, values, look } = probe;
     let values: Vec<&str> = match (OPTIONS[position(option)].values)() {
         Values::Switch => vec!["on", "off"],
-        Values::Choice(all) => all
-            .into_iter()
-            .map(|(word, _)| word)
-            .filter(|word| !NOT_YET_CHOICES.contains(&(option, word)))
-            .collect(),
+        Values::Choice(all) => all.into_iter().map(|(word, _)| word).collect(),
         Values::Number | Values::Text => values.to_vec(),
     };
     assert!(values.len() > 1, "{option} has nothing to choose from");

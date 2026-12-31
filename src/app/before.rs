@@ -194,7 +194,8 @@ impl Files {
 
     /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
     pub fn moving(&mut self) -> &mut Listing {
-        let waits = self.tab().view.view != ViewKind::Details;
+        let view = self.tab().view.view;
+        let waits = !matches!(view, ViewKind::Details | ViewKind::Compact | ViewKind::Tree);
         if waits && self.before.is_none() {
             self.leave();
             if let Some(before) = &mut self.before {
@@ -286,11 +287,24 @@ impl Files {
         let mut drawn = HashSet::new();
         for right in [larger, !larger] {
             self.look_at_side(right);
-            if let (Some(rows), Mode::Grid(size)) = (&rows[usize::from(right)], self.tab().mode()) {
+            let tiles = self.tab().mode().tiles();
+            if let (Some(rows), Some(size)) = (&rows[usize::from(right)], tiles) {
                 views::draw_folders(self, ui, size, rows.clone(), &mut drawn);
             }
         }
+        for right in [used, !used] {
+            self.look_at_side(right);
+            if rows[usize::from(right)].is_some()
+                && let Mode::Gallery(strip) = self.tab().mode()
+                && let Some(high) = strip.large()
+                && let Some(at) = self.listing().cursor_row()
+            {
+                let room = qxtui::Size::new(self.tab().width, high);
+                super::gallery::draw_sign(self, ui, room, at);
+            }
+        }
         self.aside.set(false);
+        self.show_large(ui);
         rows
     }
 
@@ -303,7 +317,8 @@ impl Files {
         let kept = [false, true].map(|right| self.left(right).and_then(|left| left.usage));
         let room = self.room(ui, right, kept);
         self.look_at_side(right);
-        self.tab_mut().width = room.w;
+        (self.tab_mut().width, self.tab_mut().height) = (room.w, room.h);
+        self.tab_mut().fit_tree();
         let (mode, spacing) = (self.tab().mode(), self.spacing_of(self.tab()));
         let flow = views::flow(self.listing(), mode, spacing, room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
@@ -327,9 +342,9 @@ impl Files {
         self.walk(ui, mode);
         // the rows of a search are not the folder's
         if self.tab().find.is_none() {
-            self.tab().folder.in_view(shown.clone());
+            self.tab_mut().in_view(shown.clone());
         }
-        if let Mode::Grid(size) = mode {
+        if let Some(size) = mode.tiles() {
             views::want(self, size, ui.cell_pixels(), shown.clone(), wanted);
         }
         Some(shown)
@@ -356,7 +371,7 @@ impl Files {
             State::Reading => shown.settled && rows.clone().all(known),
             _ => true,
         };
-        let pictured = !matches!(self.tab().mode(), Mode::Grid(_));
+        let pictured = self.tab().mode().tiles().is_none();
         whole && walked && (pictured || views::has_pictures(self, rows))
     }
 }
