@@ -30,8 +30,8 @@ struct Round {
 /// A circle: its middle and how far it reaches.
 type Circle = ([f32; 2], f32);
 
-/// The places, the first at the origin, and whether a line to each can be drawn: of what is
-/// packed around a folder only the innermost ring can be reached without crossing another.
+/// The places, the first at the origin, and whether the line to each crosses no other: of what is
+/// packed around a folder that is so for the innermost ring only.
 pub struct Packed {
     pub at: Vec<[f32; 2]>,
     pub lined: Vec<bool>,

@@ -293,6 +293,16 @@ struct Body {
     crowded: bool,
 }
 
+/// A line, or what names have left of it.
+#[derive(Clone, Copy)]
+struct Line {
+    /// The place in what is in view of the dot it leads to.
+    of: u32,
+    ends: [[f32; 2]; 2],
+    /// It crosses others.
+    faint: bool,
+}
+
 /// How wide the lines are.
 fn line() -> Measure {
     Measure::zoomed(0.18, 0.9, 3.0)
@@ -310,9 +320,13 @@ struct Shift {
 pub(super) struct Graph {
     pub dots: Vec<Dot>,
     bodies: Vec<Body>,
-    /// What is in view, and the line each has to what holds it, its two ends.
+    /// What is in view, and the lines from each to what holds it.
     seen: Vec<u32>,
-    ends: Vec<[[f32; 2]; 2]>,
+    lines: Vec<Line>,
+    /// Which dots had a name at the last look: they keep it while they can.
+    named: Vec<bool>,
+    /// Kept for cutting the lines at the names.
+    cut: Vec<Line>,
     /// The pixels that have a dot.
     pixels: Vec<bool>,
     layers: Vec<(Points, Marks)>,
@@ -367,6 +381,7 @@ impl Graph {
         let most = (cells / grain.cells).clamp(grain.fewest, grain.most);
         self.dots = cut(middle, way, &self.opened, (grain, most), self.depth);
         (self.press, self.near, self.pointed, self.fade) = (None, None, None, 0.0);
+        self.named.clear();
         // what goes to the middle takes the others along, and the camera keeps them in place
         let [x, y] = was.get(&self.dots[0].id).copied().unwrap_or_default();
         was.values_mut().for_each(|at| *at = [at[0] - x, at[1] - y]);
@@ -512,8 +527,8 @@ impl Graph {
     }
 
     /// Picks the dots that are in view, one to a pixel where they are smaller than that, and
-    /// lays their lines: from the outer edge of what each dot takes up to the other's, so that
-    /// no line shows inside a circle.
+    /// lays the line of each, and of those whose line alone is in view: from the outer edge of
+    /// what each dot takes up to the other's, so that no line shows inside a circle.
     fn lay(&mut self, lit: Option<u32>) {
         let camera = self.camera.unwrap_or(Camera::with([0.0; 2], [0.0; 2], 1.0));
         let zoom = camera.zoom;
@@ -536,7 +551,7 @@ impl Graph {
                     x + radius >= 0.0 && x - radius <= w && y + radius >= 0.0 && y - radius <= h;
                 let held = || {
                     let by = camera.units_of(self.bodies[dot.parent as usize].at);
-                    folders && crosses(by, [x, y], [0.0; 2], [w, h]).is_some()
+                    crosses(by, [x, y], [0.0; 2], [w, h]).is_some()
                 };
                 if n != 0 && lit != Some(n as u32) {
                     if !inside && !held() {
@@ -563,7 +578,7 @@ impl Graph {
             seen.select_nth_unstable_by_key(most, key);
             seen.truncate(most);
         }
-        let mut ends = std::mem::take(&mut self.ends);
+        let mut lines = std::mem::take(&mut self.lines);
         let wide = line().at(zoom) / 2.0;
         // braille's dots are coarse
         let spare = if self.cut_coarse { 0.8 } else { 0.1 };
@@ -571,20 +586,22 @@ impl Graph {
             let ring = if lit == Some(n) { 1.8 } else { 0.0 };
             (self.size(n).at(zoom) + ring + wide + spare) / zoom
         };
-        ends.clear();
-        ends.extend(seen.iter().map(|&n| {
+        lines.clear();
+        lines.extend((0..).zip(&seen).filter_map(|(of, &n)| {
             let (dot, body) = (&self.dots[n as usize], &self.bodies[n as usize]);
-            if n == 0 || !body.lined {
-                return [body.at; 2];
+            if n == 0 {
+                return None;
             }
             let by = &self.bodies[dot.parent as usize];
             let [dx, dy] = [body.at[0] - by.at[0], body.at[1] - by.at[1]];
             let far = dx.hypot(dy).max(0.01);
             let from = (rim(dot.parent) / far).min(1.0);
-            let to = (1.0 - rim(n) / far).max(from);
-            [from, to].map(|t| [by.at[0] + dx * t, by.at[1] + dy * t])
+            let to = 1.0 - rim(n) / far;
+            // where the two all but touch there is no line to draw: its round ends would show
+            let ends = [from, to].map(|t| [by.at[0] + dx * t, by.at[1] + dy * t]);
+            (from < to).then_some(Line { of, ends, faint: !body.lined })
         }));
-        (self.seen, self.ends, self.pixels) = (seen, ends, pixels);
+        (self.seen, self.lines, self.pixels) = (seen, lines, pixels);
     }
 
     /// The dot of the piece `path` leads to, or the gathered one it lies in.
@@ -641,27 +658,40 @@ impl Graph {
         let fade = self.fade;
         let faded = |alpha: f32, stays: bool| {
             // braille leaves out what is fainter than a quarter
-            let to = if stays { alpha } else { (alpha * left).max(70.0) };
+            let to = if stays { alpha } else { (alpha * left).max(alpha.min(70.0)) };
             (alpha + (to - alpha) * fade) as u8
         };
-        for ((points, marks), (seen, ends)) in
-            layers.iter_mut().zip(self.seen.chunks(CHUNK).zip(self.ends.chunks(CHUNK)))
+        let mut rest = &self.lines[..];
+        for (chunk, ((points, marks), seen)) in
+            layers.iter_mut().zip(self.seen.chunks(CHUNK)).enumerate()
         {
+            let below = ((chunk + 1) * CHUNK) as u32;
+            let (lines, after) = rest.split_at(rest.partition_point(|line| line.of < below));
+            rest = after;
             let (points, list) = (points.edit(), marks.edit());
             points.clear();
             list.clear();
             points.extend(seen.iter().map(|&n| self.bodies[n as usize].at));
             let stays: Vec<bool> = seen.iter().map(|&n| self.stays(n)).collect();
-            for (k, (&n, &[from, to])) in seen.iter().zip(ends).enumerate() {
-                // where the two all but touch there is no line to draw: its round ends would show
-                if from == to {
-                    continue;
+            // those that cross others first, so that they lie underneath
+            for faint in [true, false] {
+                for found in lines.iter().filter(|line| line.faint == faint) {
+                    let k = found.of as usize % CHUNK;
+                    let n = seen[k];
+                    let color = inks.of[n as usize].mix(inks.ground, 0.2);
+                    // braille has no fainter: what is under a quarter is left out
+                    let alpha = match (coarse, faint) {
+                        (true, _) => 220.0,
+                        (false, false) => 120.0,
+                        // a crowd's are so many that they add up
+                        (false, true) if self.bodies[n as usize].crowded => 30.0,
+                        (false, true) => 60.0,
+                    };
+                    let alpha = faded(alpha, stays[k]);
+                    let end = points.len() as u32;
+                    points.extend(found.ends);
+                    list.push(Mark { alpha, ..Mark::line(end, end + 1, line(), color) });
                 }
-                let color = inks.of[n as usize].mix(inks.ground, 0.2);
-                let alpha = faded(if coarse { 220.0 } else { 120.0 }, stays[k]);
-                let end = points.len() as u32;
-                points.extend([from, to]);
-                list.push(Mark { alpha, ..Mark::line(end, end + 1, line(), color) });
             }
             for (k, &n) in seen.iter().enumerate() {
                 let at = k as u32;
@@ -766,7 +796,15 @@ impl Graph {
         let Some(camera) = self.camera else { return };
         self.lay(lit);
         let labels = self.names(canvas, area, inks, camera, lit);
-        self.cut_lines(canvas, camera, &labels);
+        let units = canvas.units();
+        let under: Vec<_> = labels
+            .iter()
+            .map(|label| {
+                let low = units.of(label.at.x, label.at.y);
+                (low, units.of(label.at.x + label.columns, label.at.y + 1))
+            })
+            .collect();
+        self.cut_lines(camera, &under);
         self.mark(inks, lit);
         for (points, marks) in &self.layers {
             canvas.drawing(area, (points, marks), camera, inks.panel);
@@ -777,28 +815,40 @@ impl Graph {
         }
     }
 
-    /// Ends each line short of a name it would run through; of one that goes on beyond it, the
-    /// longer side stays.
-    fn cut_lines(&mut self, canvas: &Canvas<'_>, camera: Camera, labels: &[Label]) {
-        let units = canvas.units();
-        for line in &mut self.ends {
-            for label in labels {
-                let [a, b] = [camera.units_of(line[0]), camera.units_of(line[1])];
-                let low = units.of(label.at.x, label.at.y);
-                let high = units.of(label.at.x + label.columns, label.at.y + 1);
-                let Some((enters, leaves)) = crosses(a, b, low, high) else { continue };
-                let [from, to] = if enters > 1.0 - leaves { [0.0, enters] } else { [leaves, 1.0] };
-                let [p, q] = [line[0], line[1]];
-                let at = |t: f32| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
-                (line[0], line[1]) = (at(from), at(to));
+    /// Leaves a gap in each line where a name lies on it.
+    fn cut_lines(&mut self, camera: Camera, under: &[([f32; 2], [f32; 2])]) {
+        let mut cut = std::mem::take(&mut self.cut);
+        cut.clear();
+        for &line in &self.lines {
+            let first = cut.len();
+            cut.push(line);
+            for &(low, high) in under {
+                for piece in first..cut.len() {
+                    let [p, q] = cut[piece].ends;
+                    let [a, b] = [camera.units_of(p), camera.units_of(q)];
+                    let Some((enters, leaves)) = crosses(a, b, low, high) else { continue };
+                    let at = |t: f32| [p[0] + (q[0] - p[0]) * t, p[1] + (q[1] - p[1]) * t];
+                    match (enters > 0.0, leaves < 1.0) {
+                        (true, true) => {
+                            cut[piece].ends = [p, at(enters)];
+                            cut.push(Line { ends: [at(leaves), q], ..line });
+                        }
+                        (true, false) => cut[piece].ends = [p, at(enters)],
+                        (false, true) => cut[piece].ends = [at(leaves), q],
+                        // all of it lies under the name
+                        (false, false) => cut[piece].ends = [p, p],
+                    }
+                }
             }
         }
+        cut.retain(|line| line.ends[0] != line.ends[1]);
+        self.cut = std::mem::replace(&mut self.lines, cut);
     }
 
     /// The names there is room for, each under its dot: the middle's and the pointed one's
     /// always, the others as one comes nearer, the largest first.
     fn names(
-        &self,
+        &mut self,
         canvas: &mut Canvas<'_>,
         area: Rect,
         inks: &Inks,
@@ -808,6 +858,8 @@ impl Graph {
         let mut labels = Vec::new();
         let units = canvas.units();
         let mut taken = Taken::new(area.w, area.h);
+        let mut had = std::mem::take(&mut self.named);
+        had.resize(self.dots.len(), false);
         let place = |n: u32| {
             let at = camera.units_of(self.bodies[n as usize].at);
             (at, self.size(n).at(camera.zoom))
@@ -825,8 +877,9 @@ impl Graph {
             }
         }
         // nor over a line, where that can be helped
-        for line in self.ends.iter().filter(|line| line[0] != line[1]) {
-            let [a, b] = [camera.units_of(line[0]), camera.units_of(line[1])];
+        // the faint ones lie everywhere, and a name may well lie on those
+        for line in self.lines.iter().filter(|line| !line.faint) {
+            let [a, b] = [camera.units_of(line.ends[0]), camera.units_of(line.ends[1])];
             let steps = ((a[0] - b[0]).hypot(a[1] - b[1]).ceil() as u32).min(512);
             for step in 0..=steps {
                 let t = step as f32 / steps.max(1) as f32;
@@ -848,7 +901,7 @@ impl Graph {
         order.sort_by_key(|&n| {
             let dot = &self.dots[n as usize];
             let large = dot.path.len() == 1 && dot.shape == Shape::Folder;
-            (Some(n) != lit, n != 0, !large, std::cmp::Reverse(dot.size))
+            (Some(n) != lit, n != 0, !had[n as usize], !large, std::cmp::Reverse(dot.size))
         });
         for (rank, n) in order.into_iter().enumerate() {
             // no more names than the chart could hold
@@ -914,14 +967,21 @@ impl Graph {
                 (right - 1, other),
                 (left + 1, other),
             ];
+            // a dot at the edge of the chart has its name moved in from there
+            let inside = (0.0..=self.room[0]).contains(&x) && (0.0..=self.room[1]).contains(&y);
             let mut free = |over| {
                 let mut tries = tries.into_iter();
-                tries.find_map(|(x, y)| taken.place(Point::new(x, y), columns, over))
+                tries.find_map(|(x, y)| {
+                    let x = if inside { x.min(area.w - columns).max(0) } else { x };
+                    taken.place(Point::new(x, y), columns, over)
+                })
             };
+            // what was named stays so: coming nearer only adds
+            let keeps = must || top || had[n as usize];
             // a large one's name may cut lines, and one that must be there lies where it can
             let at = free(FREE)
-                .or_else(|| if must || top { free(LINE) } else { None })
-                .or_else(|| if must || top { free(NAME) } else { None });
+                .or_else(|| if keeps { free(LINE) } else { None })
+                .or_else(|| if keeps { free(NAME) } else { None });
             let Some(at) = at else { continue };
             let ink = if Some(n) == lit {
                 inks.title
@@ -934,6 +994,9 @@ impl Graph {
             let style = TextStyle { fg, bg: inks.panel, bold: must };
             labels.push(Label { dot: n, at, columns, style });
         }
+        had.fill(false);
+        labels.iter().for_each(|label| had[label.dot as usize] = true);
+        self.named = had;
         labels
     }
 
@@ -1205,6 +1268,7 @@ impl Taken {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use qxtui::core::{App, View, Widget};
 
     fn folder(name: &str, files: u32) -> Piece {
         let mut below: Vec<Piece> =
@@ -1311,5 +1375,124 @@ mod tests {
         let entered = cut(&inner, &[7], &HashMap::new(), (&FINE, FINE.most), 0);
         let ids = |dots: &[Dot]| dots.iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&outer)[1..], ids(&entered));
+    }
+
+    /// Paints nothing but looks at a graph from nearer and nearer, holding what each look shows
+    /// against the one before.
+    struct Nearer {
+        graph: Graph,
+        faint: usize,
+        wrong: Vec<String>,
+    }
+
+    struct Nothing;
+
+    impl App for Nothing {
+        type Msg = ();
+
+        fn update(&mut self, _ui: &mut qxtui::core::Ui<Self>, _msg: ()) {}
+    }
+
+    impl Widget<Nothing> for Nearer {
+        type Event = ();
+
+        fn paint(&mut self, _cx: &View<'_, Nothing>, canvas: &mut Canvas<'_>) {
+            let area = Rect::new(0, 0, 100, 40);
+            let ink = Color::rgb(200, 200, 200);
+            let of = vec![ink; self.graph.dots.len()];
+            let [panel, ground, text, dim, title, accent, faint] = [ink; 7];
+            let inks = Inks { panel, ground, text, dim, title, accent, faint, of };
+            self.graph.measure(canvas, area);
+            let units = canvas.units();
+            self.graph.room = units.of(area.w, area.h);
+            self.graph.settle();
+            let whole = self.graph.camera.expect("placed");
+            let [w, h] = self.graph.room;
+            // toward the middle, toward a corner and toward a branch
+            let branch = whole.units_of(self.graph.bodies[1].at);
+            for toward in [[w / 2.0, h / 2.0], [w * 0.1, h * 0.2], branch] {
+                let held = whole.point_at(toward);
+                let mut before: (Vec<u32>, Vec<u32>) = Default::default();
+                for step in 0..24 {
+                    let zoom = whole.zoom * 1.15f32.powi(step);
+                    let camera = Camera::with(held, toward, zoom);
+                    self.graph.camera = Some(camera);
+                    self.graph.lay(None);
+                    let shown: Vec<bool> = (self.graph.bodies.iter())
+                        .map(|body| {
+                            let [x, y] = camera.units_of(body.at);
+                            (0.0..=w).contains(&x) && (0.0..=h).contains(&y)
+                        })
+                        .collect();
+                    let inside = |n: u32| shown[n as usize];
+                    let mut lined: Vec<u32> =
+                        self.graph.lines.iter().map(|l| self.graph.seen[l.of as usize]).collect();
+                    lined.sort_unstable();
+                    self.faint += self.graph.lines.iter().filter(|l| l.faint).count();
+                    for n in 1..self.graph.dots.len() as u32 {
+                        // a dot lies clear of its folder, so it has a line to show
+                        if self.graph.seen.contains(&n) && inside(n) && !lined.contains(&n) {
+                            self.wrong.push(format!("zoom {step}: {n} has no line"));
+                        }
+                    }
+                    let mut named: Vec<u32> = self
+                        .graph
+                        .names(canvas, area, &inks, camera, None)
+                        .iter()
+                        .map(|label| label.dot)
+                        .collect();
+                    named.sort_unstable();
+                    for (what, was, is) in
+                        [("line", &before.0, &lined), ("name", &before.1, &named)]
+                    {
+                        for &n in was.iter().filter(|&&n| inside(n)) {
+                            if !is.contains(&n) {
+                                let name = &self.graph.dots[n as usize].name;
+                                self.wrong.push(format!("zoom {step}: the {what} of {name} left"));
+                            }
+                        }
+                    }
+                    before = (lined, named);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn coming_nearer_only_adds_and_every_dot_in_view_has_its_line() {
+        // more folders in the middle than stand around it on their own, and folders in them
+        let many = (0..40).map(|n| {
+            let below = (0..n % 7).map(|m| folder(&format!("s{n}-{m}"), 1 + m * 5)).collect();
+            Piece::folder(&format!("folder {n}"), below)
+        });
+        let mut below: Vec<Piece> = many.chain([folder("files", 200)]).collect();
+        for (key, piece) in (0..).zip(&mut below) {
+            piece.key = key;
+        }
+        let tree = Piece::folder("r", below);
+        for coarse in [false, true] {
+            let mut graph = Graph { coarse, cut_coarse: coarse, ..Graph::default() };
+            graph.sync(&tree, &[], 0, 100 * 40);
+            let mut ui = qxtui::core::Ui::new(100, 40);
+            let id = ui.root(Nearer { graph, faint: 0, wrong: Vec::new() });
+            ui.frame(&mut Nothing, &mut Vec::new());
+            let found = ui.get(id).expect("the root");
+            assert!(coarse || found.faint > 0, "nothing crosses");
+            let few = &found.wrong[..found.wrong.len().min(20)];
+            assert!(few.is_empty(), "{} {few:#?}", found.wrong.len());
+        }
+    }
+
+    #[test]
+    fn a_name_on_a_line_makes_a_gap_and_both_sides_stay() {
+        let line = Line { of: 0, ends: [[0.0, 0.0], [10.0, 0.0]], faint: false };
+        let mut graph = Graph { lines: vec![line], ..Graph::default() };
+        let camera = Camera::with([0.0; 2], [0.0; 2], 1.0);
+        let under = [([2.0, -1.0], [3.0, 1.0]), ([6.0, -1.0], [8.0, 1.0])];
+        graph.cut_lines(camera, &under);
+        let mut ends: Vec<[f32; 2]> =
+            graph.lines.iter().map(|line| [line.ends[0][0], line.ends[1][0]]).collect();
+        ends.sort_by(|a, b| a[0].total_cmp(&b[0]));
+        assert_eq!(ends, [[0.0, 2.0], [3.0, 6.0], [8.0, 10.0]]);
     }
 }
