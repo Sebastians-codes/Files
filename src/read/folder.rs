@@ -2,7 +2,7 @@
 
 use std::borrow::Cow;
 use std::collections::{BTreeSet, HashMap, HashSet};
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::ops::Range;
 use std::os::fd::{AsFd, OwnedFd};
@@ -13,12 +13,13 @@ use std::sync::{Arc, Condvar, Mutex, PoisonError};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use super::entry::{Entries, Entry, Facts, Id, Kind};
+use super::entry::{Entries, Entry, Facts, GRAFTED, Id, Kind, PART};
 use super::group::{self, Days, Group};
 use super::key::Keys;
 use super::look::{Filter, Look, Order};
 use super::search::Hit;
 use super::stat::{Names, Round, Seen, lock, look_at, open_folder, read_names};
+use super::unfold::Branches;
 use super::watch::{Change, Watch, watch};
 
 /// Before this nobody has seen that nothing is there yet: what is complete by then comes at once
@@ -68,6 +69,8 @@ pub struct Shown {
     pub(super) sections: Arc<[(u32, u32)]>,
     /// For what a search found, the hit in each slot; None for a folder's rows.
     pub(super) found: Option<Arc<[Option<Arc<Hit>>]>>,
+    /// Where folders unfold among the rows, those that are.
+    pub(super) branches: Option<Arc<Branches>>,
 }
 
 impl Shown {
@@ -108,15 +111,68 @@ impl Shown {
         self.rows.iter().position(|&s| s == slot)
     }
 
-    /// Looks through all rows, like [`row_of`](Self::row_of).
+    /// Looks through all rows, like [`row_of`](Self::row_of). Of an entry in an unfolded folder,
+    /// `name` is the way to it from this one.
     pub fn row_named(&self, name: &OsStr) -> Option<usize> {
-        self.rows.iter().position(|&slot| self.entries.name(slot) == name.as_bytes())
+        let way = Path::new(name);
+        let within = self.path.join(way.parent()?);
+        let name = way.file_name()?.as_bytes();
+        self.rows.iter().position(|&slot| {
+            self.entries.name(slot) == name
+                && (self.branches.is_none() || *self.folder_at(slot).0 == *within)
+        })
     }
 
     pub fn path_of(&self, entry: &Entry<'_>) -> PathBuf {
         match self.hit(entry) {
             Some(hit) => hit.path.to_path_buf(),
-            None => self.path.join(entry.name),
+            None => self.folder_at(entry.id.slot).0.join(entry.name),
+        }
+    }
+
+    /// The folder an entry lies in, and how many unfolded ones that lies in, itself counted.
+    fn folder_at(&self, slot: u32) -> (&Path, usize) {
+        let grafted = slot.checked_sub(GRAFTED).zip(self.branches.as_ref());
+        grafted.map_or((&self.path, 0), |(slot, branches)| {
+            let of = branches.of[slot as usize / PART];
+            let (path, depth) = &branches.folders[of as usize];
+            (path, *depth)
+        })
+    }
+
+    /// The folder an entry lies in, for all but what a search found.
+    pub fn folder_of(&self, entry: &Entry<'_>) -> &Path {
+        self.folder_at(entry.id.slot).0
+    }
+
+    /// Whether folders unfold among these rows.
+    pub fn is_tree(&self) -> bool {
+        self.branches.is_some()
+    }
+
+    /// How many unfolded folders an entry lies in.
+    pub fn depth_of(&self, entry: &Entry<'_>) -> usize {
+        self.folder_at(entry.id.slot).1
+    }
+
+    /// Whether a folder is unfolded; None for what can't be.
+    pub fn unfolded(&self, entry: &Entry<'_>) -> Option<bool> {
+        let branches = self.branches.as_ref().filter(|_| entry.is_folder())?;
+        Some(branches.open.contains(&entry.id.slot))
+    }
+
+    /// The row of the unfolded folder that the entry in `row` lies in.
+    pub fn row_above(&self, row: usize) -> Option<usize> {
+        let depth = |row: usize| self.folder_at(self.rows[row]).1;
+        let own = self.rows.get(row).map(|_| depth(row)).filter(|&own| own > 0)?;
+        (0..row).rev().find(|&above| depth(above) < own)
+    }
+
+    /// How many of `rows` are no entries of unfolded folders.
+    pub fn own_rows(&self, rows: Range<usize>) -> usize {
+        match self.branches.as_ref().is_some_and(|branches| !branches.folders.is_empty()) {
+            true => self.rows[rows].iter().filter(|&&slot| slot < GRAFTED).count(),
+            false => rows.len(),
         }
     }
 
@@ -150,6 +206,7 @@ enum Letter {
     Look(Look),
     Refresh,
     InView(Range<usize>),
+    Keep(HashSet<OsString>),
     Live(bool),
     Names(Names),
     HiddenList(HashSet<Vec<u8>>),
@@ -200,6 +257,11 @@ impl Folder {
     /// The rows on the screen: on a slow disk they are looked at before the others.
     pub fn in_view(&self, rows: Range<usize>) {
         self.0.post(Letter::InView(rows));
+    }
+
+    /// These names have a row whatever the filter says.
+    pub fn keep(&self, names: HashSet<OsString>) {
+        self.0.post(Letter::Keep(names));
     }
 
     /// Reads it again, also after it was gone or failed. Entries that are still there keep
@@ -423,6 +485,8 @@ struct Model {
     read_again: bool,
     round: Option<Arc<Round>>,
     in_view: Range<usize>,
+    /// Names the filter does not leave out.
+    keep: HashSet<OsString>,
     /// Looked at after the round began, so what it says of them may be older.
     newer: HashSet<Id>,
     /// Files seen under one name after the round began, by inode: what the round then says of
@@ -466,6 +530,7 @@ impl Model {
             read_again: false,
             round: None,
             in_view: 0..0,
+            keep: HashSet::new(),
             newer: HashSet::new(),
             told: HashSet::new(),
             unsure: false,
@@ -538,6 +603,12 @@ impl Model {
                 self.in_view = rows;
                 self.look_first();
                 self.urgent |= self.news && others && self.knows_view();
+            }
+            Letter::Keep(names) => {
+                self.keep = names;
+                if !self.filter.is_empty() {
+                    (self.news, self.urgent) = (true, true);
+                }
             }
             Letter::Refresh if self.reading || self.round.is_some() => self.read_again = true,
             Letter::Refresh => self.start_again(shared),
@@ -903,7 +974,9 @@ impl Model {
             .filter(|&slot| {
                 let name = self.entries.name(slot);
                 (self.look.hidden || !self.is_hidden(name))
-                    && (self.filter.is_empty() || self.filter.matches_in(name, &mut folded))
+                    && (self.filter.is_empty()
+                        || self.filter.matches_in(name, &mut folded)
+                        || self.keep.contains(OsStr::from_bytes(name)))
             })
             .collect();
     }
@@ -934,6 +1007,7 @@ impl Model {
         let shown = Shown {
             sections,
             found: None,
+            branches: None,
             path: self.path.clone(),
             entries: self.entries.clone(),
             rows: self.rows.clone(),
