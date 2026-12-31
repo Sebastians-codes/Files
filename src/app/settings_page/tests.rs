@@ -406,25 +406,83 @@ fn a_folder_to_start_in_and_starting_in_a_folder_go_together() {
     assert_eq!(said(&room), (Start::Home, "~/shots".to_owned()));
 }
 
-#[test]
-fn the_page_says_a_new_text_and_stays_where_it_was() {
-    let mut room = Room::new("page-anew", LIST);
-    room.app.open_settings(&mut room.ui);
-    let title = OPTIONS[position("start-folder")].title;
+/// Chooses a row of the open page and draws it.
+fn choose(room: &mut Room, option: &str) {
     let view = room.ui.get_mut(room.app.page.unwrap()).unwrap();
-    view.set_filter("start");
-    assert!(view.select(title));
-    set(&mut room, "start-folder", "~/shots");
+    assert!(view.select(OPTIONS[position(option)].title), "{option}");
     frames(&mut room.ui, &mut room.app);
+}
+
+/// The line of the screen this option's row is on.
+fn line_of(room: &mut Room, option: &str) -> i32 {
+    at(&mut room.ui, &mut room.app, OPTIONS[position(option)].title).1
+}
+
+#[test]
+fn the_page_says_a_new_text_and_no_row_moves_under_the_pointer() {
+    let mut room = Room::new("page-says", LIST);
+    room.open("box", 2);
+    room.app.open_settings(&mut room.ui);
+    // from the end of the page, where a new page would not have begun
+    choose(&mut room, "follow-links");
+    choose(&mut room, "start");
+    let rows = ["space", "folders", "start", "start-folder"];
+    let lines = rows.map(|row| line_of(&mut room, row));
+    for _ in 0..4 {
+        if room.app.settings.start != Start::Folder {
+            key(&mut room.ui, &mut room.app, Key::Right);
+        }
+    }
+    frames(&mut room.ui, &mut room.app);
+    assert_eq!(room.app.settings.start, Start::Folder);
+    assert_eq!(rows.map(|row| line_of(&mut room, row)), lines, "{}", room.screen());
+    assert_eq!(at(&mut room.ui, &mut room.app, "~/box").1, lines[3] + 1);
     let page = room.ui.get(room.app.page.unwrap()).unwrap();
-    assert_eq!(page.filter(), "start");
-    assert_eq!(page.selected().map(|row| row.title.as_str()), Some(title));
+    assert_eq!(page.selected().map(|row| row.title.as_str()), Some("Start in"));
+}
+
+#[test]
+fn the_start_folder_is_named_and_emptied_from_the_page() {
+    let mut room = Room::new("page-empties", LIST);
+    room.app.open_settings(&mut room.ui);
+    choose(&mut room, "start-folder");
+    let said = |room: &Room| (room.app.settings.start, room.app.settings.start_folder.clone());
+    let answer = |room: &mut Room, text: &str, with: Key| {
+        key(&mut room.ui, &mut room.app, Key::Enter);
+        for _ in 0..room.app.settings.start_folder.len() {
+            key(&mut room.ui, &mut room.app, Key::Backspace);
+        }
+        for ch in text.chars() {
+            room.ui.dispatch_key(&mut room.app, &KeyEvent { ch, ..KeyEvent::of(Key::Char) });
+        }
+        key(&mut room.ui, &mut room.app, with);
+        frames(&mut room.ui, &mut room.app);
+    };
+    answer(&mut room, " ~/shots ", Key::Enter);
+    assert_eq!(said(&room), (Start::Folder, "~/shots".to_owned()));
     assert!(room.screen().contains("~/shots"), "{}", room.screen());
-    // one page, not one over the other
-    key(&mut room.ui, &mut room.app, Key::Escape);
-    key(&mut room.ui, &mut room.app, Key::Escape);
-    frames(&mut room.ui, &mut room.app);
-    assert!(room.ui.get(room.app.page.unwrap()).is_none(), "{}", room.screen());
+    answer(&mut room, "", Key::Escape);
+    assert_eq!(said(&room), (Start::Folder, "~/shots".to_owned()));
+    answer(&mut room, "", Key::Enter);
+    assert_eq!(said(&room), (Start::Here, String::new()));
+    assert!(!room.screen().contains("~/shots"), "{}", room.screen());
+}
+
+#[test]
+fn a_folder_whose_name_the_file_cannot_hold_is_not_taken_to_start_in() {
+    use std::os::unix::ffi::OsStrExt;
+    for name in [&b"two\nhidden = on"[..], b"not \xff text", b"blank "] {
+        let mut room = Room::new("start-odd", LIST);
+        let odd = room.home.join(std::ffi::OsStr::from_bytes(name));
+        std::fs::create_dir(&odd).unwrap();
+        room.app.open(&mut room.ui, odd.clone());
+        until(&mut room.ui, &mut room.app, |app| app.tab().folder.path() == odd);
+        set(&mut room, "start", "folder");
+        frames(&mut room.ui, &mut room.app);
+        let now = &room.app.settings;
+        assert_eq!((now.start, now.start_folder.as_str()), (Start::Here, ""));
+        assert!(room.screen().contains("can't hold this folder's name"), "{}", room.screen());
+    }
 }
 
 #[test]

@@ -86,9 +86,10 @@ impl Files {
     }
 
     pub fn edit_setting(&mut self, ui: &mut Ui<Self>, at: usize) {
-        let prompt = ui.open(Prompt::new(OPTIONS[at].title, "").text(&value(self, at)));
+        let prompt = Prompt::new(OPTIONS[at].title, "").text(&value(self, at)).may_be_empty();
+        let prompt = ui.open(prompt);
         ui.on(prompt, move |event| match event {
-            PromptEvent::Submitted(word) => Some(Msg::Set(at, word.clone())),
+            PromptEvent::Submitted(word) => Some(Msg::Set(at, word.trim().to_owned())),
             _ => None,
         });
     }
@@ -99,7 +100,7 @@ impl Files {
         if !(OPTIONS[at].set)(&mut self.settings, word) || self.settings == before {
             return;
         }
-        self.start_in(&before);
+        self.start_in(ui, &before);
         let now = self.settings.clone();
         format::set_style(now.sizes, now.dates);
         self.hidden = now.hidden;
@@ -128,14 +129,20 @@ impl Files {
         }
         self.save();
         self.keep_tabs();
-        if before.start_folder != now.start_folder {
-            self.write_page_anew(ui, OPTIONS[at].title);
+        // the page has the texts that are set in words of its own
+        if let Some(page) = self.page.and_then(|page| ui.get_mut(page)) {
+            for option in OPTIONS.iter().filter(|o| matches!((o.values)(), Values::Text)) {
+                let text = (option.get)(&now);
+                if text != (option.get)(&before) {
+                    page.describe(option.title, text);
+                }
+            }
         }
     }
 
     /// A folder to start in and starting in a folder go together: naming one means it, and
     /// where none is named it is the one open now.
-    fn start_in(&mut self, before: &Settings) {
+    fn start_in(&mut self, ui: &mut Ui<Self>, before: &Settings) {
         let named = !self.settings.start_folder.is_empty();
         if self.settings.start_folder != before.start_folder {
             match (named, self.settings.start) {
@@ -144,23 +151,14 @@ impl Files {
                 (false, _) => {}
             }
         } else if self.settings.start == Start::Folder && !named {
-            self.settings.start_folder = start::written(self.tab().folder.path(), self.home());
-        }
-    }
-
-    /// The page says the texts that are set in words of its own: it is made again where one is
-    /// new, as far down and with the same search.
-    fn write_page_anew(&mut self, ui: &mut Ui<Self>, title: &str) {
-        let Some((page, filter)) =
-            self.page.and_then(|page| Some((page, ui.get(page)?.filter().to_owned())))
-        else {
-            return;
-        };
-        ui.close(page);
-        self.open_settings(ui);
-        if let Some(view) = self.page.and_then(|page| ui.get_mut(page)) {
-            view.set_filter(filter);
-            view.select(title);
+            let (path, home) = (self.tab().folder.path(), self.home());
+            let word = start::written(path, home);
+            if Settings::can_hold(&word) && start::spelled(&word, home, home) == path {
+                self.settings.start_folder = word;
+            } else {
+                self.settings.start = before.start;
+                ui.toast("The settings file can't hold this folder's name".to_owned());
+            }
         }
     }
 }
