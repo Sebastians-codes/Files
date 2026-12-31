@@ -215,3 +215,42 @@ fn a_file_held_while_the_folder_is_left_moves_nothing() {
         assert!(home.join("box/inner").exists() && home.join("note").exists());
     }
 }
+
+#[test]
+fn a_file_held_while_one_leaves_and_comes_back_is_not_swapped_for_another() {
+    for one_click in [false, true] {
+        let (mut ui, mut app, home, input) = inside_box(&format!("side-return-{one_click}"));
+        std::fs::create_dir(home.join("zz")).unwrap();
+        if one_click {
+            app.settings.clicks = crate::settings::Clicks::One;
+        }
+        // home, with `box` ahead
+        side(&mut ui, &mut app, &input, BACK, (50, 15));
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        frames(&mut ui, &mut app);
+        let (onto, row) = (at(&mut ui, &mut app, "zz"), at(&mut ui, &mut app, "note"));
+        let report = |ui: &mut Ui<Files>, app: &mut Files, button: u8, to: (i32, i32), end| {
+            input.input(format!("\x1b[<{button};{};{}{end}", to.0 + 1, to.1 + 1).as_bytes());
+            ui.turn(app);
+            frames(ui, app);
+        };
+        for drags in [true, false] {
+            report(&mut ui, &mut app, 0, row, 'M');
+            side(&mut ui, &mut app, &input, FORWARD, row);
+            until(&mut ui, &mut app, |app| app.listing().len() == 1);
+            side(&mut ui, &mut app, &input, BACK, row);
+            until(&mut ui, &mut app, |app| app.listing().len() == 3);
+            frames(&mut ui, &mut app);
+            if drags {
+                report(&mut ui, &mut app, 32, onto, 'M');
+                assert!(ui.drag().is_none(), "one click: {one_click}");
+                report(&mut ui, &mut app, 0, onto, 'm');
+            } else {
+                report(&mut ui, &mut app, 0, row, 'm');
+            }
+            assert_eq!(folder(&app), home, "one click: {one_click}, drags: {drags}");
+            assert!(app.jobs.is_empty());
+            assert!(home.join("box/inner").exists() && home.join("note").exists());
+        }
+    }
+}
