@@ -22,6 +22,7 @@ pub struct Carried {
     pub paths: Vec<PathBuf>,
     /// Some of them are folders: they are not all "files" then.
     folders: bool,
+    all_folders: bool,
     /// The mount table as the drag began. The kernel answers it at once, where a question
     /// to a disk could hang.
     mounts: Vec<u8>,
@@ -34,6 +35,11 @@ impl Carried {
     /// are unpacked, so they stay in this window.
     fn leaving(&self) -> Option<Vec<PathBuf>> {
         self.unpacked.is_none().then(|| self.paths.clone())
+    }
+
+    /// All of them, where each is a folder of the disk: what can be kept in the sidebar.
+    pub fn only_folders(&self) -> Option<&[PathBuf]> {
+        (self.all_folders && self.unpacked.is_none()).then_some(&self.paths)
     }
 
     /// Those of them that a drop into `into` would do something with.
@@ -83,6 +89,8 @@ pub struct Spot {
     pub into: PathBuf,
     /// Resting here opens it, in the half of this side; `None`: the half in use.
     pub opens: Option<Option<bool>>,
+    /// It would be kept in the sidebar, and nothing moved.
+    pub marks: bool,
 }
 
 /// A press that may become a drag, or a click.
@@ -148,6 +156,7 @@ impl Files {
         let carried = Carried {
             unpacked,
             folders: self.listing().targets_hold_folder(),
+            all_folders: self.listing().targets_all_folders(),
             mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
             paths,
         };
@@ -282,7 +291,10 @@ impl Files {
         let spot = drag.target().and_then(|_| self.spot.borrow().clone());
         self.says =
             spot.as_ref().zip(drag.payload().downcast_ref::<Carried>()).map(|(spot, carried)| {
-                let sources = carried.sources(&spot.into);
+                let sources = match spot.marks {
+                    true => carried.paths.clone(),
+                    false => carried.sources(&spot.into),
+                };
                 let what = match &sources[..] {
                     [one] => one.file_name().unwrap_or_default().to_string_lossy().into_owned(),
                     many => format!(
@@ -301,6 +313,9 @@ impl Files {
                     Some(name) => name.to_string_lossy().into_owned(),
                     None => "/".to_owned(),
                 };
+                if spot.marks {
+                    return format!("Add {what} to the sidebar");
+                }
                 match super::inside::within(&spot.into) {
                     true => super::inside::ONLY_LOOKED_INTO.to_owned(),
                     false => format!("{verb} {what} to {to}"),
@@ -337,7 +352,7 @@ impl Files {
         };
         let effect = self.drop_effect(drag, &into);
         if effect != DropEffect::None {
-            *self.spot.borrow_mut() = Some(Spot { into, opens: None });
+            *self.spot.borrow_mut() = Some(Spot { into, opens: None, marks: false });
         }
         effect
     }
