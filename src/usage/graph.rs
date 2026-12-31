@@ -43,6 +43,8 @@ const ALL: usize = usize::MAX >> 20;
 /// The dots one drawing takes, with a line each, and the drawings a screen shows.
 const CHUNK: usize = 8_000;
 const DRAWINGS: usize = 8;
+/// More dots than this are placed beside the window only.
+const MANY: usize = 40_000;
 /// About the screen's pixels in a unit: smaller dots that share one are drawn as one.
 const PIXELS: f32 = 6.0;
 /// Where the terminal draws at its pixels.
@@ -699,13 +701,22 @@ impl Graph {
         let room = units.of(area.w, area.h);
         (self.row, self.column) = (units.row, units.of(1, 0)[0]);
         if room != self.room {
+            let was = self.room;
             if let Some(camera) = &mut self.camera {
                 camera.x += (room[0] - self.room[0]) / 2.0;
                 camera.y += (room[1] - self.room[1]) / 2.0;
             }
             self.room = room;
-            // another shape of chart is another shape of web
-            self.settle();
+            // another shape of chart is another shape of web, but placing a great many again
+            // would hold the window: they are only looked at from nearer or further
+            if self.dots.len() <= MANY {
+                self.settle();
+            } else if let Some(camera) = &mut self.camera {
+                let by = (room[0] / was[0]).min(room[1] / was[1]);
+                let [x, y] = [room[0] / 2.0, room[1] / 2.0];
+                (camera.x, camera.y) = (x + (camera.x - x) * by, y + (camera.y - y) * by);
+                camera.zoom *= by;
+            }
         }
         let Some(camera) = self.camera else { return };
         self.lay(lit);
