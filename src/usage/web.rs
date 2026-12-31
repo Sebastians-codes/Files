@@ -39,12 +39,17 @@ struct Round {
 pub struct Packed {
     pub at: Vec<[f32; 2]>,
     pub lined: Vec<bool>,
+    /// Which lie packed among many, or hold such a crowd: drawn smaller than their places, so
+    /// that there is dark between them however far off one looks.
+    pub crowded: Vec<bool>,
 }
 
 /// The place of every dot, with `gap` left between them. The whole is made about `aspect` times
 /// as wide as it is high.
 pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
     let mut lined = vec![true; nodes.len()];
+    let mut packed = vec![false; nodes.len()];
+    let mut holds = vec![false; nodes.len()];
     let mut below = vec![Vec::new(); nodes.len()];
     for (n, node) in nodes.iter().enumerate().skip(1) {
         below[usize::from(node.parent)].push(n);
@@ -65,6 +70,8 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
         // ways told, all of a crowd is packed alike, each as large as all that lies in it
         if n != 0 && below[n].len() > CROWD {
             disc(&rounds, &below[n], keep, gap, (&[PI], shut), &mut from, &mut lined);
+            holds[n] = true;
+            below[n].iter().for_each(|&c| packed[c] = true);
             let mut all = vec![([0.0; 2], own)];
             all.extend(below[n].iter().map(|&c| {
                 let ([x, y], Round { on, radius }) = (from[c], rounds[c]);
@@ -83,6 +90,10 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
         let mut ways: Vec<(f32, f32)> =
             folders.iter().zip(ways).map(|(&f, way)| nodes[f].way.unwrap_or(way)).collect();
         let mut all: Vec<([f32; 2], f32)> = Vec::new();
+        if leaves.len() > CROWD {
+            holds[n] = true;
+            leaves.iter().for_each(|&c| packed[c] = true);
+        }
         // the files keep clear of the lines that leave their folder, so where a folder has to
         // turn they are laid again
         for _ in 0..TURNS {
@@ -142,8 +153,13 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
         at[n] = [at[parent][0] + x * cos - y * sin, at[parent][1] + x * sin + y * cos];
         heading[n] = heading[parent] + y.atan2(x);
     }
-    stretch(&mut at, aspect);
-    Packed { at, lined }
+    stretch(&mut at, nodes, &below, aspect);
+    // all that a packed folder holds is as small as it is, what holds a crowd only itself
+    for n in 1..nodes.len() {
+        packed[n] |= packed[usize::from(nodes[n].parent)];
+    }
+    let crowded = packed.iter().zip(holds).map(|(&p, h)| p || h).collect();
+    Packed { at, lined, crowded }
 }
 
 /// `angle`, or where the way there runs through one of the circles `placed`, the first way past
@@ -180,9 +196,9 @@ fn meets(one: ([f32; 2], f32), other: ([f32; 2], f32), gap: f32) -> bool {
         || off_line(other.0, one.0) < one.1 + gap / 2.0
 }
 
-/// Spreads the places along the side the whole is short of. Nothing comes nearer for that, a dot
-/// to a line neither.
-fn stretch(at: &mut [[f32; 2]], aspect: f32) {
+/// Moves the branches of the first apart along the side the whole is short of, each as one, so
+/// that what is round stays round. What lies around the first itself stays.
+fn stretch(at: &mut [[f32; 2]], nodes: &[Node], below: &[Vec<usize>], aspect: f32) {
     let span = |axis: usize| {
         let all = at.iter().map(|at| at[axis]);
         all.clone().fold(f32::MIN, f32::max) - all.fold(f32::MAX, f32::min)
@@ -192,9 +208,25 @@ fn stretch(at: &mut [[f32; 2]], aspect: f32) {
         return;
     }
     let by = (aspect * high / wide).clamp(1.0 / STRETCH, STRETCH);
-    for at in at {
-        at[0] *= by.max(1.0);
-        at[1] *= (1.0 / by).max(1.0);
+    let grown = [by.max(1.0) - 1.0, (1.0 / by).max(1.0) - 1.0];
+    // how far each goes is how far the branch it is in goes
+    let mut shift = vec![[0.0f32; 2]; at.len()];
+    for n in 1..nodes.len() {
+        let parent = usize::from(nodes[n].parent);
+        shift[n] = match parent {
+            0 if below[n].is_empty() => [0.0; 2],
+            // straight on out, so that its line stays on the way it was given
+            0 => {
+                let [x, y] = at[n];
+                let long = (x * x + y * y).max(f32::MIN_POSITIVE);
+                let more = (grown[0] * x * x + grown[1] * y * y) / long;
+                [x * more, y * more]
+            }
+            _ => shift[parent],
+        };
+    }
+    for (at, shift) in at.iter_mut().zip(shift) {
+        *at = [at[0] + shift[0], at[1] + shift[1]];
     }
 }
 
@@ -306,6 +338,8 @@ fn disc(
     let mut order = these.to_vec();
     order.sort_by(|&a, &b| rounds[b].radius.total_cmp(&rounds[a].radius));
     let close = gap * 0.35;
+    // a great crowd's lines would be one fan of light: it is its closeness that says whose
+    let few = these.len() <= 2 * CROWD;
     let mut next = order.into_iter().peekable();
     let (mut edge, mut ring) = (keep, 0);
     while let Some(&largest) = next.peek() {
@@ -321,7 +355,7 @@ fn disc(
                 }
                 let angle = start + used + wide / 2.0;
                 from[leaf] = [far * angle.cos(), far * angle.sin()];
-                lined[leaf] = ring == 0;
+                lined[leaf] = few && ring == 0;
                 used += wide;
                 next.next();
             }
@@ -381,7 +415,7 @@ mod tests {
         for (nodes, aspect) in
             [&nodes, &told, &alike].into_iter().flat_map(|n| [0.5, 1.0, 2.0].map(|a| (n, a)))
         {
-            let Packed { at, lined } = pack(nodes, 1.0, aspect);
+            let Packed { at, lined, .. } = pack(nodes, 1.0, aspect);
             assert_eq!(at[0], [0.0; 2]);
             for (a, one) in nodes.iter().enumerate() {
                 for (b, other) in nodes.iter().enumerate().skip(a + 1) {

@@ -292,6 +292,7 @@ struct Body {
     at: [f32; 2],
     /// Whether the line from its folder reaches it without crossing another.
     lined: bool,
+    crowded: bool,
 }
 
 /// How wide the lines are.
@@ -383,7 +384,7 @@ impl Graph {
             // a new one comes out of the folder that holds it
             let by = bodies.get(usize::from(dot.parent)).map(|b: &Body| b.at);
             let at = was.get(&dot.id).copied().or(by).unwrap_or_default();
-            bodies.push(Body { share, radius, at, lined: true });
+            bodies.push(Body { share, radius, at, lined: true, crowded: false });
         }
         self.bodies = bodies;
         (self.loose, self.shift) = (true, None);
@@ -454,9 +455,10 @@ impl Graph {
     /// Puts every dot where it belongs at once.
     fn settle(&mut self) {
         let (to, radii, camera) = self.places();
-        let found = to.at.into_iter().zip(to.lined).zip(radii);
-        for (body, ((at, lined), radius)) in self.bodies.iter_mut().zip(found) {
-            (body.at, body.radius, body.lined) = (at, radius, lined);
+        let found = to.at.into_iter().zip(to.lined).zip(to.crowded).zip(radii);
+        for (body, (((at, lined), crowded), radius)) in self.bodies.iter_mut().zip(found) {
+            (body.at, body.radius) = (at, radius);
+            (body.lined, body.crowded) = (lined, crowded);
         }
         if !self.moved {
             self.camera = Some(camera);
@@ -524,8 +526,15 @@ impl Graph {
     }
 
     fn size(&self, dot: u16) -> Measure {
-        let radius = self.bodies[usize::from(dot)].radius.max(0.1);
-        let least = self.grain().least[self.dots[usize::from(dot)].shape as usize];
+        let body = &self.bodies[usize::from(dot)];
+        let shape = self.dots[usize::from(dot)].shape;
+        let radius = body.radius.max(0.1);
+        // among many there is no least size: they would run into one lump
+        if body.crowded && !self.cut_coarse {
+            let part = if shape == Shape::File { 0.5 } else { 0.75 };
+            return Measure::zoomed(radius * part, 0.0, f32::INFINITY);
+        }
+        let least = self.grain().least[shape as usize];
         Measure::zoomed(radius, (least / radius).min(200.0), f32::INFINITY)
     }
 
@@ -819,10 +828,10 @@ impl Graph {
     ) {
         if self.loose && self.room[0] > 0.0 {
             self.loose = false;
-            let (Packed { at: to, lined }, radii, camera) = self.places();
-            for (body, (radius, lined)) in self.bodies.iter_mut().zip(radii.into_iter().zip(lined))
-            {
-                (body.radius, body.lined) = (radius, lined);
+            let (Packed { at: to, lined, crowded }, radii, camera) = self.places();
+            let found = radii.into_iter().zip(lined).zip(crowded);
+            for (body, ((radius, lined), crowded)) in self.bodies.iter_mut().zip(found) {
+                (body.radius, body.lined, body.crowded) = (radius, lined, crowded);
             }
             let from = self.bodies.iter().map(|b| b.at).collect();
             let camera = self.camera.filter(|_| !self.moved).map(|now| [now, camera]);
