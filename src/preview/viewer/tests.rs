@@ -8,6 +8,7 @@ use qxtui::anim::Clock;
 use qxtui::core::Ui;
 use qxtui::core::theme::Theme;
 use qxtui::geom::Size;
+use qxtui::render::Style;
 use qxtui::terminal::{HeadlessTerminal, Key};
 use qxtui::widgets::Label;
 
@@ -261,6 +262,64 @@ fn the_pointer_is_a_hand_over_the_viewer_s_buttons() {
     assert_eq!(over(&mut rig, sign), "pointer", "a button of the video's bar");
     assert_eq!(over(&mut rig, MIDDLE), "", "the video itself");
     assert_eq!(over(&mut rig, Point::new(close.x + 1, close.y)), "pointer", "the closing sign");
+}
+
+/// The grounds and inks of the cells of `area`, and what is written there.
+fn cells(rig: &Rig, area: Rect) -> (Vec<Color>, TextStyle, String) {
+    let row = rig.ui.screen().row_text(area.y);
+    let said = row.chars().skip(area.x as usize).take(area.w as usize).collect();
+    let cell = |x| rig.ui.screen().get(x, area.y).unwrap();
+    let middle = cell(area.x + area.w / 2);
+    let bold = middle.style().has(Style::BOLD);
+    let style = TextStyle { fg: middle.fg, bg: middle.bg, bold };
+    ((area.x..area.right()).map(|x| cell(x).bg).collect(), style, said)
+}
+
+#[test]
+fn the_viewer_s_signs_are_lit_with_every_cell_that_takes_a_click_and_fade_with_its_name() {
+    let mut rig = Rig::new("viewer-signs", "a.png", "image/png", "color=red:s=200x120:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.loupe.is_some()));
+    let program = Some("Scribe".to_owned());
+    rig.ui.with(&mut Window, rig.viewer, |viewer, cx| viewer.set_program(cx, program));
+    let stage = Viewer::boxed(false, rig.ui.rect(rig.viewer));
+    let (close, elsewhere) = (Viewer::close_sign(stage), rig.viewer().program_sign(stage).unwrap());
+    let theme = rig.ui.theme().clone();
+    let tones = Tones::of(&theme);
+    let away = |rig: &mut Rig| rig.mouse(MouseKind::Motion, 0, MIDDLE);
+    let quiet = TextStyle { fg: tones.text, bg: tones.stage, bold: true };
+    for (area, said, lit) in
+        [(close, " x ", theme.danger.to_rgb()), (elsewhere, " ↗ ", tones.track)]
+    {
+        away(&mut rig);
+        assert_eq!(cells(&rig, area), (vec![tones.stage; 3], quiet, said.to_owned()));
+        for x in area.x..area.right() {
+            away(&mut rig);
+            rig.mouse(MouseKind::Motion, 0, Point::new(x, area.y));
+            let (grounds, style, _) = cells(&rig, area);
+            assert_eq!((grounds, style.bold), (vec![lit; 3], true), "{said} from {x}");
+            assert!(
+                (style.fg.to_rgb().luma() - lit.luma()).abs() > 60,
+                "{said} is read on its ground"
+            );
+        }
+    }
+
+    away(&mut rig);
+    rig.ui.with(&mut Window, rig.viewer, |viewer, cx| {
+        viewer.light = 0.0;
+        cx.ui.repaint();
+    });
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    for area in [close, elsewhere] {
+        assert_eq!(cells(&rig, area).1.fg, tones.stage, "gone with the name");
+    }
+
+    for x in [close.x, close.right() - 1] {
+        let mut rig = Rig::new("viewer-closed", "a.png", "image/png", "color=red:s=20x12:d=0.04");
+        rig.ui.frame(&mut Window, &mut Vec::new());
+        rig.click(Point::new(x, close.y));
+        assert!(rig.ui.get(rig.viewer).is_none(), "a click at {x} closes it");
+    }
 }
 
 #[test]

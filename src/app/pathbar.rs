@@ -4,13 +4,13 @@ use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
 use qxtui::core::MenuItem;
-use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Styled, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
 use super::carry;
-use super::paint::ink;
+use super::paint::{ink, sign};
 use super::places::{self, ShelfKind};
 use super::{Files, Msg};
 use crate::read::Within;
@@ -67,7 +67,15 @@ impl PathBar {
         self.spots.iter().find(|(from, cells, _)| x >= *from && x < from + cells)
     }
 
-    fn chip(&mut self, canvas: &mut Canvas<'_>, x: i32, said: &str, act: Act, on: bool) -> i32 {
+    /// A button that says `said`, drawn as the sign it stands for if it is one.
+    fn chip(
+        &mut self,
+        canvas: &mut Canvas<'_>,
+        x: i32,
+        (drawn, said): (Option<Sign>, &str),
+        act: Act,
+        on: bool,
+    ) -> i32 {
         let theme = canvas.theme();
         let cells = width::of_text(said) + 2;
         let hover = on && self.hover.is_some_and(|at| at >= x && at < x + cells);
@@ -83,7 +91,11 @@ impl PathBar {
             () if self.calm => theme.dim,
             () => theme.text,
         };
-        canvas.text(x + 1, 0, said, ink(tint, ground));
+        let style = ink(tint, ground);
+        match drawn {
+            Some(drawn) => sign(canvas, Rect::new(x, 0, cells, 1), (drawn, said), style),
+            None => _ = canvas.text(x + 1, 0, said, style),
+        }
         if on {
             self.spots.push((x, cells, act));
         }
@@ -141,30 +153,33 @@ impl Widget<Files> for PathBar {
         let mut x = 1;
         // the two that go through the past give way before any of those
         if need + 6 <= buttons {
-            x = self.chip(canvas, x, "‹", Act::Back, seen.back);
-            x = self.chip(canvas, x, "›", Act::Forward, seen.forward);
+            x = self.chip(canvas, x, (Some(Sign::ChevronLeft), "‹"), Act::Back, seen.back);
+            x = self.chip(canvas, x, (Some(Sign::ChevronRight), "›"), Act::Forward, seen.forward);
         }
-        x = self.chip(canvas, x, "↑", Act::Up, shelf.is_none() && seen.path.parent().is_some());
+        let up = shelf.is_none() && seen.path.parent().is_some();
+        x = self.chip(canvas, x, (Some(Sign::ArrowUp), "↑"), Act::Up, up);
         x += 2;
         // how the folder shows, at the right
         let mut right = canvas.width();
         if view {
             right -= 4;
             // from disk use the one way that is not there already is back to the folder
-            self.chip(canvas, right, if grid || usage { "≡" } else { "▦" }, Act::Grid, true);
+            let list = grid || usage;
+            let look = if list { (Some(Sign::List), "≡") } else { (Some(Sign::Grid), "▦") };
+            self.chip(canvas, right, look, Act::Grid, true);
         }
         if search {
             right -= 4;
-            self.chip(canvas, right, "⌕", Act::Search, true);
+            self.chip(canvas, right, (Some(Sign::Search), "⌕"), Act::Search, true);
         }
         if two {
             right -= 4;
-            self.chip(canvas, right, "◫", Act::Two, true);
+            self.chip(canvas, right, (Some(Sign::Halves), "◫"), Act::Two, true);
         }
         if size {
             right -= 7;
-            let next = self.chip(canvas, right, "−", Act::Size(-1), true);
-            self.chip(canvas, next, "+", Act::Size(1), true);
+            let next = self.chip(canvas, right, (Some(Sign::Minus), "−"), Act::Size(-1), true);
+            self.chip(canvas, next, (Some(Sign::Plus), "+"), Act::Size(1), true);
         }
         // the folder itself matters most: drop from the front until the rest fits
         let mut first = 0;
@@ -172,12 +187,17 @@ impl Widget<Files> for PathBar {
             first += 1;
         }
         let dim = ink(theme.dim, theme.panel_bg);
+        let step = |canvas: &mut Canvas<'_>, x| {
+            sign(canvas, Rect::new(x, 0, 1, 1), (Sign::ChevronRight, "›"), dim);
+        };
         if first > 0 {
-            x = canvas.text(x, 0, "… › ", dim) + x;
+            canvas.text(x, 0, "…", dim);
+            step(canvas, x + 2);
+            x += 4;
         }
         for (at, (mut name, path)) in parts.into_iter().enumerate().skip(first) {
             if at > first {
-                canvas.text(x, 0, "›", dim);
+                step(canvas, x);
                 x += 1;
             }
             // a name longer than all the room is cut, not drawn over the buttons
@@ -187,7 +207,7 @@ impl Widget<Files> for PathBar {
                 }
                 name.push('…');
             }
-            x = self.chip(canvas, x, &name, Act::Go(path), true);
+            x = self.chip(canvas, x, (None, &name), Act::Go(path), true);
         }
         // the folder of the half in use stands out from the other's
         if let Some(&(from, cells, _)) = self.spots.last()
