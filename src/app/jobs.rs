@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use qxtui::core::{Id, Ui};
+use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
 use super::places::ShelfKind;
@@ -425,14 +425,19 @@ impl Files {
     }
 
     /// Moves these to the trash, after asking if `ask` says so.
-    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, ask: bool) {
+    pub fn trash_these(
+        &mut self,
+        ui: &mut Ui<Self>,
+        paths: Vec<PathBuf>,
+        ask: bool,
+    ) -> Option<WidgetId> {
         if paths.is_empty() {
-            return;
+            return None;
         }
         if !ask {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
-            return;
+            return None;
         }
         let what = match paths.as_slice() {
             [one] => format!("“{}”", shown(one)),
@@ -446,6 +451,7 @@ impl Files {
             ModalEvent::Chip(_) => Some(Msg::Close(modal)),
             _ => None,
         });
+        Some(modal.into())
     }
 
     /// Asks before what cannot be undone.
@@ -458,9 +464,14 @@ impl Files {
     }
 
     /// The question before these are deleted for good, with what is `told` of them.
-    pub(super) fn ask_delete(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, told: Vec<String>) {
+    pub(super) fn ask_delete(
+        &mut self,
+        ui: &mut Ui<Self>,
+        paths: Vec<PathBuf>,
+        told: Vec<String>,
+    ) -> Option<WidgetId> {
         let what = match paths.as_slice() {
-            [] => return,
+            [] => return None,
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
@@ -473,6 +484,7 @@ impl Files {
             ModalEvent::Chip(_) => Some(Msg::Close(modal)),
             _ => None,
         });
+        Some(modal.into())
     }
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {

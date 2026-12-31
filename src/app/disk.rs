@@ -7,7 +7,7 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Id, MenuItem, Ui};
+use qxtui::core::{ContextMenu, Id, MenuItem, Ui, WidgetId};
 use qxtui::terminal::{Key, KeyEvent};
 
 use super::jobs::shown;
@@ -342,6 +342,7 @@ impl Files {
     }
 
     fn disk_menu(&mut self, ui: &mut Ui<Self>, path: PathBuf, at: Point) {
+        let piece = path.clone();
         let mut trash = MenuItem::new("Move to trash", Msg::DiskTrash(path.clone()));
         trash.hint = Some("Del".to_owned());
         let mut delete = MenuItem::new("Delete for good", Msg::DiskDelete(path.clone()));
@@ -353,7 +354,18 @@ impl Files {
             trash,
             delete,
         ];
-        ui.open(ContextMenu::new(items, at));
+        let menu = ui.open(ContextMenu::new(items, at));
+        self.disk_hold(ui, &piece, menu.into());
+    }
+
+    /// Keeps the piece of `path` marked in the picture and the list while `over` is open.
+    fn disk_hold(&mut self, ui: &mut Ui<Self>, path: &Path, over: WidgetId) {
+        let Some(usage) = &self.tab().usage else { return };
+        let Some(way) = usage.shown.way(path) else { return };
+        let keys = way.into_iter().map(|(key, _)| key).collect();
+        if let Some(view) = ui.get_mut(usage.view) {
+            view.hold(keys, over);
+        }
     }
 
     /// Opens what a piece of the rings stands for: a folder in the list, a file as ever.
@@ -449,7 +461,9 @@ impl Files {
             return;
         }
         let ask = self.settings.ask_trash || self.shows_old().is_some();
-        self.trash_these(ui, vec![path], ask);
+        if let Some(question) = self.trash_these(ui, vec![path.clone()], ask) {
+            self.disk_hold(ui, &path, question);
+        }
     }
 
     /// Deletes it for good, after a question that no setting turns off.
@@ -462,7 +476,9 @@ impl Files {
             ui.toast(format!("“{}” is a mounted drive and is not deleted", shown(&path)));
         } else {
             let told = self.told_of(&path);
-            self.ask_delete(ui, vec![path], told);
+            if let Some(question) = self.ask_delete(ui, vec![path.clone()], told) {
+                self.disk_hold(ui, &path, question);
+            }
         }
     }
 
