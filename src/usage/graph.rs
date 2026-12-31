@@ -635,12 +635,12 @@ impl Graph {
                 }
                 let color = inks.of[n as usize].mix(inks.ground, 0.2);
                 let alpha = faded(if coarse { 220.0 } else { 120.0 }, stays[k]);
-                let end = points.len() as u16;
+                let end = points.len() as u32;
                 points.extend([from, to]);
                 list.push(Mark { alpha, ..Mark::line(end, end + 1, line(), color) });
             }
             for (k, &n) in seen.iter().enumerate() {
-                let at = k as u16;
+                let at = k as u32;
                 let size = self.size(n);
                 let seen = size.at(zoom);
                 let mut color = inks.of[n as usize];
@@ -666,7 +666,7 @@ impl Graph {
                         let small = Measure::fixed(small);
                         let body = &self.bodies[n as usize];
                         let ([x, y], by) = (body.at, body.radius * apart);
-                        let beside = points.len() as u16;
+                        let beside = points.len() as u32;
                         points.extend([[x - by, y], [x + by, y]]);
                         for at in [at, beside, beside + 1] {
                             list.push(Mark { alpha, ..Mark::disc(at, small, color) });
