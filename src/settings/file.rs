@@ -105,6 +105,11 @@ impl Settings {
         loaded
     }
 
+    /// Whether a line of the file gives `value` back as it is.
+    pub fn can_hold(value: &str) -> bool {
+        value.trim() == value && !value.contains(['\n', '\r'])
+    }
+
     /// Writes what differs from the file into it, and leaves the rest of it as it is.
     pub fn save(&self, folder: &Path) -> io::Result<()> {
         let before = text(folder, NAME)?;
@@ -137,7 +142,8 @@ impl Settings {
                 Some(_) => value == new,
                 None => OPTIONS.iter().any(|s| s.name == name && (s.get)(&read) == *new),
             };
-            if !written[found] && !same {
+            // a line break would make two lines of it
+            if !written[found] && !same && !new.contains(['\n', '\r']) {
                 *line = format!("{name} = {new}").into_bytes();
             }
             written[found] = true;
@@ -150,11 +156,29 @@ impl Settings {
         let default = Settings::default();
         for ((name, value), written) in wanted.iter().zip(written) {
             let usual = OPTIONS.iter().any(|s| s.name == name && (s.get)(&default) == *value);
-            // a line break would make two lines of it
             if !written && !usual && !value.contains(['\n', '\r']) {
                 out.extend_from_slice(format!("{name} = {value}\n").as_bytes());
             }
         }
         if out == before { Ok(()) } else { write(folder, NAME, &out) }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_text_with_a_line_break_never_makes_two_lines() {
+        let at = Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/line-break");
+        for before in ["", "start-folder = ~/box\n"] {
+            let _ = std::fs::remove_dir_all(&at);
+            std::fs::create_dir_all(&at).unwrap();
+            std::fs::write(at.join(NAME), before).unwrap();
+            let mut settings = Settings::load(&at).settings;
+            settings.start_folder = "~/two\nhidden = on".to_owned();
+            settings.save(&at).unwrap();
+            assert_eq!(std::fs::read_to_string(at.join(NAME)).unwrap(), before);
+        }
     }
 }

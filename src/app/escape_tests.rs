@@ -47,6 +47,15 @@ fn shows(ui: &mut Ui<Files>, app: &mut Files, text: &str) -> bool {
     (0..30).any(|y| ui.screen().row_text(y).contains(text))
 }
 
+/// The same, waiting for it: news and the frame that lays it out come in their own time.
+fn wait_for(ui: &mut Ui<Files>, app: &mut Files, text: &str) {
+    let limit = Instant::now() + Duration::from_secs(5);
+    while !shows(ui, app, text) {
+        assert!(Instant::now() < limit, "never showed: {text}");
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 fn filtered(app: &Files) -> &str {
     &app.listing().look.filter
 }
@@ -91,6 +100,7 @@ fn the_menu_and_the_viewer_close_before_the_marks_under_them() {
     let (mut ui, mut app, home) = inside_box("escape-over");
     press(&mut ui, &mut app, 'm', false);
 
+    wait_for(&mut ui, &mut app, "ant");
     let row = at(&mut ui, &mut app, "ant");
     for kind in [MouseKind::Press, MouseKind::Release] {
         let event = qxtui::terminal::MouseEvent {
@@ -107,7 +117,7 @@ fn the_menu_and_the_viewer_close_before_the_marks_under_them() {
         ui.dispatch_mouse(&mut app, &event);
         ui.turn(&mut app);
     }
-    assert!(shows(&mut ui, &mut app, "Open with"));
+    wait_for(&mut ui, &mut app, "Open with");
     escape(&mut ui, &mut app);
     assert!(!shows(&mut ui, &mut app, "Open with"));
     assert!(app.listing().marked());
@@ -158,6 +168,20 @@ fn giving_up_on_a_new_filter_keeps_the_one_before() {
     assert_eq!(filtered(&app), "an");
     escape(&mut ui, &mut app);
     assert_eq!(filtered(&app), "a");
+}
+
+#[test]
+fn a_filter_emptied_and_confirmed_stays_away() {
+    let (mut ui, mut app, _) = inside_box("escape-emptied");
+    narrow(&mut ui, &mut app, "a");
+    press(&mut ui, &mut app, 'f', true);
+    ui.frame(&mut app, &mut Vec::new());
+    key(&mut ui, &mut app, Key::Backspace);
+    assert_eq!(filtered(&app), "");
+    key(&mut ui, &mut app, Key::Enter);
+    assert!(!shows(&mut ui, &mut app, "Find in this folder"));
+    until(&mut ui, &mut app, |app| app.listing().len() == 3);
+    assert_eq!(filtered(&app), "");
 }
 
 #[test]
@@ -218,11 +242,7 @@ fn at_a_copy_that_asks_it_passes_over_the_one_file_and_goes_on() {
     key(&mut ui, &mut app, Key::Enter);
     until(&mut ui, &mut app, |app| app.listing().len() == 1);
     press(&mut ui, &mut app, 'v', true);
-    let limit = Instant::now() + Duration::from_secs(5);
-    while !shows(&mut ui, &mut app, "is already there") {
-        assert!(Instant::now() < limit, "nothing was asked");
-        std::thread::sleep(Duration::from_millis(2));
-    }
+    wait_for(&mut ui, &mut app, "is already there");
 
     escape(&mut ui, &mut app);
     until(&mut ui, &mut app, |app| app.jobs.is_empty());
