@@ -783,6 +783,10 @@ impl UsageView {
             names.push(below.name.clone());
             piece = below;
         }
+        // the whole disk's name is a stroke already
+        if let [first, _, ..] = names.as_mut_slice() {
+            first.truncate(first.trim_end_matches('/').len());
+        }
         names.join("/")
     }
 

@@ -136,7 +136,7 @@ fn cut(
         files: piece.files,
         smaller: piece.smaller,
         name: match shape {
-            Shape::Folder => format!("{}/", piece.name),
+            Shape::Folder if !piece.name.ends_with('/') => format!("{}/", piece.name),
             _ => piece.name.clone(),
         },
     };
@@ -1220,6 +1220,14 @@ mod tests {
             assert!((0.001..=MOST_ZOOM).contains(&c.zoom), "{room:?} {c:?}");
             assert_eq!(graph.room, room);
         }
+    }
+
+    #[test]
+    fn the_whole_disk_is_named_with_one_stroke() {
+        let mut graph = Graph { room: [92.0, 104.0], row: 4.0, column: 2.0, ..Graph::default() };
+        graph.sync(&Piece::folder("/", vec![folder("home", 3)]), &[], 0, 46 * 26);
+        let names: Vec<&str> = graph.dots.iter().map(|dot| dot.name.as_str()).collect();
+        assert!(names.contains(&"/") && names.contains(&"home/"), "{names:?}");
     }
 
     #[test]
