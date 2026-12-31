@@ -1,12 +1,20 @@
 //! What the widgets of the window share.
 
-use qxtui::Color;
-use qxtui::core::canvas::Canvas;
+use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::theme::Theme;
 use qxtui::render::TextStyle;
+use qxtui::{Color, Rect};
 
 pub fn ink(fg: Color, bg: Color) -> TextStyle {
     TextStyle { fg, bg, bold: false }
+}
+
+/// `sign` in the middle of `area`, whose other cells are blank, or `letter` there where a terminal
+/// can't draw it.
+pub fn sign(canvas: &mut Canvas<'_>, area: Rect, (sign, letter): (Sign, &str), style: TextStyle) {
+    let mark = Part::Mark { sign, ink: style.fg, ground: style.bg };
+    canvas.part(mark, area, PartState::default());
+    canvas.text(area.x + area.w / 2, area.y, letter, style);
 }
 
 /// How much is left of what is cut or being dragged, where it lies.

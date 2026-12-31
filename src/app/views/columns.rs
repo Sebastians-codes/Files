@@ -7,12 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qxtui::Rect;
-use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::{Ui, View};
 use qxtui::render::{Style, TextStyle};
 
 use super::super::kind::Kind;
-use super::super::paint::{calm_colors, ink, row_colors, target_colors};
+use super::super::paint::{self, calm_colors, ink, row_colors, target_colors};
 use super::super::place_look;
 use super::{Files, Mode, Shape, Under, pale};
 use crate::app::Msg;
@@ -283,13 +283,15 @@ pub fn row(
     let end = x + area.w - 1;
     let quiet = TextStyle { fg: theme.dim, ..strong };
     let after = match () {
-        () if entry.is_folder() && leads => Some(("›", if lit { strong } else { quiet })),
-        () if entry.link => Some(("↗", quiet)),
+        () if entry.is_folder() && leads => {
+            Some(((Sign::ChevronRight, "›"), if lit { strong } else { quiet }))
+        }
+        () if entry.link => Some(((Sign::ArrowUpRight, "↗"), quiet)),
         () => None,
     };
     let after = after.filter(|_| area.w > 8);
     if let Some((sign, style)) = after {
-        canvas.text(end - 1, y, sign, style);
+        paint::sign(canvas, Rect::new(end - 1, y, 1, 1), sign, style);
     }
     let room = end - x - 4 - if leads || after.is_some() { 2 } else { 0 };
     let wrote = canvas.text_fit(x + 4, y, room, name, strong);

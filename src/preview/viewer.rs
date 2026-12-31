@@ -8,7 +8,7 @@ use std::time::Duration;
 
 use super::view::IN_VIEW;
 use qxtui::anim::{AnimId, Easing, Transition};
-use qxtui::core::canvas::Canvas;
+use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::core::keymap::Keymap;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
 use qxtui::render::{Shape, TextStyle};
@@ -295,13 +295,37 @@ impl Viewer {
         let wide = canvas.text_fit(x, y, (room - kept).max(0), &name, style(faint(tones.text)));
         let after = x + wide + 3;
         canvas.text_fit(after, y, end - after, &rest.join(" · "), style(faint(tones.dim)));
+        // a letter is small beside a drawn sign, and has to be found all the same
+        let quiet = if canvas.has_shapes() { tones.dim } else { tones.text };
+        let danger = canvas.theme().danger;
+        let on_danger = canvas.ink_on(danger);
+        let mut paint = |area, look, over, (ground, ink): (Color, Color)| {
+            let (ground, ink) = if over { (ground, ink) } else { (tones.stage, quiet) };
+            paint_sign(canvas, area, look, (faint(ground.to_rgb()), faint(ink.to_rgb())), over);
+        };
         if let Some(sign) = sign {
-            let ink = if self.over_program { tones.accent } else { tones.dim };
-            canvas.text(sign.x + 1, y, "↗", style(faint(ink)));
+            let lit = (tones.track, tones.text);
+            paint(sign, (Sign::ArrowUpRight, "↗"), self.over_program, lit);
         }
-        let ink = if self.over_close { tones.accent } else { tones.dim };
-        canvas.text(close.x + 1, y, "×", style(faint(ink)));
+        paint(close, (Sign::Close, "x"), self.over_close, (danger, on_danger));
     }
+}
+
+/// A sign over the file, as the one that closes a dialog: all the cells that take a click are
+/// lit with it.
+fn paint_sign(
+    canvas: &mut Canvas<'_>,
+    area: Rect,
+    (sign, letter): (Sign, &str),
+    (ground, ink): (Color, Color),
+    lit: bool,
+) {
+    let state = PartState { hover: lit, ..PartState::default() };
+    canvas.part(Part::Row(ground), area, state);
+    canvas.part(Part::Mark { sign, ink, ground }, area, state);
+    canvas.fill_rect(area, ground);
+    let style = TextStyle { fg: ink, bg: ground, bold: lit || !canvas.has_shapes() };
+    canvas.text(area.x + area.w / 2, area.y, letter, style);
 }
 
 impl<A: App> Widget<A> for Viewer

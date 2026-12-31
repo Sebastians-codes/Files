@@ -2,13 +2,15 @@
 
 use std::path::PathBuf;
 
-use qxtui::core::canvas::Canvas;
+use qxtui::Rect;
+use qxtui::core::canvas::{Canvas, Sign};
 use qxtui::core::{Flags, Id, Styled, Ui, View, Widget, WidgetId};
 use qxtui::render::TextStyle;
 use qxtui::terminal::{Key, KeyEvent};
 use qxtui::widgets::{Container, Label, Modal, ModalEvent, TextEvent, TextField};
 
 use super::jobs::shown;
+use super::paint::sign;
 use super::{Files, Msg};
 use crate::ops::{self, Case, Op, Problem, Rule, plan_rename};
 
@@ -85,7 +87,7 @@ impl Widget<Files> for Plan {
                 None => (bright, ""),
             };
             canvas.text_fit(1, row, half, &old, dim);
-            canvas.text_fit(half + 2, row, 1, "→", dim);
+            sign(canvas, Rect::new(half + 2, row, 1, 1), (Sign::ArrowRight, "→"), dim);
             canvas.text_fit(half + 4, row, width - half - 5, &format!("{new}{note}"), color);
         }
         if room < height {
