@@ -14,7 +14,7 @@ use qxtui::core::{Id, Ui};
 use super::halves::Sides;
 use super::model::Listing;
 use super::places::ShelfKind;
-use super::views::{self, Mode, Wanted};
+use super::views::{self, Mode, Spacing, Wanted};
 use super::{Files, Msg};
 use crate::read::State;
 use crate::settings::FolderView;
@@ -43,7 +43,7 @@ struct Left {
     path: PathBuf,
     listing: Listing,
     view: FolderView,
-    step: i32,
+    spacing: Spacing,
     shelf: Option<ShelfKind>,
     note: Option<String>,
     back: bool,
@@ -59,8 +59,7 @@ pub struct Seen<'a> {
     pub path: &'a Path,
     pub listing: &'a Listing,
     pub view: FolderView,
-    /// The rows from one line of the list to the next.
-    pub step: i32,
+    pub spacing: Spacing,
     /// The shelf it is, where it shows no folder.
     pub shelf: Option<ShelfKind>,
     /// Its disk use, which is then painted in place of the listing.
@@ -100,7 +99,7 @@ impl Files {
                 path: &left.path,
                 listing: &left.listing,
                 view: left.view,
-                step: left.step,
+                spacing: left.spacing,
                 shelf: left.shelf,
                 usage: left.usage,
                 back: left.back,
@@ -113,7 +112,7 @@ impl Files {
             path: tab.folder.path(),
             listing: &tab.listing,
             view: tab.view,
-            step: self.step_of(tab),
+            spacing: self.spacing_of(tab),
             shelf: tab.shelf.as_ref().map(|shelf| shelf.kind),
             usage: tab.usage.as_ref().map(|usage| usage.view()),
             back: !tab.back.is_empty(),
@@ -163,7 +162,7 @@ impl Files {
                 path: seen.path.to_owned(),
                 listing: seen.listing.clone(),
                 view: seen.view,
-                step: seen.step,
+                spacing: seen.spacing,
                 shelf: seen.shelf,
                 note: views::note(self.half(right)),
                 back: seen.back,
@@ -293,8 +292,8 @@ impl Files {
         let room = self.room(ui, right, kept);
         self.look_at_side(right);
         self.tab_mut().width = room.w;
-        let (mode, step) = (self.tab().mode(), self.step_of(self.tab()));
-        let flow = views::flow(self.listing(), mode, step, room.w);
+        let (mode, spacing) = (self.tab().mode(), self.spacing_of(self.tab()));
+        let flow = views::flow(self.listing(), mode, spacing, room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
         if room.w < 1 || room.h <= flow.shape.head {
             return None;

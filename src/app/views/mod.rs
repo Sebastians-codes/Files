@@ -2,8 +2,8 @@
 //! scrolling are the same in all of them; a view only places its entries and draws them.
 
 mod details;
-pub use details::Column;
 pub(super) use details::excerpt;
+pub use details::{Column, permissions};
 mod flow;
 pub use flow::{Flow, Line, Lines, Shape};
 mod grid;
@@ -34,7 +34,7 @@ use super::places::ShelfKind;
 use super::{Files, Tab, rows};
 use crate::preview::Edge;
 use crate::read::{Entry, State};
-use crate::settings::{FolderView, GridSize, View as ViewKind};
+use crate::settings::{FolderView, GridSize, Rows, View as ViewKind};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Mode {
@@ -60,11 +60,19 @@ pub fn mode(view: FolderView, width: i32) -> Mode {
     }
 }
 
-/// Where the rows of `listing` go. `step`: the rows from one line of the list to the next.
-pub fn flow(listing: &Listing, mode: Mode, step: i32, width: i32) -> Flow {
+/// How close entries stand.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Spacing {
+    /// The rows from one line of the list to the next.
+    pub step: i32,
+    pub rows: Rows,
+}
+
+/// Where the rows of `listing` go.
+pub fn flow(listing: &Listing, mode: Mode, spacing: Spacing, width: i32) -> Flow {
     let shape = match mode {
-        Mode::Details => details::flow(width, step),
-        Mode::Grid(size) => grid::flow(size, width),
+        Mode::Details => details::flow(width, spacing),
+        Mode::Grid(size) => grid::flow(size, spacing.rows, width),
     };
     shape.lay(starts(listing), listing.len())
 }
@@ -151,6 +159,15 @@ pub struct Wanted {
     wish: Option<Wish>,
 }
 
+#[cfg(test)]
+impl Wanted {
+    /// The names of the files, and which folders are to show theirs.
+    pub fn said(&self) -> String {
+        let names = self.pictures.iter().filter_map(|(path, _)| path.file_name());
+        format!("{:?} {:?}", names.collect::<Vec<_>>(), self.wish.map(|wish| wish.shown))
+    }
+}
+
 impl Files {
     /// Asks for what all sides want at once: one asking alone would have the other's given up.
     pub(super) fn ask_pictures(&mut self, ui: &mut Ui<Files>, mut wanted: Wanted) {
@@ -211,7 +228,7 @@ impl Pane {
             return None;
         }
         let tab = app.tab();
-        let flow = flow(&tab.listing, mode(tab.view, width), app.step_of(tab), width);
+        let flow = flow(&tab.listing, mode(tab.view, width), app.spacing_of(tab), width);
         flow.at(x, y, tab.listing.offset)
     }
 
@@ -311,7 +328,8 @@ impl Widget<Files> for Pane {
         let at = usize::try_from(item).ok()?;
         cx.app.look_at_side(self.right);
         let tab = cx.app.tab();
-        let flow = flow(&tab.listing, mode(tab.view, self.width), cx.app.step_of(tab), self.width);
+        let flow =
+            flow(&tab.listing, mode(tab.view, self.width), cx.app.spacing_of(tab), self.width);
         let tile = flow.rect(at, tab.listing.offset);
         cx.app.aside.set(false);
         let pane = cx.rect();
@@ -410,7 +428,7 @@ impl Pane {
         canvas.fill(theme.panel_bg);
         let seen = cx.app.seen();
         let (listing, mode) = (seen.listing, mode(seen.view, canvas.width()));
-        let flow = flow(listing, mode, seen.step, canvas.width());
+        let flow = flow(listing, mode, seen.spacing, canvas.width());
         let view = flow.scroll(listing.offset, canvas.height());
         if let Some(note) = cx.app.note() {
             canvas.text_centered(canvas.height() / 2, &note, ink(theme.dim, theme.panel_bg));
@@ -454,7 +472,7 @@ impl Pane {
         }
         let tab = cx.app.tab();
         let mode = mode(tab.view, rect.w);
-        let flow = flow(&tab.listing, mode, cx.app.step_of(tab), rect.w);
+        let flow = flow(&tab.listing, mode, cx.app.spacing_of(tab), rect.w);
         let scroll = |app: &mut Files, to| app.listing_mut().scroll_to(&flow, rect.h, to);
         let head = flow.shape.head;
         let view = flow.scroll(cx.app.listing().offset, rect.h);
