@@ -236,6 +236,7 @@ pub enum Msg {
     Preview(PreviewEvent),
     /// The viewer, on these files.
     View(open::Way),
+    ViewedWay(open::Way),
     Viewed(ViewerEvent),
     /// The line between the folder and the preview was moved.
     PreviewSized,
@@ -262,6 +263,10 @@ pub enum Msg {
     TrashNow(Id<Modal<Files>>, Vec<PathBuf>),
     OpenWith(bool),
     Programs(actions::Programs),
+    /// The row's menu, with the desktop's program for its file where the menu offers it.
+    RowMenu(Point, PathBuf, Option<open::Program>),
+    OpenIn(open::Program),
+    ViewedProgram(PathBuf, Option<open::Program>),
     /// These with that program, which is to stay the one for this type if one is named.
     With(Vec<PathBuf>, String, Option<String>),
     Extract,
@@ -370,6 +375,8 @@ pub struct Files {
     /// The file the preview or the viewer was last given, as it was then.
     previewing: Previewed,
     open: Option<open::Open>,
+    /// How many files were opened: what comes late is told by it.
+    turn: u64,
     types: Types,
     thumbs: Thumbs,
     /// Set while the half not in use is drawn or scrolled.
@@ -891,7 +898,7 @@ impl Files {
         ui.open(ContextMenu::new(items.collect(), at));
     }
 
-    fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
+    fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool, program: Option<open::Program>) {
         let item = |label: &str, key: &str, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
             item.hint = (!key.is_empty()).then(|| key.to_owned());
@@ -943,6 +950,10 @@ impl Files {
                 }
                 if !self.archives().is_empty() {
                     items.insert(1, item("Unpack here", "", Msg::Extract));
+                }
+                if let Some(program) = program {
+                    let label = format!("Open in {}", program.name);
+                    items.insert(1, item(&label, "", Msg::OpenIn(program)));
                 }
                 items
             }
@@ -1506,6 +1517,17 @@ impl App for Files {
             }
             Msg::OpenWith(always) => self.open_with(ui, always),
             Msg::Programs(found) => self.pick_program(ui, found),
+            Msg::RowMenu(at, path, program) => {
+                // the cursor may have left meanwhile
+                if self.open.is_none() && self.here().is_some_and(|(here, _)| here == path) {
+                    self.menu(ui, at, true, program);
+                }
+            }
+            Msg::OpenIn(program) => {
+                let paths = self.listing().targets();
+                self.open_in(ui, program, paths);
+            }
+            Msg::ViewedProgram(path, program) => self.viewed_program(ui, &path, program),
             Msg::With(paths, id, always) => self.with_program(ui, paths, id, always),
             Msg::Extract => self.extract_here(ui),
             Msg::Unlock(archive, into, only, word) => {
@@ -1550,6 +1572,7 @@ impl App for Files {
             }
             Msg::Preview(event) => self.previewed(ui, event),
             Msg::View(way) => self.view(ui, way),
+            Msg::ViewedWay(way) => self.viewed_way(ui, way),
             Msg::Viewed(event) => self.viewed(ui, event),
             Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Search => self.open_find(ui, Within::Names),
@@ -1890,6 +1913,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         known: HashMap::new(),
         previewing: None,
         open: None,
+        turn: 0,
         types,
         thumbs,
         permissions: Default::default(),

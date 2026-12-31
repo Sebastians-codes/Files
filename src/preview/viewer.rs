@@ -10,7 +10,7 @@ use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
 use qxtui::render::{Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
-use qxtui::terminal::{KeyEvent, MouseEvent, MouseKind, PointerShape};
+use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PointerShape};
 use qxtui::{Color, Point, Rect, Size};
 
 use super::strip::{self, Strip};
@@ -41,6 +41,8 @@ pub enum ViewerEvent {
     Went(usize),
     /// The file on the screen can't be read.
     Unreadable,
+    /// The file on the screen is asked for in the program [`Viewer::set_program`] named.
+    Elsewhere,
     /// The viewer is gone: how far the file it showed last had played, and how loud, of 100, and
     /// whether heard at all.
     Closed { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
@@ -57,6 +59,9 @@ pub struct Viewer {
     /// How much of the row above the content is to be seen.
     light: f32,
     over_close: bool,
+    /// The program the file on the screen can be handed to.
+    program: Option<String>,
+    over_program: bool,
     /// The preview until it is on the screen.
     new: Option<Preview>,
     preview: Option<Id<Preview>>,
@@ -92,6 +97,8 @@ impl Viewer {
             whole: false,
             light: 1.0,
             over_close: false,
+            program: None,
+            over_program: false,
             new: Some(preview),
             preview: None,
             facts: Vec::new(),
@@ -107,6 +114,33 @@ impl Viewer {
 
     pub fn path(&self) -> &Path {
         self.paths.get(self.at).map_or(Path::new(""), |path| path)
+    }
+
+    /// Goes through `paths` from here on; `at` is the file on the screen among them.
+    pub fn set_way<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, ViewerEvent>,
+        paths: Vec<PathBuf>,
+        at: usize,
+    ) where
+        A::Msg: Send,
+    {
+        self.paths = paths;
+        self.at = at;
+        self.strip.go(at as f32);
+        self.look_ahead(cx);
+        cx.ui.repaint();
+    }
+
+    /// Offers to open the file on the screen in the program of this name.
+    pub fn set_program<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, ViewerEvent>,
+        program: Option<String>,
+    ) {
+        self.program = program;
+        self.over_program = false;
+        cx.ui.repaint();
     }
 
     /// Its box: nearly the whole screen, and all of a small one.
@@ -145,6 +179,12 @@ impl Viewer {
     /// The cells of the sign that closes it.
     fn close_sign(stage: Rect) -> Rect {
         Rect::new(stage.right() - 6, stage.y + 1, 3, 1)
+    }
+
+    /// The cells of the sign that opens the file elsewhere, where there is a program for it.
+    fn program_sign(&self, stage: Rect) -> Option<Rect> {
+        let close = Self::close_sign(stage);
+        self.program.as_ref().map(|_| Rect::new(close.x - 4, close.y, 3, 1))
     }
 
     fn go<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, to: usize)
@@ -216,6 +256,14 @@ impl Viewer {
         }
     }
 
+    /// Whether the file on the screen is read: the wheel is then for its lines alone.
+    fn is_reading<A: App>(&self, cx: &Cx<'_, A, ViewerEvent>) -> bool
+    where
+        A::Msg: Send,
+    {
+        self.preview.and_then(|preview| cx.ui.get(preview)).is_some_and(Preview::is_read)
+    }
+
     fn close<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
         let me = cx.ui.me();
         cx.ui.close(me);
@@ -233,12 +281,18 @@ impl Viewer {
         }
         rest.extend(self.facts.iter().cloned());
         let x = stage.x + SIDE;
-        let room = close.x - 2 - x;
+        let sign = self.program_sign(stage);
+        let end = sign.map_or(close.x, |sign| sign.x) - 2;
+        let room = end - x;
         // the name is cut before all of the rest is gone
         let kept = rest.first().map_or(0, |first| first.chars().count() as i32 + 3);
         let wide = canvas.text_fit(x, y, (room - kept).max(0), &name, style(faint(tones.text)));
         let after = x + wide + 3;
-        canvas.text_fit(after, y, close.x - 2 - after, &rest.join(" · "), style(faint(tones.dim)));
+        canvas.text_fit(after, y, end - after, &rest.join(" · "), style(faint(tones.dim)));
+        if let Some(sign) = sign {
+            let ink = if self.over_program { tones.accent } else { tones.dim };
+            canvas.text(sign.x + 1, y, "↗", style(faint(ink)));
+        }
         let ink = if self.over_close { tones.accent } else { tones.dim };
         canvas.text(close.x + 1, y, "×", style(faint(ink)));
     }
@@ -319,14 +373,29 @@ where
 
     /// The window under it gets none of what is typed, but for the key that copies: it takes the
     /// file shown.
-    fn key(&mut self, _cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
+    fn key(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
+        let asks = key.key == Key::Char && key.ch == 'o' && !key.ctrl && !key.alt;
+        if asks && self.program.is_some() {
+            cx.ui.emit(ViewerEvent::Elsewhere);
+        }
         !key.is_ctrl('c')
+    }
+
+    fn hover_item(&self, cx: &View<'_, A>, x: i32, y: i32) -> Option<u64> {
+        let Places { stage, .. } = self.places(cx.rect(), cx.graphics().colors);
+        let sign = self.program_sign(stage).filter(|_| !self.whole);
+        sign.filter(|sign| sign.contains(x, y)).map(|_| 0)
+    }
+
+    fn tooltip(&self, _cx: &View<'_, A>, _item: u64) -> Option<String> {
+        self.program.as_ref().map(|name| format!("Open in {name} (o)"))
     }
 
     // the sign that closes it and the small pictures of the other files
     fn pointer_shape(&self, cx: &View<'_, A>, at: Point) -> Option<PointerShape> {
         let Places { stage, strip, .. } = self.places(cx.rect(), cx.graphics().colors);
-        let close = !self.whole && Self::close_sign(stage).contains(at.x, at.y);
+        let sign = self.program_sign(stage).is_some_and(|sign| sign.contains(at.x, at.y));
+        let close = !self.whole && (sign || Self::close_sign(stage).contains(at.x, at.y));
         let over = self.strip.hit(at, self.paths.len()).filter(|_| !strip.is_empty());
         (close || over.is_some_and(|n| n != self.at)).then_some(PointerShape::Hand)
     }
@@ -337,13 +406,20 @@ where
         let at = Point::new(event.x, event.y);
         let over_close = !self.whole && Self::close_sign(stage).contains(at.x, at.y);
         let over = self.strip.hit(at, self.paths.len()).filter(|_| !strip.is_empty());
-        if over_close != self.over_close || self.strip.point(over.filter(|&n| n != self.at)) {
-            self.over_close = over_close;
+        let over_program = self.program_sign(stage).filter(|_| !self.whole);
+        let over_program = over_program.is_some_and(|sign| sign.contains(at.x, at.y));
+        let signs = (over_close, over_program) != (self.over_close, self.over_program);
+        if signs | self.strip.point(over.filter(|&n| n != self.at)) {
+            (self.over_close, self.over_program) = (over_close, over_program);
             cx.ui.repaint();
         }
         match event.kind {
             MouseKind::Press if event.button == 0 && over_close => {
                 self.close(cx);
+                return true;
+            }
+            MouseKind::Press if event.button == 0 && over_program => {
+                cx.ui.emit(ViewerEvent::Elsewhere);
                 return true;
             }
             MouseKind::Press if event.button == 0 => {
@@ -353,7 +429,9 @@ where
             }
             // hyq's size of letters
             MouseKind::WheelUp | MouseKind::WheelDown if event.ctrl => return false,
-            MouseKind::WheelUp | MouseKind::WheelDown if self.wheeled.is_none() => {
+            MouseKind::WheelUp | MouseKind::WheelDown
+                if self.wheeled.is_none() && !self.is_reading(cx) =>
+            {
                 self.wheeled = Some(cx.ui.after(WHEELED, NOTCH));
                 let by = if event.kind == MouseKind::WheelDown { 1 } else { -1 };
                 self.step(cx, by);
@@ -367,7 +445,8 @@ where
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, _to: WidgetId) {
-        if std::mem::take(&mut self.over_close) | self.strip.point(None) {
+        let signs = std::mem::take(&mut self.over_close) | std::mem::take(&mut self.over_program);
+        if signs | self.strip.point(None) {
             cx.ui.repaint();
         }
     }
