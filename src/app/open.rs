@@ -207,7 +207,7 @@ impl Files {
         }
         let mut preview = Preview::new(self.types.clone(), self.thumbs.clone());
         // what plays beside the list goes on from there, and there only
-        ui.with(self, self.panes.side, |side, cx| {
+        ui.with(self, self.previewer(), |side, cx| {
             preview.go_on(side.standing());
             let (volume, heard) = side.volume();
             preview.set_volume(volume, heard);
@@ -328,7 +328,8 @@ impl Files {
             ViewerEvent::Closed { standing, volume: (volume, heard) } => {
                 self.open = None;
                 self.previewing = None;
-                ui.with(self, self.panes.side, |side, _| {
+                self.larger = [None, None];
+                ui.with(self, self.previewer(), |side, _| {
                     side.go_on(standing);
                     side.set_volume(volume, heard);
                 });
