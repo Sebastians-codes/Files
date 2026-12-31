@@ -168,6 +168,14 @@ impl Shown {
         (0..row).rev().find(|&above| depth(above) < own)
     }
 
+    /// The rows of what lies in the folder in `row` and shows below it.
+    pub fn rows_below(&self, row: usize) -> Range<usize> {
+        let depth = |slot: &u32| self.folder_at(*slot).1;
+        let own = self.rows.get(row).map_or(0, depth);
+        let rest = self.rows.get(row + 1..).unwrap_or_default();
+        row + 1..row + 1 + rest.iter().take_while(|slot| depth(slot) > own).count()
+    }
+
     /// How many of `rows` are no entries of unfolded folders.
     pub fn own_rows(&self, rows: Range<usize>) -> usize {
         match self.branches.as_ref().is_some_and(|branches| !branches.folders.is_empty()) {

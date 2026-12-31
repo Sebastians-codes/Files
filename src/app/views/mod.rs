@@ -186,8 +186,13 @@ fn under(app: &Files, size: qxtui::Size, at: qxtui::Point) -> Option<Target> {
         return Some(Target { into, row: None, beside });
     }
     let row = Pane::index(app, size.w, at.x, at.y)?;
-    let entry = app.listing().entry(row).filter(Entry::is_folder)?;
-    let into = app.listing().shown.as_ref()?.path_of(&entry);
+    let shown = app.listing().shown.as_ref()?;
+    // among what lies in an unfolded folder is in that folder
+    let row = match shown.get(row)?.is_folder() {
+        true => row,
+        false => shown.row_above(row)?,
+    };
+    let into = shown.path_of(&shown.get(row)?);
     Some(Target { into, row: Some(row), beside: None })
 }
 
@@ -286,6 +291,23 @@ impl Pane {
         flow.at(x, y, tab.listing.offset)
     }
 
+    /// The row of the folder that a drop would go into.
+    #[cfg(test)]
+    pub(super) fn into(&self) -> Option<usize> {
+        self.over.as_ref().map(|over| over.0)
+    }
+
+    /// The folder whose mark for folding is at a place in the pane, and whether it is unfolded.
+    fn fold_mark(app: &Files, width: i32, x: i32, y: i32) -> Option<(usize, bool)> {
+        let at = Pane::index(app, width, x, y)?;
+        let shown = app.listing().shown.as_ref()?;
+        let entry = shown.get(at)?;
+        let open = shown.unfolded(&entry)?;
+        let mark = details::mark_x(&app.settings.columns, width, shown.depth_of(&entry));
+        // a cell to either side as well: one alone is hard to hit
+        (mark - 1..mark + 2).contains(&x).then_some((at, open))
+    }
+
     /// The column beside the folder in use that lies at `x`.
     fn beside(app: &Files, size: qxtui::Size, x: i32) -> Option<(usize, &Pillar)> {
         let tab = app.tab();
@@ -365,7 +387,9 @@ impl Widget<Files> for Pane {
     fn double_click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
         let two = cx.app.settings.clicks == crate::settings::Clicks::Two;
         // the press before it took this side into use
-        if two && at.x < self.width - 1 && Pane::index(cx.app, self.width, at.x, at.y).is_some() {
+        let on = Pane::index(cx.app, self.width, at.x, at.y).is_some()
+            && Pane::fold_mark(cx.app, self.width, at.x, at.y).is_none();
+        if two && at.x < self.width - 1 && on {
             cx.app.enter(&mut cx.ui);
         }
     }
@@ -650,6 +674,12 @@ impl Pane {
                 let grab = track.grab(point, cell, view);
                 self.grab = Some(grab);
                 scroll(cx.app, track.drag(point, cell, grab, view));
+            }
+            MouseKind::Press
+                if let Some((at, open)) = Pane::fold_mark(cx.app, rect.w, x, y)
+                    && event.button == 0 =>
+            {
+                cx.app.fold(at, !open);
             }
             MouseKind::Press => {
                 let at = Pane::index(cx.app, rect.w, x, y);

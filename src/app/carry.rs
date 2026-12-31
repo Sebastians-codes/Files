@@ -441,7 +441,17 @@ impl Files {
         if side.is_some_and(|right| self.tabs[self.current].right != right) {
             self.turn_half(ui);
         }
-        self.open(ui, path);
+        let listing = self.listing();
+        // a place of the sidebar is no row, although one may be of the same folder
+        let shown = listing.shown.as_ref().filter(|shown| side.is_some() && shown.is_tree());
+        let row = shown.and_then(|shown| {
+            let way = path.strip_prefix(shown.path()).ok()?;
+            shown.row_named(way.as_os_str())
+        });
+        match row {
+            Some(at) => self.fold(at, true),
+            None => self.open(ui, path),
+        }
         self.changed(ui);
     }
 }

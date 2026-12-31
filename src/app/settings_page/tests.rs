@@ -314,11 +314,7 @@ fn check(probe: &Probe) {
     let Probe { option, beside, values, look } = probe;
     let values: Vec<&str> = match (OPTIONS[position(option)].values)() {
         Values::Switch => vec!["on", "off"],
-        Values::Choice(all) => all
-            .into_iter()
-            .map(|(word, _)| word)
-            .filter(|word| !NOT_YET_CHOICES.contains(&(option, word)))
-            .collect(),
+        Values::Choice(all) => all.into_iter().map(|(word, _)| word).collect(),
         Values::Number | Values::Text => values.to_vec(),
     };
     assert!(values.len() > 1, "{option} has nothing to choose from");

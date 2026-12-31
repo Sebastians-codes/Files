@@ -62,6 +62,9 @@ pub struct Listing {
     seek: Vec<OsString>,
     /// Set where these are sure to come: `touched` as it was then.
     made: Option<u64>,
+    /// Set where the view is to stay as it is although rows come above the cursor: `touched` as
+    /// it was then.
+    still: Option<u64>,
     touched: u64,
 }
 
@@ -134,43 +137,46 @@ impl Listing {
         entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
     }
 
+    /// The rows an action takes: those shown as selected, but for what lies in a folder that is
+    /// taken itself and goes along with it.
+    fn taken(&self) -> impl Iterator<Item = Entry<'_>> {
+        let lone = self.lone_row().and_then(|at| self.entry(at));
+        let picked = self.shown.iter().filter(|_| !self.picked.is_empty());
+        let picked = picked.flat_map(move |shown| {
+            let mut within = None;
+            shown.iter().filter(move |entry| {
+                let depth = shown.depth_of(entry);
+                if within.is_some_and(|folder| depth > folder) {
+                    return false;
+                }
+                let taken = self.picked.contains(&entry.id);
+                within = (taken && entry.is_folder()).then_some(depth);
+                taken
+            })
+        });
+        lone.into_iter().chain(picked)
+    }
+
     /// The bytes of the files among [`Listing::targets`].
     pub fn taken_bytes(&self) -> u64 {
-        let lone = self.lone_row().and_then(|at| self.entry(at)).filter(|e| !e.is_folder());
-        lone.and_then(|e| e.facts).map_or_else(|| self.picked_bytes(), |facts| facts.size)
+        let files = self.taken().filter(|entry| !entry.is_folder());
+        files.filter_map(|entry| entry.facts.map(|facts| facts.size)).sum()
     }
 
     /// Whether there is a folder among [`Listing::targets`].
     pub fn targets_hold_folder(&self) -> bool {
-        let Some(shown) = &self.shown else { return false };
-        if self.picked.is_empty() {
-            return self.lone_row().and_then(|at| shown.get(at)).is_some_and(|e| e.is_folder());
-        }
-        shown.iter().any(|e| self.picked.contains(&e.id) && e.is_folder())
+        self.taken().any(|entry| entry.is_folder())
     }
 
     /// Whether an action would take folders and nothing else.
     pub fn targets_all_folders(&self) -> bool {
-        let Some(shown) = &self.shown else { return false };
-        if self.picked.is_empty() {
-            return self.targets_hold_folder();
-        }
-        shown.iter().filter(|e| self.picked.contains(&e.id)).all(|e| e.is_folder())
+        self.targets_hold_folder() && self.taken().all(|entry| entry.is_folder())
     }
 
-    /// What an action takes: the rows shown as selected, in the order shown.
+    /// What an action takes, in the order shown.
     pub fn targets(&self) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };
-        if self.picked.is_empty() {
-            return self
-                .lone_row()
-                .and_then(|at| shown.get(at))
-                .map(|e| shown.path_of(&e))
-                .into_iter()
-                .collect();
-        }
-        let picked = shown.iter().filter(|e| self.picked.contains(&e.id));
-        picked.map(|e| shown.path_of(&e)).collect()
+        self.taken().map(|entry| shown.path_of(&entry)).collect()
     }
 
     /// When the user last moved the cursor or marked something.
@@ -241,7 +247,7 @@ impl Listing {
         if let Some(id) = self.on {
             match shown.row_of(id) {
                 Some(at) => {
-                    self.reveal |= at != self.cursor;
+                    self.reveal |= at != self.cursor && self.still != Some(self.touched);
                     self.cursor = at;
                 }
                 None => {
@@ -346,6 +352,17 @@ impl Listing {
     /// Puts the cursor on `at` and leaves what is picked: a right click on it.
     pub fn point(&mut self, at: usize) {
         self.put(at);
+    }
+
+    /// The cursor's row is about to go, and the one it lies in, `at`, gets the cursor.
+    pub fn go_out(&mut self, at: usize) {
+        (self.cursor, self.on, self.reveal) = (at, self.id_at(at), true);
+    }
+
+    /// The view stays where it is although rows come or go above the cursor, until that is moved.
+    pub fn stay(&mut self) {
+        self.touched = tick();
+        self.still = Some(self.touched);
     }
 
     /// Moves the cursor by key.

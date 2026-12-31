@@ -11,9 +11,6 @@ use crate::settings::{OPTIONS, Preview, Settings, Start, Values};
 /// Options that do nothing yet: each comes back with what it does.
 const NOT_YET: &[&str] = &["git", "keys"];
 
-/// Choices of the others that do nothing yet.
-const NOT_YET_CHOICES: &[(&str, &str)] = &[("view", "tree")];
-
 #[cfg(test)]
 mod tests;
 
@@ -30,10 +27,7 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
             move |on| Msg::Set(at, if on { "on" } else { "off" }.to_owned()),
         ),
         Values::Choice(choices) => {
-            let (words, said): (Vec<_>, Vec<_>) = choices
-                .into_iter()
-                .filter(|(word, _)| !NOT_YET_CHOICES.contains(&(option.name, *word)))
-                .unzip();
+            let (words, said): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
             let get = words.clone();
             Setting::choice(
                 option.title,

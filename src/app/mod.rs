@@ -39,11 +39,12 @@ mod start;
 mod status;
 mod taken;
 mod thumbs;
+mod tree;
 mod views;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -64,7 +65,7 @@ use qxtui::{Point, Size};
 use crate::desktop::{self, bookmarks, drives, network, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types, ViewerEvent};
-use crate::read::{Category, Entry, Folder, Look, Shown, Sort, State, Within};
+use crate::read::{Category, Entry, Folder, Look, Shown, Sort, State, Unfolded, Within};
 use crate::settings::{self, FolderView, Folders, Settings, Tabs, View as ViewKind};
 use crate::usage::{UsageEvent, UsageView};
 use before::Before;
@@ -112,6 +113,8 @@ struct Panes {
 
 struct Tab {
     folder: Folder,
+    /// What is unfolded in the folder's rows while they show as a tree.
+    tree: Unfolded,
     listing: Listing,
     /// How this folder is looked at.
     view: FolderView,
@@ -510,8 +513,10 @@ impl Files {
     fn tab_on(&self, ui: &Ui<Self>, path: PathBuf) -> Tab {
         let (view, look) = self.look_at(&path, Look::default());
         let shelf = self.new_shelf(&path);
+        let sender = ui.sender();
         Tab {
             shelf,
+            tree: Unfolded::new(move |shown| sender.post(Msg::Walked(shown))),
             laid: None,
             view,
             by_itself: None,
@@ -557,17 +562,19 @@ impl Files {
         if at == self.current {
             self.leave();
         }
-        let tab = &mut self.tabs[at];
-        (tab.view, tab.by_itself) = (view, None);
-        let mut listing = Listing::new(look.clone());
-        // going up leaves the cursor on the folder that was left
-        if let Ok(below) = tab.folder.path().strip_prefix(&path)
-            && let Some(first) = below.iter().next()
-        {
-            listing.seek(vec![first.to_owned()]);
-        }
         let shelf = self.new_shelf(&path);
         let tab = &mut self.tabs[at];
+        (tab.view, tab.by_itself) = (view, None);
+        tab.tree.end(&tab.folder);
+        let mut listing = Listing::new(look.clone());
+        // going up leaves the cursor on the folder that was left, or on the one it is in
+        if let Ok(below) = tab.folder.path().strip_prefix(&path) {
+            let way = match tab.view.view {
+                ViewKind::Tree => tab.tree.way(&path, below),
+                _ => below.iter().next().map(OsStr::to_owned),
+            };
+            listing.seek(way.into_iter().collect());
+        }
         (tab.folder, tab.listing, tab.shelf) = (Files::read(ui, path, &look), listing, shelf);
         // the bar goes with the results, but takes no more keys
         if tab.find.take().is_some() && ui.focused() == Some(self.bar.field.raw()) {
@@ -752,7 +759,7 @@ impl Files {
         match (&tab.find, &tab.shelf) {
             (Some(_), _) => self.show_results(),
             (None, Some(_)) => self.show_shelf(),
-            (None, None) => tab.folder.set_look(look),
+            (None, None) => tab.set_look(look),
         }
     }
 
@@ -768,7 +775,7 @@ impl Files {
         }
         let tab = &mut self.tabs[self.current];
         (tab.view.sort, tab.view.descending) = (look.sort, look.descending);
-        tab.folder.set_look(look);
+        tab.set_look(look);
         self.remember();
     }
 
@@ -830,7 +837,7 @@ impl Files {
                 tab.listing.look = found;
                 tab.listing.update(find.shown(&tab.listing.look));
             }
-            tab.folder.set_look(look);
+            tab.set_look(look);
         });
     }
 
@@ -906,7 +913,7 @@ impl Files {
 
     /// F5: the folder is read once more, and a search is made again.
     fn read_again(&mut self, ui: &Ui<Self>) {
-        self.tabs[self.current].folder.refresh();
+        self.tabs[self.current].refresh();
         self.find_changed(ui, &[]);
     }
 
@@ -918,7 +925,7 @@ impl Files {
             let tab = &mut app.tabs[at];
             tab.folder_listing().look.hidden = hidden;
             let look = tab.folder_listing().look.clone();
-            tab.folder.set_look(look);
+            tab.set_look(look);
         });
         self.settings.hidden = self.hidden;
         self.save();
@@ -1050,6 +1057,7 @@ impl Files {
             (ViewKind::Grid, "Grid", "Ctrl+2"),
             (ViewKind::Columns, "Columns", ""),
             (ViewKind::Gallery, "Gallery", ""),
+            (ViewKind::Tree, "Tree", ""),
         ];
         let items = views.map(|(view, said, key)| {
             let mut item = MenuItem::new(said, Msg::ShowAs(view));
@@ -1480,6 +1488,7 @@ impl Files {
         let grid = self.is_grid();
         let aside =
             matches!(self.tab().view.view, ViewKind::Grid | ViewKind::Gallery | ViewKind::Compact);
+        let tree = self.tab().is_tree() && self.tab().find.is_none();
         if key.key == Key::F3 {
             self.toggle_two(ui);
             return true;
@@ -1545,6 +1554,8 @@ impl Files {
                 Key::Down => self.step_line(true, key.shift),
                 Key::Left if aside => self.step_aside(false, key.shift),
                 Key::Right if aside => self.step_aside(true, key.shift),
+                Key::Left if tree => self.step_through(false, key.shift),
+                Key::Right if tree => self.step_through(true, key.shift),
                 Key::Home => self.moving().step(isize::MIN, key.shift),
                 Key::End => self.moving().step(isize::MAX, key.shift),
                 Key::Backspace if self.settings.backspace == settings::Backspace::Back => {
@@ -1673,7 +1684,7 @@ impl App for Files {
                         if tab.shelf.is_some() {
                             app.load_shelf(ui, at);
                         } else {
-                            tab.folder_listing().update(shown);
+                            tab.update(shown);
                             app.suit(at);
                         }
                     }
@@ -1684,6 +1695,7 @@ impl App for Files {
                 let mut shown = Some(shown);
                 self.each_half(|app, at| {
                     app.tabs[at].walk.iter_mut().for_each(|held| held.take(&mut shown));
+                    app.unfolded(ui, at, &mut shown);
                 });
             }
             Msg::Enter => self.enter(ui),

@@ -244,13 +244,20 @@ impl Unfolded {
             old: std::mem::take(&mut self.branches),
             unfolded: self,
             look,
-            rows: Vec::with_capacity(root.rows.len()),
+            rows: Vec::new(),
             sections: Vec::new(),
             branches: Branches::default(),
             left_out: 0,
             settled: root.settled,
         };
-        growth.add(0, &root.path, &root, 0);
+        match growth.unfolded.open.contains_key(&*root.path) {
+            true => growth.add(0, &root.path, &root, 0),
+            // the rows of a hundred thousand stand as they are where none of them is unfolded
+            false => {
+                let all = Span { of: 0, own: 0, at: 0, len: root.rows.len() };
+                growth.unfolded.spans.push(all);
+            }
+        }
         let Growth { rows, sections, mut branches, left_out, settled, .. } = growth;
 
         let kept = self.kept(&root.path);
@@ -370,6 +377,7 @@ impl Growth<'_> {
             Some(parts) => GRAFTED + parts[own as usize / PART] * PART as u32 + own % PART as u32,
         };
         let names = self.unfolded.open.get(path).cloned();
+        self.rows.reserve(shown.rows.len());
         let mut sections = shown.sections.iter().peekable();
         let mut section = None;
         for (row, &own) in shown.rows.iter().enumerate() {

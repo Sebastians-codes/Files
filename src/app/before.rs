@@ -194,7 +194,8 @@ impl Files {
 
     /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
     pub fn moving(&mut self) -> &mut Listing {
-        let waits = !matches!(self.tab().view.view, ViewKind::Details | ViewKind::Compact);
+        let view = self.tab().view.view;
+        let waits = !matches!(view, ViewKind::Details | ViewKind::Compact | ViewKind::Tree);
         if waits && self.before.is_none() {
             self.leave();
             if let Some(before) = &mut self.before {
@@ -317,6 +318,7 @@ impl Files {
         let room = self.room(ui, right, kept);
         self.look_at_side(right);
         (self.tab_mut().width, self.tab_mut().height) = (room.w, room.h);
+        self.tab_mut().fit_tree();
         let (mode, spacing) = (self.tab().mode(), self.spacing_of(self.tab()));
         let flow = views::flow(self.listing(), mode, spacing, room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
@@ -340,7 +342,7 @@ impl Files {
         self.walk(ui, mode);
         // the rows of a search are not the folder's
         if self.tab().find.is_none() {
-            self.tab().folder.in_view(shown.clone());
+            self.tab_mut().in_view(shown.clone());
         }
         if let Some(size) = mode.tiles() {
             views::want(self, size, ui.cell_pixels(), shown.clone(), wanted);
