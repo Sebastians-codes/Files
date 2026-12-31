@@ -9,6 +9,7 @@ use std::time::SystemTime;
 use qxtui::Point;
 use qxtui::core::{ContextMenu, Id, MenuItem, Ui, WidgetId};
 
+use super::card::Card;
 use super::jobs::shown;
 use super::{Files, Msg, Spot, format};
 use crate::ops::{self, Op, Step};
@@ -90,9 +91,13 @@ pub struct Counts {
 
 /// A tab's disk use view: its own, so that each tab keeps its place in it.
 pub struct Usage {
-    view: Id<UsageView>,
+    pub(super) view: Id<UsageView>,
     count: u64,
     shown: Shown,
+    /// The card of the piece that is rested on.
+    pub(super) card: Option<Id<Card>>,
+    /// What the card was last opened for, until the graph rests on nothing.
+    pub(super) carded: Option<PathBuf>,
 }
 
 #[cfg(test)]
@@ -110,6 +115,14 @@ impl Counts {
 impl Usage {
     pub(super) fn view(&self) -> Id<UsageView> {
         self.view
+    }
+}
+
+impl Usage {
+    pub(super) fn close_card(&mut self, ui: &mut Ui<Files>) {
+        if let Some(card) = self.card.take() {
+            ui.close(card);
+        }
     }
 }
 
@@ -200,7 +213,8 @@ impl Files {
             (style.grow, style.basis) = (1.0, Some(0.0));
         }
         ui.on(view, move |event| Some(Msg::Disk(view, event.clone())));
-        self.tabs[self.current].usage = Some(Usage { view, count, shown });
+        self.tabs[self.current].usage =
+            Some(Usage { view, count, shown, card: None, carded: None });
         self.forget_counts();
     }
 
@@ -282,11 +296,26 @@ impl Files {
     }
 
     pub(super) fn drop_usage(&mut self, ui: &mut Ui<Self>, at: usize) {
-        if let Some(usage) = self.tabs[at].usage.take()
-            && !self.keeps(usage.view)
-        {
-            ui.remove(usage.view);
+        if let Some(mut usage) = self.tabs[at].usage.take() {
+            usage.close_card(ui);
+            if !self.keeps(usage.view) {
+                ui.remove(usage.view);
+            }
         }
+    }
+
+    /// The disk use of whichever half of whichever tab has `view`.
+    pub(super) fn usage_of(&mut self, view: Id<UsageView>) -> Option<&mut Usage> {
+        self.usages().find(|usage| usage.view == view)
+    }
+
+    /// The disk use of every half of every tab.
+    pub(super) fn usages(&mut self) -> impl Iterator<Item = &mut Usage> {
+        let halves = self.tabs.iter_mut().flat_map(|tab| {
+            let other = tab.other.as_deref_mut().and_then(|other| other.usage.as_mut());
+            [tab.usage.as_mut(), other]
+        });
+        halves.flatten()
     }
 
     /// Has the current tab's view show, or the folder's pane where it has none, and the keys go
@@ -349,6 +378,12 @@ impl Files {
 
     /// What was done in the view of one of the tabs.
     pub(super) fn disk_event(&mut self, ui: &mut Ui<Self>, view: Id<UsageView>, event: UsageEvent) {
+        // the pointer rests on the half not in use as well, which the rest here never hears of
+        if let UsageEvent::Rested(rested) = event {
+            let Some(usage) = self.usage_of(view) else { return };
+            let rested = rested.and_then(|rested| Some((usage.shown.path(&rested.keys)?, *rested)));
+            return self.show_card(ui, view, rested);
+        }
         let found = self.tabs.iter().position(|t| t.usage.as_ref().is_some_and(|u| u.view == view));
         let Some(at) = found else { return };
         let Some(shown) = self.tabs[at].usage.as_ref().map(|u| u.shown.clone()) else { return };
@@ -378,6 +413,7 @@ impl Files {
                 }
             }
             UsageEvent::Chosen => self.disk_chose(ui),
+            UsageEvent::Rested(_) => {}
         }
     }
 

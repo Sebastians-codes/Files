@@ -26,6 +26,11 @@ use super::middle::{self, around, fitted};
 use super::paint::{Dial, Slice};
 use super::treemap::squarify;
 
+mod rest;
+
+pub use rest::Rested;
+use rest::{By, Rest};
+
 /// What was done in the view, with pieces named by the keys on the way from the root.
 #[derive(Clone, Debug, PartialEq)]
 pub enum UsageEvent {
@@ -39,6 +44,8 @@ pub enum UsageEvent {
     Levels(Point),
     /// Another look, or another number of levels: to be remembered.
     Chosen,
+    /// A dot of the graph has been rested on for a moment, or no longer is.
+    Rested(Option<Box<Rested>>),
 }
 
 /// Where the view's pieces come from: the folder that the keys lead to from the root, with
@@ -131,6 +138,7 @@ pub struct UsageView {
     places: Places,
     look: Look,
     graph: Graph,
+    rest: Rest,
     /// Where the pointer is while on the choice between the two.
     over_switch: Option<(i32, i32)>,
     /// Whether pictures can be drawn, and so there is a choice.
@@ -233,6 +241,7 @@ impl UsageView {
             places,
             look,
             graph,
+            rest: Rest::default(),
             over_switch: None,
             pictures,
             rings,
@@ -1058,6 +1067,8 @@ impl UsageView {
         match event.kind {
             MouseKind::Motion if self.graph.drag(cx, at) => {}
             MouseKind::Motion => {
+                self.rest.by = By::Pointer;
+                cx.ui.repaint();
                 if under != self.pointed || self.over_switch.take().is_some() {
                     self.pointed = under;
                     cx.ui.repaint();
@@ -1391,6 +1402,7 @@ impl<A: App> Widget<A> for UsageView {
             let pointed = self.under().and_then(|path| self.graph.dot_of(&path));
             self.graph.prepare(&mut cx.ui, pointed);
         }
+        self.watch_rest(cx);
         if !rings || chart.w <= 0 || chart.h <= 0 {
             self.rings = None;
             return;
@@ -1738,6 +1750,8 @@ impl<A: App> Widget<A> for UsageView {
     }
 
     fn key(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: &KeyEvent) -> bool {
+        // whatever it is for, what the card was of is left
+        self.let_go(cx);
         // those are the app's
         if key.ctrl || key.alt {
             return false;
@@ -1796,10 +1810,14 @@ impl<A: App> Widget<A> for UsageView {
             cx.ui.emit(event);
         }
         (self.pointed, self.follow) = (None, true);
+        self.rest.by = By::Keys;
         true
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
+        if event.kind != MouseKind::Motion {
+            self.let_go(cx);
+        }
         if self.look == Look::Graph && self.graph_mouse(cx, event) {
             return true;
         }
@@ -1893,6 +1911,12 @@ impl<A: App> Widget<A> for UsageView {
         true
     }
 
+    fn tick(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, _cycle: i64) {
+        if key == rest::DUE {
+            self.rest_due(cx);
+        }
+    }
+
     fn animate(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, value: f32) {
         if key == WAIT {
             if value >= 1.0 {
@@ -1905,6 +1929,10 @@ impl<A: App> Widget<A> for UsageView {
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, UsageEvent>, _to: qxtui::core::WidgetId) {
+        if self.rest.by == By::Pointer {
+            self.rest.by = By::Nothing;
+            self.drop_rest(cx);
+        }
         if self.pointed.take().is_some() | self.over_switch.take().is_some() {
             cx.ui.repaint();
         }

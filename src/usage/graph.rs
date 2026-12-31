@@ -1335,6 +1335,30 @@ impl Graph {
         press.dot.filter(|_| !press.moved)
     }
 
+    /// The cells of the chart that a dot covers, its lit ring with it.
+    pub(super) fn cells(&self, dot: u32) -> Option<Rect> {
+        let camera = self.camera?;
+        let [x, y] = camera.units_of(self.bodies.get(dot as usize)?.at);
+        let reach = self.size(dot).at(camera.zoom) + 1.5;
+        if self.column <= 0.0 || self.row <= 0.0 {
+            return None;
+        }
+        let [left, right] = [x - reach, x + reach].map(|x| x / self.column);
+        let [top, bottom] = [y - reach, y + reach].map(|y| y / self.row);
+        let (left, top) = (left.floor() as i32, top.floor() as i32);
+        Some(Rect::new(left, top, right.ceil() as i32 - left, bottom.ceil() as i32 - top))
+    }
+
+    /// The cells of the chart that the frame of the name of `dot` touches, where one is painted.
+    pub(super) fn frame_cells(&self, dot: u32) -> Option<Rect> {
+        let &(_, low, high) = self.frames.iter().find(|&&(framed, ..)| framed == dot)?;
+        let (left, top) = (low[0] / self.column, low[1] / self.row);
+        let (left, top) = (left.floor() as i32, top.floor() as i32);
+        let right = (high[0] / self.column).ceil() as i32;
+        let bottom = (high[1] / self.row).ceil() as i32;
+        Some(Rect::new(left, top, right - left, bottom - top))
+    }
+
     /// How high a row of the chart was when last painted, in units.
     pub(super) fn row(&self) -> f32 {
         self.row

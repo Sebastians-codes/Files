@@ -6,6 +6,7 @@ mod band;
 mod before;
 #[cfg(test)]
 mod blinks;
+mod card;
 mod carry;
 mod commands;
 mod disk;
@@ -1459,6 +1460,13 @@ impl Files {
         self.settle(ui);
         self.fit_halves(ui);
         self.sync_usage(ui);
+        // a card stays with the graph it is of
+        for (at, tab) in self.tabs.iter_mut().enumerate() {
+            if at != self.current {
+                let other = tab.other.as_deref_mut().and_then(|other| other.usage.as_mut());
+                [tab.usage.as_mut(), other].into_iter().flatten().for_each(|u| u.close_card(ui));
+            }
+        }
         // a tab of one side may follow one of the other
         let other = self.panes.folder[usize::from(!self.sides().right)];
         if ui.focused() == Some(other.raw()) {
@@ -1874,6 +1882,8 @@ impl App for Files {
         {
             return true;
         }
+        // the half not in use hears no key, and its card must not lie over what one brings up
+        self.let_go_cards(ui);
         // a window made small folds the preview away, and what is not to be seen keeps no keys
         let side = ui.rect(self.panes.side);
         if ui.focused() == Some(self.panes.side.into()) && (side.w <= 0 || side.h <= 0) {
@@ -4436,6 +4446,183 @@ pub(super) mod tests {
 
     fn screen(ui: &Ui<Files>) -> String {
         (0..30).map(|y| ui.screen().row_text(y) + "\n").collect()
+    }
+
+    #[test]
+    fn a_dot_the_keys_rest_on_gets_a_card_which_the_next_key_takes_away() {
+        let (mut ui, mut app, _) = counted("disk_card");
+        let card = |app: &Files| app.tab().usage.as_ref().and_then(|usage| usage.card);
+        // tiles, then the graph, where the folder is the first and largest; the key is there
+        // before the graph was ever painted, and no dot has a place yet
+        press(&mut ui, &mut app, 't', false);
+        key(&mut ui, &mut app, Key::Home);
+        assert!(card(&app).is_none(), "{}", screen(&ui));
+        // one wait and no other key: a graph at rest is not looked over again
+        frames(&mut ui, &mut app);
+        std::thread::sleep(Duration::from_millis(450));
+        frames(&mut ui, &mut app);
+        assert!(card(&app).is_some(), "{}", screen(&ui));
+        settle(&mut ui, &mut app);
+        let said = screen(&ui);
+        for words in ["315 kB", "big", "303 kB", "%", "Today"] {
+            assert!(said.contains(words), "{words}: {said}");
+        }
+        let at = app.tab().usage.as_ref().and_then(|usage| usage.card);
+        let dot = at.and_then(|card| ui.get_mut(card)).map(|card| card.dot()).unwrap();
+        press(&mut ui, &mut app, '0', false);
+        frames(&mut ui, &mut app);
+        assert!(card(&app).is_none());
+        assert!(!screen(&ui).contains("Today"), "{}", screen(&ui));
+
+        let point = |ui: &mut Ui<Files>, app: &mut Files, x, y| {
+            let (kind, button, px, py) = (MouseKind::Motion, 0, -1, -1);
+            let (shift, ctrl, alt) = (false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(app, &event);
+            frames(ui, app);
+        };
+        point(&mut ui, &mut app, dot.x + dot.w / 2, dot.y + dot.h / 2);
+        until(&mut ui, &mut app, |app| card(app).is_some());
+        point(&mut ui, &mut app, 0, 29);
+        assert!(card(&app).is_none());
+    }
+
+    fn card_of(app: &Files) -> Option<Id<card::Card>> {
+        app.tab().usage.as_ref().and_then(|usage| usage.card)
+    }
+
+    /// The graph with the keys on its largest folder and the wait over.
+    fn rest_keys(ui: &mut Ui<Files>, app: &mut Files) {
+        // the look chosen last is the one a graph opens in
+        if crate::settings::Choice::word(app.settings.disk_look) != "graph" {
+            press(ui, app, 't', false);
+        }
+        key(ui, app, Key::Home);
+        frames(ui, app);
+        std::thread::sleep(Duration::from_millis(450));
+        frames(ui, app);
+    }
+
+    #[test]
+    fn pointing_at_a_names_frame_brings_the_card_which_covers_neither_it_nor_the_dot() {
+        let (mut ui, mut app, home) = two_halves("disk_card_frame");
+        ui.resize(200, 30);
+        std::fs::write(home.join("box/big"), vec![1; 300_000]).unwrap();
+        app.update(&mut ui, Msg::ShowUsage(home));
+        until(&mut ui, &mut app, |app| app.viewing.is_some());
+        settle(&mut ui, &mut app);
+        rest_keys(&mut ui, &mut app);
+        let id = card_of(&app).unwrap();
+        let screen = qxtui::Rect::new(0, 0, 200, 30);
+        let card = ui.get_mut(id).unwrap();
+        let (dot, (frame, shown)) = (card.dot(), card.frame_and_box(screen));
+        assert!(!frame.is_empty());
+        assert!(shown.intersect(frame).is_empty() && shown.intersect(dot).is_empty());
+
+        app.let_go_cards(&mut ui);
+        frames(&mut ui, &mut app);
+        assert!(card_of(&app).is_none());
+        let event = MouseEvent {
+            x: frame.x + frame.w / 2,
+            y: frame.y + frame.h / 2,
+            button: 0,
+            kind: MouseKind::Motion,
+            px: -1,
+            py: -1,
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        ui.dispatch_mouse(&mut app, &event);
+        frames(&mut ui, &mut app);
+        until(&mut ui, &mut app, |app| card_of(app).is_some());
+        let card = ui.get_mut(card_of(&app).unwrap()).unwrap();
+        assert_eq!(card.dot(), dot);
+    }
+
+    #[test]
+    fn the_pointer_brings_a_card_in_the_half_not_in_use_and_there_is_one_at_a_time() {
+        let (mut ui, mut app, home) = two_halves("disk_card_halves");
+        // room for a graph in each half
+        ui.resize(200, 30);
+        std::fs::write(home.join("box/big"), vec![1; 300_000]).unwrap();
+        app.update(&mut ui, Msg::ShowUsage(home.clone()));
+        until(&mut ui, &mut app, |app| app.viewing.is_some());
+        settle(&mut ui, &mut app);
+        let view = app.viewing.unwrap();
+        rest_keys(&mut ui, &mut app);
+        let id = card_of(&app).unwrap();
+        let dot = ui.get_mut(id).unwrap().dot();
+        // over to the other half, which takes the keys and their card with it
+        key(&mut ui, &mut app, Key::Tab);
+        assert_ne!(app.viewing, Some(view));
+        assert!(app.usage_of(view).unwrap().card.is_none());
+        let event = MouseEvent {
+            x: dot.x + dot.w / 2,
+            y: dot.y + dot.h / 2,
+            button: 0,
+            kind: MouseKind::Motion,
+            px: -1,
+            py: -1,
+            shift: false,
+            ctrl: false,
+            alt: false,
+        };
+        ui.dispatch_mouse(&mut app, &event);
+        frames(&mut ui, &mut app);
+        until(&mut ui, &mut app, |app| other(app).usage.as_ref().is_some_and(|u| u.card.is_some()));
+        assert!(app.viewing.is_none(), "the half in use stays the list");
+
+        // a graph in this half too: its keys' card gives way to the one the pointer brings
+        ui.dispatch_mouse(&mut app, &MouseEvent { x: 0, y: 29, ..event });
+        app.update(&mut ui, Msg::ShowUsage(home));
+        until(&mut ui, &mut app, |app| app.viewing.is_some());
+        settle(&mut ui, &mut app);
+        rest_keys(&mut ui, &mut app);
+        assert!(card_of(&app).is_some());
+        ui.dispatch_mouse(&mut app, &event);
+        until(&mut ui, &mut app, |app| other(app).usage.as_ref().is_some_and(|u| u.card.is_some()));
+        assert!(card_of(&app).is_none());
+
+        // that half hears no key, yet what one brings up is not to be covered
+        press(&mut ui, &mut app, 'f', true);
+        frames(&mut ui, &mut app);
+        assert!(app.usages().all(|usage| usage.card.is_none()));
+    }
+
+    #[test]
+    fn a_card_whose_sizes_change_stays_the_same_card() {
+        let (mut ui, mut app, _) = counted("disk_card_grows");
+        rest_keys(&mut ui, &mut app);
+        let id = card_of(&app).unwrap();
+        let card = ui.get_mut(id).unwrap();
+        let (mut rested, path) = (card.rested.clone(), card.path.clone());
+        rested.size = "9 TB".into();
+        rested.inside = vec![("new.bin".into(), "9 TB".into())];
+        let view = app.viewing.unwrap();
+        app.show_card(&mut ui, view, Some((path, rested)));
+        settle(&mut ui, &mut app);
+        assert_eq!(card_of(&app), Some(id));
+        assert!(screen(&ui).contains("new.bin"), "{}", screen(&ui));
+    }
+
+    #[test]
+    fn a_dot_with_no_place_when_the_wait_ends_gets_its_card_later() {
+        let (mut ui, mut app, _) = counted("disk_card_later");
+        press(&mut ui, &mut app, 't', false);
+        key(&mut ui, &mut app, Key::Home);
+        frames(&mut ui, &mut app);
+        // too small for the chart to have any cells
+        ui.resize(8, 4);
+        frames(&mut ui, &mut app);
+        std::thread::sleep(Duration::from_millis(450));
+        frames(&mut ui, &mut app);
+        assert!(card_of(&app).is_none());
+        ui.resize(100, 30);
+        frames(&mut ui, &mut app);
+        std::thread::sleep(Duration::from_millis(450));
+        frames(&mut ui, &mut app);
+        assert!(card_of(&app).is_some(), "{}", screen(&ui));
     }
 
     pub(super) fn right_click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
