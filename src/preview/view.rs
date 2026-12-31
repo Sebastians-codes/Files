@@ -398,6 +398,22 @@ impl Preview {
         self.look(cx);
     }
 
+    /// Says what is known of a file that isn't there to be read, a member of an archive: its
+    /// sign, `facts` and `words`. Nothing at its path is opened.
+    pub fn listed<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, PreviewEvent>,
+        facts: Facts,
+        words: &'static str,
+    ) where
+        A::Msg: Send,
+    {
+        self.clear(cx);
+        self.path = Some(facts.path.clone());
+        self.facts = Some(facts);
+        self.set_content(cx, Content::Words(words.to_owned()));
+    }
+
     /// For a file that was written since it was shown. What is on the screen stays until the new
     /// content is there, a text where it was scrolled to, and a video that only got longer plays
     /// on. It may be called at every write: a look under way is never cut short by the next.
