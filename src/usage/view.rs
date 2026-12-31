@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc as Shared, Mutex, PoisonError};
+use std::time::Duration;
 use std::time::Instant;
 
+use qxtui::anim::Transition;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Picture, View, Widget, WidgetId};
 use qxtui::render::{Anchor, TextStyle, width};
@@ -36,7 +39,20 @@ pub enum UsageEvent {
 
 /// Where the view's pieces come from: the folder that the keys lead to from the root, with
 /// what is below it as deep as the rings go. None where it is no longer there.
-pub type Source = Box<dyn Fn(&[u64], Cut) -> Option<Piece>>;
+pub type Source = Shared<dyn Fn(&[u64], Cut) -> Option<Piece> + Send + Sync>;
+
+/// With more files than this the graph is cut and placed beside the window, which goes on.
+const BIG: u64 = 30_000;
+/// The key of the look at whether that is done.
+const WAIT: u32 = 100;
+/// While the files are counted, how long a graph of a great many stays before the next.
+const AGAIN: Duration = Duration::from_secs(4);
+
+/// A graph being made: of which folder, and where it will be.
+struct Job {
+    way: Vec<u64>,
+    done: Shared<Mutex<Option<(Piece, Graph)>>>,
+}
 
 /// How the folder in the middle is pictured.
 #[derive(Clone, Copy, Default, PartialEq, Eq)]
@@ -60,6 +76,13 @@ impl Look {
 
 pub struct UsageView {
     source: Source,
+    /// The folder whose pieces are all in the middle, made beside the window.
+    full: Option<Vec<u64>>,
+    job: Option<Job>,
+    /// There is news since the job's source was asked, and when that was.
+    stale: bool,
+    asked: Option<Instant>,
+    waiting: bool,
     /// The way from the root to the folder in the middle: each step's key and name.
     way: Vec<(u64, String)>,
     root: String,
@@ -163,6 +186,11 @@ impl UsageView {
         let large = Default::default();
         Self {
             source,
+            full: None,
+            job: None,
+            stale: false,
+            asked: None,
+            waiting: false,
             way,
             root,
             middle,
@@ -243,7 +271,7 @@ impl UsageView {
         }
         let mut tree = tree;
         number(&mut tree);
-        Self::new(Box::new(move |keys, _| {
+        Self::new(std::sync::Arc::new(move |keys: &[u64], _: Cut| {
             let path: Vec<u32> = keys.iter().map(|&k| k as u32).collect();
             tree.get(&path).cloned()
         }))
@@ -258,6 +286,10 @@ impl UsageView {
         }
         self.told = Some(Instant::now());
         self.left = left;
+        self.stale = true;
+        if self.look == Look::Graph && self.big() && self.full == Some(self.way()) {
+            return;
+        }
         loop {
             let keys = self.keys(&[]);
             match self.fetch(&keys) {
@@ -298,6 +330,7 @@ impl UsageView {
     }
 
     fn show(&mut self, middle: Piece, chosen: Option<Vec<u32>>) {
+        self.full = None;
         self.arcs = lay(&middle);
         self.middle = middle;
         self.version += 1;
@@ -523,8 +556,83 @@ impl UsageView {
 
     /// The folder `keys` lead to, cut as the look wants it.
     fn fetch(&self, keys: &[u64]) -> Option<Piece> {
-        let cut = if self.look == Look::Graph { Cut::Web } else { Cut::Rings };
-        (self.source)(keys, cut)
+        let rings = (self.source)(keys, Cut::Rings)?;
+        // all of a great many is for the job to fetch
+        if self.look != Look::Graph || rings.files > BIG {
+            return Some(rings);
+        }
+        (self.source)(keys, Cut::Web)
+    }
+
+    /// Whether the graph of the folder in the middle is one for a job.
+    fn big(&self) -> bool {
+        self.middle.files > BIG
+    }
+
+    /// Whether the graph's dots are those of the folder in the middle.
+    fn placed(&self) -> bool {
+        !self.big() || self.full.as_ref() == Some(&self.way())
+    }
+
+    /// Takes the job's graph when it is done, and starts one where there is need. True while
+    /// there is something to wait for.
+    fn work(&mut self) -> bool {
+        if let Some(job) = self.job.take() {
+            let done = job.done.lock().unwrap_or_else(PoisonError::into_inner).take();
+            match done {
+                Some((middle, graph)) if job.way == self.way() => self.install(middle, graph),
+                Some(_) => {}
+                None if Shared::strong_count(&job.done) > 1 => {
+                    self.job = Some(job);
+                    return true;
+                }
+                // the folder has gone
+                None => return false,
+            }
+        }
+        if !self.big() {
+            return false;
+        }
+        let way = self.way();
+        let placed = self.full.as_ref() == Some(&way);
+        let due = self.left == 0 || self.asked.is_none_or(|at| at.elapsed() > AGAIN);
+        if placed && !(self.stale && due) {
+            return self.stale;
+        }
+        // the chart's size is known once it was painted
+        let Some(mut graph) = self.graph.afresh() else { return true };
+        let done = Shared::new(Mutex::new(None));
+        let (source, slot, keys) = (Shared::clone(&self.source), Shared::clone(&done), way.clone());
+        let chart = self.places.chart;
+        let cells = (chart.w.max(0) * chart.h.max(0)) as usize;
+        std::thread::spawn(move || {
+            let Some(middle) = source(&keys, Cut::Web) else { return };
+            graph.sync(&middle, &keys, 0, cells);
+            graph.settle();
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((middle, graph));
+        });
+        self.job = Some(Job { way, done });
+        (self.stale, self.asked) = (false, Some(Instant::now()));
+        true
+    }
+
+    /// Puts a job's graph and its pieces in place of what shows, what is chosen staying so.
+    fn install(&mut self, middle: Piece, mut graph: Graph) {
+        let way = self.way();
+        let chosen = self.chosen.as_ref().map(|path| {
+            if path[..] == [MORE] { None } else { Some(self.keys(path)) }
+        });
+        graph.take_look(&self.graph);
+        let chosen = match chosen {
+            Some(Some(keys)) => Some(find(&middle, &keys[way.len()..])),
+            Some(None) => Some(vec![MORE]),
+            None => None,
+        };
+        let follow = self.follow;
+        self.show(middle, chosen.filter(|path| !path.is_empty()));
+        self.follow = follow;
+        graph.of(self.version);
+        (self.graph, self.full) = (graph, Some(way));
     }
 
     /// The look that shows: rings give way to tiles where there are no pictures.
@@ -559,6 +667,10 @@ impl UsageView {
 
     /// Cuts the graph's dots anew where need be.
     fn sync_graph(&mut self) {
+        if !self.placed() {
+            self.graph.clear();
+            return;
+        }
         let way = self.way();
         let chart = self.places.chart;
         let cells = (chart.w.max(0) * chart.h.max(0)) as usize;
@@ -1134,6 +1246,13 @@ impl<A: App> Widget<A> for UsageView {
         let chart = self.places.chart;
         if web {
             self.sync_graph();
+            if self.work() && !std::mem::replace(&mut self.waiting, true) {
+                let along = Transition {
+                    duration: Duration::from_millis(100),
+                    ..Transition::default()
+                };
+                cx.ui.animate(WAIT, 0.0, 1.0, along);
+            }
             let pointed = self.under().and_then(|path| self.graph.dot_of(&path));
             self.graph.prepare(&mut cx.ui, pointed);
         }
@@ -1184,6 +1303,7 @@ impl<A: App> Widget<A> for UsageView {
         // braille takes another cut of the graph, which only a paint knows of
         if self.look == Look::Graph {
             self.graph.set_coarse(!canvas.has_shapes());
+            self.graph.measure(canvas, self.places.chart);
             self.sync_graph();
         }
         let theme = canvas.theme();
@@ -1233,6 +1353,11 @@ impl<A: App> Widget<A> for UsageView {
             let inks = self.inks(canvas.theme());
             let lit = self.graph.dot_of(&lit);
             self.graph.paint(canvas, chart, &inks, lit);
+            if !self.placed() {
+                let word = format!("placing {}…", files_text(self.middle.files));
+                let x = chart.x + (chart.w - word.chars().count() as i32) / 2;
+                canvas.text(x, chart.y + chart.h / 2, &word, plain(dim));
+            }
         }
         match &self.rings {
             _ if web => {}
@@ -1595,7 +1720,14 @@ impl<A: App> Widget<A> for UsageView {
         true
     }
 
-    fn animate(&mut self, _cx: &mut Cx<'_, A, UsageEvent>, key: u32, value: f32) {
+    fn animate(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, value: f32) {
+        if key == WAIT {
+            if value >= 1.0 {
+                self.waiting = false;
+                cx.ui.repaint();
+            }
+            return;
+        }
         self.graph.animate(key, value);
     }
 
@@ -1609,6 +1741,7 @@ impl<A: App> Widget<A> for UsageView {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::Ordering;
 
     struct Nothing;
 
@@ -1677,7 +1810,7 @@ mod tests {
         let mut tree = tree;
         number(&mut tree, &mut 1);
         let held = tree.clone();
-        let source = Box::new(move |keys: &[u64], _| {
+        let source = std::sync::Arc::new(move |keys: &[u64], _: Cut| {
             let mut piece = &held;
             for &key in keys {
                 piece = piece.below.iter().find(|p| p.key == key)?;
@@ -1715,17 +1848,17 @@ mod tests {
 
     #[test]
     fn a_folder_that_is_gone_gives_way_to_the_one_above_it() {
-        let there = std::rc::Rc::new(std::cell::Cell::new(true));
+        let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let source = there.clone();
-        let mut view = UsageView::new(Box::new(move |keys, _| {
+        let mut view = UsageView::new(std::sync::Arc::new(move |keys: &[u64], _: Cut| {
             let inner = Piece::folder("in", vec![Piece::file("a", 1)]);
             match keys.len() {
                 0 => Some(Piece::folder("r", vec![inner])),
-                _ => source.get().then_some(inner),
+                _ => source.load(Ordering::Relaxed).then_some(inner),
             }
         }));
         view.enter(&[0]);
-        there.set(false);
+        there.store(false, Ordering::Relaxed);
         view.refresh(0);
         assert_eq!((view.middle.name.as_str(), view.way.len()), ("r", 0));
     }
@@ -1776,7 +1909,7 @@ mod tests {
 
     /// Ten pieces with a row and `tiny` smaller ones behind the fold.
     fn long(tiny: u32) -> UsageView {
-        UsageView::new(Box::new(move |_, _| {
+        UsageView::new(std::sync::Arc::new(move |_: &[u64], _: Cut| {
             let file = |key: u32, size| {
                 let piece = Piece::file(format!("f{key:03}"), size);
                 Piece { key: u64::from(key), ..piece }
@@ -1841,17 +1974,17 @@ mod tests {
 
     #[test]
     fn pieces_keep_their_places_until_the_count_is_done() {
-        let second = std::rc::Rc::new(std::cell::Cell::new(10));
+        let second = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(10));
         let size = second.clone();
-        let mut view = UsageView::new(Box::new(move |_, _| {
+        let mut view = UsageView::new(std::sync::Arc::new(move |_: &[u64], _: Cut| {
             let file = |name: &str, key, size| Piece { key, ..Piece::file(name, size) };
-            let below = vec![file("a", 1, 20), file("b", 2, size.get())];
+            let below = vec![file("a", 1, 20), file("b", 2, size.load(Ordering::Relaxed))];
             Some(Piece::folder("r", below))
         }));
         let names =
             |view: &UsageView| view.middle.below.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         let hues = view.slots.clone();
-        second.set(90);
+        second.store(90, Ordering::Relaxed);
         view.refresh(1);
         assert_eq!((names(&view), &view.slots), (vec!["a".into(), "b".into()], &hues));
         view.refresh(0);

@@ -75,8 +75,8 @@ impl Shown {
 
     fn source(&self) -> Source {
         match self.clone() {
-            Self::Old(saved) => Box::new(move |keys, cut| saved.piece(keys, cut)),
-            Self::Live(scan) => Box::new(move |keys, cut| scan.piece(keys, cut)),
+            Self::Old(saved) => Arc::new(move |keys, cut| saved.piece(keys, cut)),
+            Self::Live(scan) => Arc::new(move |keys, cut| scan.piece(keys, cut)),
         }
     }
 }

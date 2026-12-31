@@ -62,11 +62,7 @@ pub enum Cut {
     Web,
 }
 
-/// The pieces the graph is cut from at most, and in any folder below the middle.
-const WEB: usize = 10_000;
-const EACH: usize = WEB;
-
-/// Grows `root` downwards, the largest folders first, until it has [`WEB`] pieces: the middle
+/// Grows `root` downwards, the largest folders first, for the graph, to the last file: the middle
 /// lists all of its own up to `middle`. `of` answers what lies in a folder, the largest
 /// `cap` of them by themselves, each folder with what it is asked for by, and the rest as one.
 pub(super) fn deepen<T: Copy + Ord>(
@@ -79,10 +75,7 @@ pub(super) fn deepen<T: Copy + Ord>(
     let mut pieces = vec![(root, Vec::new())];
     let mut open = BinaryHeap::from([(pieces[0].0.size, first, 0)]);
     while let Some((_, what, at)) = open.pop() {
-        if pieces.len() >= WEB && at > 0 {
-            break;
-        }
-        let (mut below, mut rest) = of(what, if at == 0 { middle } else { EACH });
+        let (mut below, mut rest) = of(what, if at == 0 { middle } else { usize::MAX });
         below.sort_by(|a, b| b.0.size.cmp(&a.0.size).then_with(|| a.0.name.cmp(&b.0.name)));
         if rest.smaller > 0 {
             rest.name = format!("{} smaller", rest.smaller);

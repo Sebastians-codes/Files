@@ -72,7 +72,7 @@ impl Scan {
             Cut::Rings => self.build(&look, at, LEVELS, total / 180, &mut known),
             Cut::Web => {
                 let root = self.build(&look, at, 0, 0, &mut known);
-                deepen(root, at, ROWS, |at, cap| {
+                deepen(root, at, usize::MAX, |at, cap| {
                     let (shown, rest) = self.held(&look, at, cap, None);
                     let below = shown.into_iter().map(|(size, _, child)| match child {
                         Child::Folder(below) => {
