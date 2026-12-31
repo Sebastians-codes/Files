@@ -58,23 +58,31 @@ impl Piece {
 pub enum Cut {
     /// As deep as the rings go, and no smaller than they can show.
     Rings,
-    /// The largest at any depth, for the graph.
-    Web,
+    /// The graph's: every file and folder down to `depth` levels, 0 for all there are. Past
+    /// `most` pieces no more folders are opened, which is enough to tell that there are too
+    /// many to be cut here.
+    Web { depth: u32, most: usize },
 }
 
-/// Grows `root` downwards, the largest folders first, for the graph, to the last file: the middle
+/// Grows `root` downwards, the largest folders first, for the graph, to `depth` levels (0: all)
+/// or a little over `most` pieces: the middle
 /// lists all of its own up to `middle`. `of` answers what lies in a folder, the largest
 /// `cap` of them by themselves, each folder with what it is asked for by, and the rest as one.
 pub(super) fn deepen<T: Copy + Ord>(
     root: Piece,
     first: T,
     middle: usize,
+    (depth, most): (u32, usize),
     mut of: impl FnMut(T, usize) -> (Vec<(Piece, Option<T>)>, Piece),
 ) -> Piece {
     // flat while it grows: each piece with where its pieces are
-    let mut pieces = vec![(root, Vec::new())];
+    let mut pieces = vec![(root, Vec::new(), 0)];
     let mut open = BinaryHeap::from([(pieces[0].0.size, first, 0)]);
     while let Some((_, what, at)) = open.pop() {
+        if pieces.len() > most {
+            break;
+        }
+        let level = pieces[at].2 + 1;
         let (mut below, mut rest) = of(what, if at == 0 { middle } else { usize::MAX });
         below.sort_by(|a, b| b.0.size.cmp(&a.0.size).then_with(|| a.0.name.cmp(&b.0.name)));
         if rest.smaller > 0 {
@@ -84,10 +92,12 @@ pub(super) fn deepen<T: Copy + Ord>(
         }
         for (piece, inside) in below {
             let child = pieces.len();
-            if let Some(inside) = inside {
+            if let Some(inside) = inside
+                && (depth == 0 || level < depth)
+            {
                 open.push((piece.size, inside, child));
             }
-            pieces.push((piece, Vec::new()));
+            pieces.push((piece, Vec::new(), level));
             pieces[at].1.push(child);
         }
     }

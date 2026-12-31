@@ -354,6 +354,8 @@ pub enum Msg {
     DiskOpen(PathBuf),
     DiskTrash(PathBuf),
     DiskDelete(PathBuf),
+    /// The levels below the folder that the graph of disk use shows.
+    DiskLevels(u32),
     /// The list of the folder this is in, the cursor on it.
     ShowInList(PathBuf),
 }
@@ -1755,6 +1757,7 @@ impl App for Files {
             Msg::DiskOpen(path) => self.disk_open(ui, path),
             Msg::DiskTrash(path) => self.disk_trash(ui, path),
             Msg::DiskDelete(path) => self.disk_delete(ui, path),
+            Msg::DiskLevels(levels) => self.disk_levels(ui, levels),
             Msg::ShowInList(path) => self.reveal(ui, &path),
             Msg::Set(at, word) => self.set(ui, at, &word),
             Msg::EditSetting(at) => self.edit_setting(ui, at),
@@ -4323,6 +4326,21 @@ pub(super) mod tests {
         assert!(app.tab().usage.is_none());
         press_alt(&mut ui, &mut app, Key::Right);
         assert!(app.tab().usage.is_some());
+    }
+
+    #[test]
+    fn the_picture_of_disk_use_is_the_settings_one_while_open_and_after() {
+        let (mut ui, mut app, _) = counted("disk_pictured");
+        let choice =
+            |ui: &mut Ui<Files>, app: &Files| ui.get_mut(app.viewing.unwrap()).unwrap().choice();
+        assert_eq!(choice(&mut ui, &app), ("rings", 2));
+        let set = |name| settings::OPTIONS.iter().position(|option| option.name == name).unwrap();
+        app.update(&mut ui, Msg::Set(set("disk-look"), "graph".to_owned()));
+        app.update(&mut ui, Msg::Set(set("disk-levels"), "3".to_owned()));
+        assert_eq!(choice(&mut ui, &app), ("graph", 3));
+        press(&mut ui, &mut app, '[', false);
+        assert_eq!(choice(&mut ui, &app), ("graph", 2));
+        assert_eq!(app.settings.disk_levels, 2);
     }
 
     #[test]

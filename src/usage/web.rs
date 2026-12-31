@@ -109,11 +109,8 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
             .map(|&c| room.place(&mut placed, inner, &shapes[c], rounds[c].on, None).0)
             .collect();
         lines.extend(&angles);
-        let inner = if branches.is_empty() {
-            inner
-        } else {
-            around_it(&lines, &mut from, &mut lined)
-        };
+        let inner =
+            if branches.is_empty() { inner } else { around_it(&lines, &mut from, &mut lined) };
         let mut all = vec![([0.0; 2], own)];
         for &c in &near {
             let ([x, y], Round { on, radius }) = (from[c], rounds[c]);
@@ -132,7 +129,8 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
             from[c] = [far * cos, far * sin];
             lined[c] = clear;
             for &([x, y], radius) in &parts {
-                let circle = ([from[c][0] + x * cos - y * sin, from[c][1] + x * sin + y * cos], radius);
+                let circle =
+                    ([from[c][0] + x * cos - y * sin, from[c][1] + x * sin + y * cos], radius);
                 shape.push(circle);
                 all.push(circle);
             }
@@ -214,19 +212,21 @@ impl Room {
                 }
             }
             hidden.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let far = hidden.iter().fold(inner + self.gap, |far, &(a, b)| {
-                if far > a && far < b { b } else { far }
-            });
+            let far = hidden
+                .iter()
+                .fold(inner + self.gap, |far, &(a, b)| if far > a && far < b { b } else { far });
             let dot = [far * cos, far * sin];
-            let crosses = placed.circles.iter().any(|&(p, other)| {
-                off_line(dot, p) < other + self.gap / 2.0
-            }) || parts.iter().any(|&(part, radius)| {
-                let [x, y] = turned(part);
-                let at = [dot[0] + x, dot[1] + y];
-                let behind = if at[0] < 0.0 { at[1].abs() } else { at[0].hypot(at[1]) };
-                (self.back && behind < radius + self.gap / 2.0)
-                    || placed.dots.iter().any(|&p| off_line(p, at) < radius + self.gap / 2.0)
-            });
+            let crosses = placed
+                .circles
+                .iter()
+                .any(|&(p, other)| off_line(dot, p) < other + self.gap / 2.0)
+                || parts.iter().any(|&(part, radius)| {
+                    let [x, y] = turned(part);
+                    let at = [dot[0] + x, dot[1] + y];
+                    let behind = if at[0] < 0.0 { at[1].abs() } else { at[0].hypot(at[1]) };
+                    (self.back && behind < radius + self.gap / 2.0)
+                        || placed.dots.iter().any(|&p| off_line(p, at) < radius + self.gap / 2.0)
+                });
             let cost = ((far + on) * cos / self.aspect).hypot((far + on) * sin);
             if best.is_none_or(|(c, least, ..)| (crosses, cost) < (c, least - 0.01)) {
                 best = Some((crosses, cost, angle, far));

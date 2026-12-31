@@ -19,4 +19,4 @@ pub use paint::{Dial, Slice, Window, paint};
 pub use saved::Saved;
 pub use scan::Scan;
 pub use treemap::squarify;
-pub use view::{Source, UsageEvent, UsageView};
+pub use view::{DEPTH, Source, UsageEvent, UsageView};

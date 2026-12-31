@@ -129,6 +129,9 @@ impl Files {
         if before.split != now.split {
             self.show_two(ui, now.split);
         }
+        if (before.disk_look, before.disk_levels) != (now.disk_look, now.disk_levels) {
+            self.picture_disks(ui);
+        }
         self.save();
         self.keep_tabs();
         // the page has the texts that are set in words of its own

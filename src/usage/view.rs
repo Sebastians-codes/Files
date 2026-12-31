@@ -35,14 +35,22 @@ pub enum UsageEvent {
     Opened(Vec<u64>),
     /// A right click on a piece, at this cell of the screen.
     Menu(Vec<u64>, Point),
+    /// A right click on the graph beside its dots, where only the levels are to be chosen.
+    Levels(Point),
+    /// Another look, or another number of levels: to be remembered.
+    Chosen,
 }
 
 /// Where the view's pieces come from: the folder that the keys lead to from the root, with
 /// what is below it as deep as the rings go. None where it is no longer there.
 pub type Source = Shared<dyn Fn(&[u64], Cut) -> Option<Piece> + Send + Sync>;
 
-/// With more files than this the graph is cut and placed beside the window, which goes on.
-const BIG: u64 = 30_000;
+/// With more dots than this the graph is cut and placed beside the window, which goes on.
+const BIG: usize = 30_000;
+/// The levels below the middle the graph shows at first.
+pub const DEPTH: u32 = 2;
+/// The most levels a key steps to before all of them.
+const DEEPEST: u32 = 9;
 /// The key of the look at whether that is done.
 const WAIT: u32 = 100;
 /// While the files are counted, how long a graph of a great many stays before the next.
@@ -51,6 +59,7 @@ const AGAIN: Duration = Duration::from_secs(4);
 /// A graph being made: of which folder, and where it will be.
 struct Job {
     way: Vec<u64>,
+    depth: u32,
     done: Shared<Mutex<Option<(Piece, Graph)>>>,
 }
 
@@ -65,6 +74,18 @@ enum Look {
 
 impl Look {
     /// The looks there are a choice of: rings need pictures.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Rings => "rings",
+            Self::Blocks => "blocks",
+            Self::Graph => "graph",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        [Self::Rings, Self::Blocks, Self::Graph].into_iter().find(|look| look.word() == word)
+    }
+
     fn offered(pictures: bool) -> &'static [Look] {
         if pictures {
             &[Self::Rings, Self::Blocks, Self::Graph]
@@ -76,8 +97,13 @@ impl Look {
 
 pub struct UsageView {
     source: Source,
-    /// The folder whose pieces are all in the middle, made beside the window.
-    full: Option<Vec<u64>>,
+    /// The folder whose pieces are all in the middle, made beside the window, and to how
+    /// many levels.
+    full: Option<(Vec<u64>, u32)>,
+    /// The levels below the middle the graph shows, 0 for all there are.
+    depth: u32,
+    /// The graph of the folder in the middle has too many dots to be cut here.
+    big: bool,
     job: Option<Job>,
     /// There is news since the job's source was asked, and when that was.
     stale: bool,
@@ -187,6 +213,8 @@ impl UsageView {
         Self {
             source,
             full: None,
+            depth: DEPTH,
+            big: false,
             job: None,
             stale: false,
             asked: None,
@@ -287,7 +315,7 @@ impl UsageView {
         self.told = Some(Instant::now());
         self.left = left;
         self.stale = true;
-        if self.look == Look::Graph && self.big() && self.full == Some(self.way()) {
+        if self.look == Look::Graph && self.big && self.is_full(&self.way()) {
             return;
         }
         loop {
@@ -555,23 +583,30 @@ impl UsageView {
     }
 
     /// The folder `keys` lead to, cut as the look wants it.
-    fn fetch(&self, keys: &[u64]) -> Option<Piece> {
+    fn fetch(&mut self, keys: &[u64]) -> Option<Piece> {
         let rings = (self.source)(keys, Cut::Rings)?;
-        // all of a great many is for the job to fetch
-        if self.look != Look::Graph || rings.files > BIG {
+        self.big = false;
+        if self.look != Look::Graph {
             return Some(rings);
         }
-        (self.source)(keys, Cut::Web)
-    }
-
-    /// Whether the graph of the folder in the middle is one for a job.
-    fn big(&self) -> bool {
-        self.middle.files > BIG
+        // all of a great many is for the job to fetch
+        if self.depth == 0 && rings.files > BIG as u64 {
+            self.big = true;
+            return Some(rings);
+        }
+        let web = (self.source)(keys, Cut::Web { depth: self.depth, most: BIG })?;
+        self.big = more_than(&web, BIG);
+        Some(if self.big { rings } else { web })
     }
 
     /// Whether the graph's dots are those of the folder in the middle.
     fn placed(&self) -> bool {
-        !self.big() || self.full.as_ref() == Some(&self.way())
+        !self.big || self.is_full(&self.way())
+    }
+
+    /// Whether the job's graph of the folder `way` leads to is the one that shows.
+    fn is_full(&self, way: &[u64]) -> bool {
+        self.full.as_ref().is_some_and(|(full, depth)| full == way && *depth == self.depth)
     }
 
     /// Takes the job's graph when it is done, and starts one where there is need. True while
@@ -580,7 +615,9 @@ impl UsageView {
         if let Some(job) = self.job.take() {
             let done = job.done.lock().unwrap_or_else(PoisonError::into_inner).take();
             match done {
-                Some((middle, graph)) if job.way == self.way() => self.install(middle, graph),
+                Some((middle, graph)) if job.way == self.way() && job.depth == self.depth => {
+                    self.install(middle, graph);
+                }
                 Some(_) => {}
                 None if Shared::strong_count(&job.done) > 1 => {
                     self.job = Some(job);
@@ -590,11 +627,11 @@ impl UsageView {
                 None => return false,
             }
         }
-        if !self.big() {
+        if !self.big {
             return false;
         }
         let way = self.way();
-        let placed = self.full.as_ref() == Some(&way);
+        let placed = self.is_full(&way);
         let due = self.left == 0 || self.asked.is_none_or(|at| at.elapsed() > AGAIN);
         if placed && !(self.stale && due) {
             return self.stale;
@@ -605,13 +642,15 @@ impl UsageView {
         let (source, slot, keys) = (Shared::clone(&self.source), Shared::clone(&done), way.clone());
         let chart = self.places.chart;
         let cells = (chart.w.max(0) * chart.h.max(0)) as usize;
+        let depth = self.depth;
         std::thread::spawn(move || {
-            let Some(middle) = source(&keys, Cut::Web) else { return };
+            let Some(middle) = source(&keys, Cut::Web { depth, most: usize::MAX }) else { return };
+            graph.set_depth(depth);
             graph.sync(&middle, &keys, 0, cells);
             graph.settle();
             *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((middle, graph));
         });
-        self.job = Some(Job { way, done });
+        self.job = Some(Job { way, depth, done });
         (self.stale, self.asked) = (false, Some(Instant::now()));
         true
     }
@@ -619,9 +658,10 @@ impl UsageView {
     /// Puts a job's graph and its pieces in place of what shows, what is chosen staying so.
     fn install(&mut self, middle: Piece, mut graph: Graph) {
         let way = self.way();
-        let chosen = self.chosen.as_ref().map(|path| {
-            if path[..] == [MORE] { None } else { Some(self.keys(path)) }
-        });
+        let chosen = self
+            .chosen
+            .as_ref()
+            .map(|path| if path[..] == [MORE] { None } else { Some(self.keys(path)) });
         graph.take_look(&self.graph);
         let chosen = match chosen {
             Some(Some(keys)) => Some(find(&middle, &keys[way.len()..])),
@@ -632,7 +672,7 @@ impl UsageView {
         self.show(middle, chosen.filter(|path| !path.is_empty()));
         self.follow = follow;
         graph.of(self.version);
-        (self.graph, self.full) = (graph, Some(way));
+        (self.graph, self.full) = (graph, Some((way, self.depth)));
     }
 
     /// The look that shows: rings give way to tiles where there are no pictures.
@@ -648,6 +688,36 @@ impl UsageView {
         self.look = look;
         self.rings = None;
         if (was == Look::Graph) == (look == Look::Graph) {
+            return;
+        }
+        let chosen = self.chosen.as_ref().map(|path| self.keys(path));
+        if let Some(middle) = self.fetch(&self.keys(&[])) {
+            let chosen = chosen.map(|keys| find(&middle, &keys[self.way.len()..]));
+            self.show(middle, chosen.filter(|path| !path.is_empty()));
+            self.follow = false;
+        }
+    }
+
+    /// The look's word and the levels of the graph, as they are remembered.
+    pub fn choice(&self) -> (&'static str, u32) {
+        (self.look.word(), self.depth)
+    }
+
+    /// Takes what was chosen before.
+    pub fn set_choice(&mut self, look: &str, depth: u32) {
+        self.set_depth(depth);
+        if let Some(look) = Look::from_word(look) {
+            self.set_look(look);
+        }
+    }
+
+    /// Shows `depth` levels below the middle in the graph, 0 for all there are.
+    pub fn set_depth(&mut self, depth: u32) {
+        if depth == self.depth {
+            return;
+        }
+        self.depth = depth;
+        if self.look != Look::Graph {
             return;
         }
         let chosen = self.chosen.as_ref().map(|path| self.keys(path));
@@ -674,6 +744,7 @@ impl UsageView {
         let way = self.way();
         let chart = self.places.chart;
         let cells = (chart.w.max(0) * chart.h.max(0)) as usize;
+        self.graph.set_depth(self.depth);
         self.graph.sync(&self.middle, &way, self.version, cells);
     }
 
@@ -912,6 +983,18 @@ impl UsageView {
         Strip::at(names(self.pictures), x - switch.x)
     }
 
+    /// The levels taken by a pointer on their choice, 0 for all.
+    fn on_levels<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> Option<u32> {
+        let rect = cx.ui.rect();
+        if self.look != Look::Graph || event.y - rect.y != 1 {
+            return None;
+        }
+        let options = levels(self.depth);
+        let x = rect.w - Strip::width(&options) - 1;
+        let at = Strip::at(&options, event.x - rect.x - x)?;
+        Some(options[at].parse().unwrap_or(0))
+    }
+
     fn pointer<'a, A: App>(
         &self,
         cx: &Cx<'a, A, UsageEvent>,
@@ -986,7 +1069,10 @@ impl UsageView {
             MouseKind::Press if event.button == 0 => self.graph.press(at),
             MouseKind::Press if event.button == 2 => {
                 let one = |p: &Vec<u32>| self.middle.get(p).is_some_and(|x| x.smaller == 0);
-                let Some(path) = under.filter(|p| !p.is_empty() && one(p)) else { return true };
+                let Some(path) = under.filter(|p| !p.is_empty() && one(p)) else {
+                    cx.ui.emit(UsageEvent::Levels(Point::new(event.x, event.y)));
+                    return true;
+                };
                 let keys = self.keys(&path);
                 cx.ui.emit(UsageEvent::Menu(keys, Point::new(event.x, event.y)));
             }
@@ -1101,6 +1187,48 @@ fn tiles(middle: &Piece, chart: Rect) -> Vec<(usize, Rect)> {
 fn inner(piece: &Piece, tile: Rect) -> Vec<(usize, Rect)> {
     let inside = Rect::new(tile.x + 1, tile.y + 3, tile.w - 1, tile.h - 3);
     if inside.w >= 10 && inside.h >= 3 { tiles(piece, inside) } else { Vec::new() }
+}
+
+/// One level more or fewer; past the deepest lies all of them.
+fn stepped(depth: u32, more: bool) -> u32 {
+    match (depth, more) {
+        (0, true) => 0,
+        (0, false) => 4,
+        (d, true) if d >= DEEPEST => 0,
+        (d, true) => d + 1,
+        (d, false) => (d - 1).max(1),
+    }
+}
+
+/// How a number of levels is written in their choice.
+fn level_name(depth: u32) -> String {
+    match depth {
+        0 => "all".to_owned(),
+        depth => depth.to_string(),
+    }
+}
+
+/// The numbers of levels to choose from, one past the one taken, and all.
+fn levels(depth: u32) -> Vec<String> {
+    let numbers = (depth + 1).clamp(4, DEEPEST);
+    let mut levels: Vec<String> = (1..=numbers).map(level_name).collect();
+    if depth > numbers {
+        levels.push(level_name(depth));
+    }
+    levels.push(level_name(0));
+    levels
+}
+
+/// Whether `piece` and what lies in it are more than `most`.
+fn more_than(piece: &Piece, most: usize) -> bool {
+    fn count(piece: &Piece, left: &mut usize) -> bool {
+        match left.checked_sub(piece.below.len()) {
+            Some(rest) => *left = rest,
+            None => return true,
+        }
+        piece.below.iter().any(|below| count(below, left))
+    }
+    count(piece, &mut { most })
 }
 
 /// The choice of picture in the title row.
@@ -1251,10 +1379,8 @@ impl<A: App> Widget<A> for UsageView {
         if web {
             self.sync_graph();
             if self.work() && !std::mem::replace(&mut self.waiting, true) {
-                let along = Transition {
-                    duration: Duration::from_millis(100),
-                    ..Transition::default()
-                };
+                let along =
+                    Transition { duration: Duration::from_millis(100), ..Transition::default() };
                 cx.ui.animate(WAIT, 0.0, 1.0, along);
             }
             let pointed = self.under().and_then(|path| self.graph.dot_of(&path));
@@ -1345,6 +1471,22 @@ impl<A: App> Widget<A> for UsageView {
             under: panel,
         };
         strip.paint(canvas, (switch.x, 0), |_, _| {});
+        if self.look == Look::Graph {
+            let options = levels(self.depth);
+            let wide = Strip::width(&options);
+            let x = size.w - wide - 1;
+            let strip = Strip {
+                current: options.iter().position(|o| *o == level_name(self.depth)).unwrap_or(0),
+                options: &options,
+                pointer: self.over_switch,
+                pressed: false,
+                focused: false,
+                disabled: false,
+                under: panel,
+            };
+            strip.paint(canvas, (x, 1), |_, _| {});
+            canvas.text_right(1, "levels", plain(dim), size.w - x + 1);
+        }
         let right = size.w - switch.x + 2;
         canvas.text_right(0, &sum, plain(dim), right);
 
@@ -1358,7 +1500,10 @@ impl<A: App> Widget<A> for UsageView {
             let lit = self.graph.dot_of(&lit);
             self.graph.paint(canvas, chart, &inks, lit);
             if !self.placed() {
-                let word = format!("placing {}…", files_text(self.middle.files));
+                let word = match self.depth {
+                    0 => format!("placing {}…", files_text(self.middle.files)),
+                    _ => "placing…".to_owned(),
+                };
                 let x = chart.x + (chart.w - word.chars().count() as i32) / 2;
                 canvas.text(x, chart.y + chart.h / 2, &word, plain(dim));
             }
@@ -1627,7 +1772,12 @@ impl<A: App> Widget<A> for UsageView {
             Key::Left | Key::Backspace => self.leave(),
             Key::Char if key.ch == 't' => {
                 self.switch();
-                None
+                Some(UsageEvent::Chosen)
+            }
+            Key::Char if self.look == Look::Graph && matches!(key.ch, '[' | ']') => {
+                let depth = stepped(self.depth, key.ch == ']');
+                self.set_depth(depth);
+                Some(UsageEvent::Chosen)
             }
             Key::Char if self.look == Look::Graph && matches!(key.ch, '+' | '=' | '-') => {
                 let opened = self.graph.zoom_middle(cx, key.ch != '-');
@@ -1655,7 +1805,8 @@ impl<A: App> Widget<A> for UsageView {
         match event.kind {
             MouseKind::Motion => {
                 let rect = cx.ui.rect();
-                let over = self.on_switch(cx, event).map(|_| (event.x - rect.x, event.y - rect.y));
+                let on = self.on_switch(cx, event).is_some() || self.on_levels(cx, event).is_some();
+                let over = on.then(|| (event.x - rect.x, event.y - rect.y));
                 if over != self.over_switch {
                     self.over_switch = over;
                     cx.ui.repaint();
@@ -1681,6 +1832,14 @@ impl<A: App> Widget<A> for UsageView {
                 let taken = self.on_switch(cx, event).and_then(|n| offered.get(n));
                 if let Some(&look) = taken.filter(|&&look| look != self.shown_look()) {
                     self.set_look(look);
+                    cx.ui.emit(UsageEvent::Chosen);
+                    cx.ui.repaint();
+                }
+            }
+            MouseKind::Press if event.button == 0 && self.on_levels(cx, event).is_some() => {
+                if let Some(depth) = self.on_levels(cx, event).filter(|&d| d != self.depth) {
+                    self.set_depth(depth);
+                    cx.ui.emit(UsageEvent::Chosen);
                     cx.ui.repaint();
                 }
             }
@@ -1713,10 +1872,18 @@ impl<A: App> Widget<A> for UsageView {
             }
             MouseKind::Press if event.button == 2 => {
                 let piece = |p: &Vec<u32>| self.middle.get(p).is_some_and(|x| x.smaller == 0);
-                let Some(path) = pointed.filter(|p| !p.is_empty() && piece(p)) else {
+                let Some(path) = pointed.as_ref().filter(|p| !p.is_empty() && piece(p)) else {
+                    let rect = cx.ui.rect();
+                    let chart = self.places.chart;
+                    if self.look == Look::Graph
+                        && chart.contains(event.x - rect.x, event.y - rect.y)
+                    {
+                        cx.ui.emit(UsageEvent::Levels(Point::new(event.x, event.y)));
+                        return true;
+                    }
                     return false;
                 };
-                let keys = self.keys(&path);
+                let keys = self.keys(path);
                 cx.ui.emit(UsageEvent::Menu(keys, Point::new(event.x, event.y)));
             }
             _ => return false,
@@ -1865,6 +2032,27 @@ mod tests {
         there.store(false, Ordering::Relaxed);
         view.refresh(0);
         assert_eq!((view.middle.name.as_str(), view.way.len()), ("r", 0));
+    }
+
+    #[test]
+    fn the_levels_go_up_to_all_and_back_and_the_one_taken_is_offered() {
+        let up = std::iter::successors(Some(1), |&d| Some(stepped(d, true)).filter(|&d| d != 0));
+        assert_eq!(up.collect::<Vec<_>>(), (1..=DEEPEST).collect::<Vec<_>>());
+        assert_eq!((stepped(DEEPEST, true), stepped(0, true)), (0, 0));
+        // back from everything lands on a number, and never below one level
+        assert_eq!((stepped(0, false), stepped(2, false), stepped(1, false)), (4, 1, 1));
+        assert_eq!(levels(2), ["1", "2", "3", "4", "all"]);
+        assert_eq!(levels(4), ["1", "2", "3", "4", "5", "all"]);
+        assert_eq!(levels(6), ["1", "2", "3", "4", "5", "6", "7", "all"]);
+        assert_eq!(levels(12).last_chunk(), Some(&["9".into(), "12".into(), "all".into()]));
+    }
+
+    #[test]
+    fn a_picture_is_more_than_so_many_dots_however_they_lie() {
+        let files = |n: u64| (0..n).map(|n| Piece::file("f", n)).collect();
+        let tree = Piece::folder("r", vec![Piece::folder("a", files(3)), Piece::file("b", 1)]);
+        assert!(!more_than(&tree, 5));
+        assert!(more_than(&tree, 4));
     }
 
     #[test]

@@ -62,7 +62,7 @@ impl Saved {
         let node = self.node(keys)?;
         let mut piece = match cut {
             Cut::Rings => build(node, LEVELS, node.size / 180),
-            Cut::Web => web(node),
+            Cut::Web { depth, most } => web(node, (depth, most)),
         };
         piece.key = keys.last().copied().unwrap_or(0);
         // worded as the list words what it folds away, so that nothing changes when the new
@@ -137,10 +137,10 @@ impl Saved {
 }
 
 /// What is below `node` as the graph takes it.
-fn web(node: &Node) -> Piece {
+fn web(node: &Node, limit: (u32, usize)) -> Piece {
     // nodes by the way to them, so that the heap can order them
     let mut found = vec![node];
-    deepen(build(node, 0, 0), 0usize, usize::MAX, |n, cap| {
+    deepen(build(node, 0, 0), 0usize, usize::MAX, limit, |n, cap| {
         let mut rest = Piece::default();
         let mut below = Vec::new();
         for (key, node) in found[n].below.iter().enumerate() {

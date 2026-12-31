@@ -70,9 +70,9 @@ impl Scan {
         // what is narrower than a ring piece can be is only summed, but for the list's rows
         let mut piece = match cut {
             Cut::Rings => self.build(&look, at, LEVELS, total / 180, &mut known),
-            Cut::Web => {
+            Cut::Web { depth, most } => {
                 let root = self.build(&look, at, 0, 0, &mut known);
-                deepen(root, at, usize::MAX, |at, cap| {
+                deepen(root, at, usize::MAX, (depth, most), |at, cap| {
                     let (shown, rest) = self.held(&look, at, cap, None);
                     let below = shown.into_iter().map(|(size, _, child)| match child {
                         Child::Folder(below) => {

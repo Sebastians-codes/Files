@@ -110,6 +110,8 @@ pub(super) struct Dot {
     /// How many a gathered one stands for.
     pub smaller: u32,
     name: String,
+    /// A folder at the last level shown, with more in it.
+    pub more: bool,
 }
 
 fn joined(id: u64, key: u64) -> u64 {
@@ -126,7 +128,9 @@ fn cut(
     way: &[u64],
     opened: &HashMap<u64, u32>,
     (grain, mut most): (&Grain, usize),
+    depth: u32,
 ) -> Vec<Dot> {
+    let shows = |level: usize| depth == 0 || level < depth as usize;
     let dot = |piece: &Piece, path, id, parent, shape| Dot {
         path,
         id,
@@ -139,6 +143,7 @@ fn cut(
             Shape::Folder if !piece.name.ends_with('/') => format!("{}/", piece.name),
             _ => piece.name.clone(),
         },
+        more: false,
     };
     let root = way.iter().fold(0, |id, &key| joined(id, key));
     let mut dots = vec![dot(middle, Vec::new(), root, 0, Shape::Folder)];
@@ -185,8 +190,11 @@ fn cut(
             path.push(n);
             let shape = if below.folder { Shape::Folder } else { Shape::File };
             let id = joined(id, below.key);
-            dots.push(dot(below, path, id, at, shape));
-            if !below.below.is_empty() {
+            let inside = shows(path.len());
+            let holds = below.files > 0 || below.folders > 0 || !below.below.is_empty();
+            let more = shape == Shape::Folder && !inside && holds;
+            dots.push(Dot { more, ..dot(below, path, id, at, shape) });
+            if inside && !below.below.is_empty() {
                 open.push(Sized((opened.contains_key(&id), below.size, number, below)));
             }
         }
@@ -336,6 +344,8 @@ pub(super) struct Graph {
     /// Drawn in braille, as the last paint found, and what the dots were cut for.
     coarse: bool,
     cut_coarse: bool,
+    /// The levels shown below the middle, 0 for all there are.
+    depth: u32,
 }
 
 impl Graph {
@@ -355,7 +365,7 @@ impl Graph {
             self.dots.iter().zip(&self.bodies).map(|(d, b)| (d.id, b.at)).collect();
         let grain = self.grain();
         let most = (cells / grain.cells).clamp(grain.fewest, grain.most);
-        self.dots = cut(middle, way, &self.opened, (grain, most));
+        self.dots = cut(middle, way, &self.opened, (grain, most), self.depth);
         (self.press, self.near, self.pointed, self.fade) = (None, None, None, 0.0);
         // what goes to the middle takes the others along, and the camera keeps them in place
         let [x, y] = was.get(&self.dots[0].id).copied().unwrap_or_default();
@@ -455,8 +465,16 @@ impl Graph {
     /// An empty graph for the same chart, once its size is known.
     pub(super) fn afresh(&self) -> Option<Self> {
         let (room, row, column) = (self.room, self.row, self.column);
-        let (coarse, opened) = (self.coarse, self.opened.clone());
-        (room[0] > 0.0).then(|| Self { room, row, column, coarse, opened, ..Self::default() })
+        let (coarse, opened, depth) = (self.coarse, self.opened.clone(), self.depth);
+        (room[0] > 0.0).then(|| Self {
+            room,
+            row,
+            column,
+            coarse,
+            opened,
+            depth,
+            ..Self::default()
+        })
     }
 
     /// Keeps the user's look at `old` where they moved it.
@@ -474,8 +492,14 @@ impl Graph {
     /// Lets the dots go, the chart's size staying.
     pub(super) fn clear(&mut self) {
         if !self.dots.is_empty() {
-            *self = Self { opened: std::mem::take(&mut self.opened), ..self.afresh().unwrap_or_default() };
+            let opened = std::mem::take(&mut self.opened);
+            let fresh = self.afresh().unwrap_or(Self { depth: self.depth, ..Self::default() });
+            *self = Self { opened, ..fresh };
         }
+    }
+
+    pub(super) fn set_depth(&mut self, depth: u32) {
+        self.depth = depth;
     }
 
     /// Whether it is drawn in braille, which the next cut takes into account.
@@ -659,6 +683,24 @@ impl Graph {
                             list.push(Mark { alpha, ..Mark::disc(at, size.plus(-wide), color) });
                         }
                         list.push(Mark { alpha, ..ring });
+                        if self.dots[n as usize].more {
+                            // a plus in the ring says there is more in it; where that
+                            // would be a blot, a centre does
+                            if coarse || seen < 2.0 {
+                                let core = Measure::fixed(seen * 0.35);
+                                list.push(Mark { alpha, ..Mark::disc(at, core, color) });
+                            } else {
+                                let [x, y] = self.bodies[n as usize].at;
+                                let by = 0.42 * seen / zoom;
+                                let first = points.len() as u32;
+                                points.extend([[x - by, y], [x + by, y], [x, y - by], [x, y + by]]);
+                                let thick = Measure::fixed(wide);
+                                for end in [first, first + 2] {
+                                    let bar = Mark::line(end, end + 1, thick, color);
+                                    list.push(Mark { alpha, ..bar });
+                                }
+                            }
+                        }
                     }
                     Shape::Rest => {
                         // three loose dots in a row: a ring around them would be a folder's
@@ -963,7 +1005,6 @@ impl Graph {
             if value >= 1.0 {
                 self.shift = None;
             }
-            
         } else if let Some((_, [from, to])) = self.glide {
             self.camera = Some(camera(from, to));
             if value >= 1.0 {
@@ -1078,7 +1119,6 @@ impl Graph {
                             *at = [at[0] + to[0] - was[0], at[1] + to[1] - was[1]];
                         }
                     }
-                    
                 }
             }
         }
@@ -1146,7 +1186,8 @@ impl Taken {
         if at.x < 0 || at.x.saturating_add(columns) > self.width {
             return None;
         }
-        let apart = self.row(at.x - 1, at.y, columns.saturating_add(2)).iter().all(|&has| has != NAME);
+        let apart =
+            self.row(at.x - 1, at.y, columns.saturating_add(2)).iter().all(|&has| has != NAME);
         let fits = |has: u8| match over {
             FREE => has == FREE,
             LINE => has == FREE || has == LINE,
@@ -1178,7 +1219,7 @@ mod tests {
     fn a_folder_draws_its_largest_and_the_rest_in_one_and_opens_more() {
         let middle = Piece::folder("r", vec![folder("f", 500)]);
         let mut opened = HashMap::new();
-        let dots = cut(&middle, &[], &opened, (&COARSE, COARSE.most));
+        let dots = cut(&middle, &[], &opened, (&COARSE, COARSE.most), 0);
         assert_eq!(dots.len(), 1 + 1 + COARSE.of_folder + 1);
         let rest = dots.last().unwrap();
         assert_eq!((rest.shape, rest.smaller as usize), (Shape::Rest, 500 - COARSE.of_folder));
@@ -1189,7 +1230,7 @@ mod tests {
         );
         opened.insert(dots[1].id, 1);
         assert_eq!(
-            cut(&middle, &[], &opened, (&COARSE, COARSE.most)).len(),
+            cut(&middle, &[], &opened, (&COARSE, COARSE.most), 0).len(),
             1 + 1 + COARSE.of_folder * 4 + 1
         );
     }
@@ -1197,9 +1238,27 @@ mod tests {
     #[test]
     fn where_there_are_pixels_every_file_is_a_dot() {
         let middle = Piece::folder("r", vec![folder("f", 3000), folder("g", 40)]);
-        let dots = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most));
+        let dots = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most), 0);
         assert_eq!(dots.len(), 1 + 2 + 3040);
         assert!(dots.iter().all(|d| d.shape != Shape::Rest));
+    }
+
+    #[test]
+    fn only_so_many_levels_are_shown_and_a_folder_at_the_edge_says_it_holds_more() {
+        let deep = Piece::folder("b", vec![folder("c", 2)]);
+        let empty = Piece::folder("e", Vec::new());
+        let middle = Piece::folder("r", vec![Piece::folder("a", vec![deep, empty])]);
+        let at = |depth| cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most), depth);
+        let seen: Vec<(String, bool)> = at(2).into_iter().map(|dot| (dot.name, dot.more)).collect();
+        let want = [("r/", false), ("a/", false), ("b/", true), ("e/", false)];
+        assert_eq!(seen, want.map(|(name, more)| (name.to_owned(), more)));
+        assert_eq!(at(1).len(), 2);
+        assert!(at(1)[1].more);
+        let all = at(0);
+        assert_eq!(all.len(), 7);
+        assert!(all.iter().all(|dot| !dot.more));
+        // the same dot whatever the depth, so that it keeps its place
+        assert_eq!(at(2)[2].id, all[2].id);
     }
 
     #[test]
@@ -1248,8 +1307,8 @@ mod tests {
         let mut inner = folder("in", 3);
         inner.key = 7;
         let middle = Piece::folder("r", vec![inner.clone()]);
-        let outer = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most));
-        let entered = cut(&inner, &[7], &HashMap::new(), (&FINE, FINE.most));
+        let outer = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most), 0);
+        let entered = cut(&inner, &[7], &HashMap::new(), (&FINE, FINE.most), 0);
         let ids = |dots: &[Dot]| dots.iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&outer)[1..], ids(&entered));
     }

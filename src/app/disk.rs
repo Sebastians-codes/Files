@@ -13,6 +13,7 @@ use super::jobs::shown;
 use super::{Files, Msg, Spot, format};
 use crate::ops::{self, Op, Step};
 use crate::read::Count;
+use crate::settings::{Choice, DiskLook};
 use crate::usage::{Cut, Piece, Saved, Scan, Source, UsageEvent, UsageView};
 
 /// Past this many, the oldest count that no tab shows is let go.
@@ -60,7 +61,8 @@ impl Shown {
         // a way leads to folders only: a file is one of its folder's pieces
         let mut keys = keys(path.parent()?)?;
         let name = path.file_name()?.to_string_lossy();
-        for piece in source(&keys, Cut::Rings)?.below.into_iter().filter(|piece| piece.name == name) {
+        for piece in source(&keys, Cut::Rings)?.below.into_iter().filter(|piece| piece.name == name)
+        {
             keys.push(piece.key);
             // two names on the disk can be written the same
             if self.path(&keys).as_deref() == Some(path) {
@@ -187,6 +189,7 @@ impl Files {
         self.drop_usage(ui, self.current);
         let (count, shown, way) = self.count_of(ui, path);
         let mut view = UsageView::new(shown.source());
+        view.set_choice(self.settings.disk_look.word(), self.settings.disk_levels);
         view.go(way);
         if matches!(shown, Shown::Live(_)) {
             let counting = self.counts.kept.iter().find(|c| c.id == count);
@@ -369,6 +372,12 @@ impl Files {
                     self.disk_menu(ui, path, point);
                 }
             }
+            UsageEvent::Levels(point) => {
+                if let Some(levels) = self.levels_menu(ui) {
+                    ui.open(ContextMenu::new(vec![levels], point));
+                }
+            }
+            UsageEvent::Chosen => self.disk_chose(ui),
         }
     }
 
@@ -378,15 +387,69 @@ impl Files {
         trash.hint = Some("Del".to_owned());
         let mut delete = MenuItem::new("Delete for good", Msg::DiskDelete(path.clone()));
         delete.hint = Some("Shift+Del".to_owned());
-        let items = vec![
+        let mut items = vec![
             MenuItem::new("Open", Msg::DiskOpen(path.clone())),
             MenuItem::new("Show in the list", Msg::ShowInList(path)),
             MenuItem::separator(),
             trash,
             delete,
         ];
+        if let Some(levels) = self.levels_menu(ui) {
+            items.extend([MenuItem::separator(), levels]);
+        }
         let menu = ui.open(ContextMenu::new(items, at));
         self.disk_hold(ui, &piece, menu.into());
+    }
+
+    /// The choice of levels for a menu, where the graph shows.
+    fn levels_menu(&self, ui: &mut Ui<Self>) -> Option<MenuItem<Msg>> {
+        let (look, now) = ui.get_mut(self.tab().usage.as_ref()?.view)?.choice();
+        if look != "graph" {
+            return None;
+        }
+        let levels = [1, 2, 3, 4, 0].map(|levels| {
+            let name = match levels {
+                0 => "Everything".to_owned(),
+                1 => "1 level".to_owned(),
+                levels => format!("{levels} levels"),
+            };
+            let mut item = MenuItem::new(name, Msg::DiskLevels(levels));
+            item.hint = (levels == now).then(|| "✓".to_owned());
+            item
+        });
+        let mut menu = MenuItem::sub("Levels", levels.into());
+        menu.hint = Some("[ ]".to_owned());
+        Some(menu)
+    }
+
+    pub(super) fn disk_levels(&mut self, ui: &mut Ui<Self>, levels: u32) {
+        let Some(view) = self.tab().usage.as_ref().map(|usage| usage.view) else { return };
+        if let Some(view) = ui.get_mut(view) {
+            view.set_depth(levels);
+        }
+        self.disk_chose(ui);
+    }
+
+    /// Has every view of disk use that is open show what the settings say.
+    pub(super) fn picture_disks(&mut self, ui: &mut Ui<Self>) {
+        let (look, levels) = (self.settings.disk_look.word(), self.settings.disk_levels);
+        self.each_half(|app, at| {
+            let view = app.tabs[at].usage.as_ref().map(|usage| usage.view);
+            if let Some(view) = view.and_then(|view| ui.get_mut(view)) {
+                view.set_choice(look, levels);
+            }
+        });
+    }
+
+    /// Writes down how the current tab's disk use is pictured, for the next one.
+    fn disk_chose(&mut self, ui: &mut Ui<Self>) {
+        let Some(view) = self.tab().usage.as_ref().map(|usage| usage.view) else { return };
+        let Some((look, levels)) = ui.get_mut(view).map(|view| view.choice()) else { return };
+        if let Some(look) = DiskLook::from_word(look) {
+            self.settings.disk_look = look;
+        }
+        self.settings.disk_levels = levels;
+        self.save();
     }
 
     /// Keeps the piece of `path` marked in the picture and the list while `over` is open.
