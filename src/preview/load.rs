@@ -11,12 +11,12 @@ use qxtui::core::Cancel;
 use qxtui::text::markdown::Document;
 use qxtui::text::syntax::Language;
 
-use super::book;
 use super::contents::Contents;
 use super::doc::{Doc, Source};
 use super::kind::{self, Format, HEAD, Kind};
 use super::pdf::{self, Paper};
 use super::prose;
+use super::shelf::Mark;
 use super::text::{MOST, Text};
 use super::thumbs::{Edge, Thumb, Thumbs};
 use super::tool::Failed;
@@ -100,6 +100,10 @@ pub fn look(
     let mut bytes = Vec::with_capacity(HEAD);
     (&mut file).take(HEAD as u64).read_to_end(&mut bytes)?;
     facts.kind = Kind::of(&facts.mime, &bytes);
+    let left = match facts.kind {
+        Kind::Html | Kind::Epub | Kind::Pdf => thumbs.shelf().look_up(path),
+        _ => None,
+    };
     let body = match facts.kind {
         Kind::Empty => Body::Nothing("Empty"),
         Kind::Html => {
@@ -113,7 +117,7 @@ pub fn look(
         }
         Kind::Epub => {
             let source = Source::open(path, true)?;
-            let at = book::kept(&thumbs.shelf(), path).map_or(0, |place| place.chapter);
+            let at = if let Some(Mark::Book(place)) = left { place.chapter } else { 0 };
             let doc = source.read(at, false, cancel)?;
             if let Source::Book(package) = &source {
                 let chapters = counted(package.spine.len(), "chapter");

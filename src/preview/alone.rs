@@ -35,8 +35,11 @@ pub fn view(paths: Vec<PathBuf>, types: Types, thumbs: Thumbs) -> io::Result<()>
     // asked at once, so that the answer is there when the first picture is
     ui.pictures_can();
     ui.root(Label::new(""));
+    let shelf = thumbs.shelf().clone();
     let viewer = ui.open(Viewer::new(Preview::new(types, thumbs), paths, 0));
     ui.on(viewer, |event| matches!(event, ViewerEvent::Closed { .. }).then_some(()));
     ui.run(&mut Alone);
+    drop(ui);
+    shelf.finish();
     Ok(())
 }
