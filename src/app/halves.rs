@@ -249,7 +249,7 @@ impl Files {
             ui.toast("The other side shows no folder");
             return;
         }
-        let sources = self.listing().targets();
+        let sources = self.listing().targets_whole();
         if sources.is_empty() {
             return;
         }

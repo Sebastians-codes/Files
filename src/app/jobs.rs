@@ -378,7 +378,7 @@ impl Files {
             }
             return;
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         if paths.is_empty() {
             return;
         }
@@ -426,7 +426,7 @@ impl Files {
         if self.tab().shelf.is_some() {
             return self.shelf_delete(ui);
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         self.trash_these(ui, paths, self.settings.ask_trash);
     }
 
@@ -465,7 +465,7 @@ impl Files {
         if self.tab().shelf.is_some() {
             return self.shelf_delete(ui);
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         self.ask_delete(ui, paths, Vec::new());
     }
 
