@@ -9,6 +9,9 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const CROWD: usize = 16;
 /// The ways round a folder that are tried for a branch.
 const WAYS: usize = 48;
+/// A branch of so many dots is told apart from the circle around it by more circles of its own:
+/// one circle around a lopsided branch is mostly empty, and branch in branch it adds up.
+const SHAPED: [(usize, usize); 2] = [(1_500, 8), (100, 4)];
 
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
@@ -48,6 +51,12 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
         below[node.parent as usize].push(n);
     }
     let mut rounds = vec![Round::default(); nodes.len()];
+    // the circles a branch takes up, seen from its dot; none stands for the one round it
+    let mut shapes: Vec<Vec<Circle>> = vec![Vec::new(); nodes.len()];
+    let mut dots = vec![1usize; nodes.len()];
+    for n in (1..nodes.len()).rev() {
+        dots[nodes[n].parent as usize] += dots[n];
+    }
     // where each one is seen from what holds it, which looks away from its own holder
     let mut from = vec![[0.0f32; 2]; nodes.len()];
     for n in (0..nodes.len()).rev() {
@@ -89,10 +98,15 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
         let inner = around_it(&lines, &mut from, &mut lined);
         let ways = if n == 0 { aspect.clamp(0.6, 1.8) } else { 1.0 };
         let room = Room { gap, aspect: ways, back: back.is_some() };
-        let mut placed = Vec::new();
+        for &c in &branches {
+            if shapes[c].is_empty() {
+                shapes[c] = vec![([rounds[c].on, 0.0], rounds[c].radius)];
+            }
+        }
+        let mut placed = Placed::default();
         let angles: Vec<f32> = branches
             .iter()
-            .map(|&c| room.place(&mut placed, inner, rounds[c].radius, None).0)
+            .map(|&c| room.place(&mut placed, inner, &shapes[c], rounds[c].on, None).0)
             .collect();
         lines.extend(&angles);
         let inner = if branches.is_empty() {
@@ -108,16 +122,27 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
             from[c] = [x - on * cos, y - on * sin];
             all.push(([x, y], radius));
         }
-        placed.clear();
+        placed = Placed::default();
+        let mut shape = vec![([0.0; 2], inner)];
         for (&c, &angle) in branches.iter().zip(&angles) {
-            let Round { on, radius } = rounds[c];
-            let (angle, far, clear) = room.place(&mut placed, inner, radius, Some(angle));
+            let parts = std::mem::take(&mut shapes[c]);
+            let (angle, far, clear) =
+                room.place(&mut placed, inner, &parts, rounds[c].on, Some(angle));
             let (sin, cos) = angle.sin_cos();
-            from[c] = [(far - on) * cos, (far - on) * sin];
+            from[c] = [far * cos, far * sin];
             lined[c] = clear;
-            all.push(([far * cos, far * sin], radius));
+            for &([x, y], radius) in &parts {
+                let circle = ([from[c][0] + x * cos - y * sin, from[c][1] + x * sin + y * cos], radius);
+                shape.push(circle);
+                all.push(circle);
+            }
         }
         rounds[n] = around(&all);
+        let kept = SHAPED.iter().find(|&&(least, _)| dots[n] >= least);
+        if let Some(&(_, most)) = kept.filter(|_| !branches.is_empty()) {
+            merge(&mut shape, most);
+            shapes[n] = shape;
+        }
     }
     let mut at = vec![[0.0f32; 2]; nodes.len()];
     let mut heading = vec![0.0f32; nodes.len()];
@@ -144,15 +169,23 @@ struct Room {
     back: bool,
 }
 
+/// The branches that stand around a folder: their circles, and where their dots are.
+#[derive(Default)]
+struct Placed {
+    circles: Vec<Circle>,
+    dots: Vec<[f32; 2]>,
+}
+
 impl Room {
-    /// Sets a branch that reaches `radius` round its middle where it comes nearest, outside
-    /// `inner` and clear of those `placed`: the way there, how far, and whether the line to it
-    /// crosses none. `told` is taken where it serves.
+    /// Sets a branch of these circles, its dot where it comes nearest, outside `inner` and
+    /// clear of those `placed`: the way there, how far the dot, and whether the line to it
+    /// crosses none. Its middle is `on` straight from its dot. `told` is taken where it serves.
     fn place(
         &self,
-        placed: &mut Vec<Circle>,
+        placed: &mut Placed,
         inner: f32,
-        radius: f32,
+        parts: &[Circle],
+        on: f32,
         told: Option<f32>,
     ) -> (f32, f32, bool) {
         let mut best: Option<(bool, f32, f32, f32)> = None;
@@ -161,29 +194,40 @@ impl Room {
             let step = k.div_ceil(2) as f32 * TAU / WAYS as f32;
             if k % 2 == 0 { -step } else { step }
         });
+        let mut hidden: Vec<(f32, f32)> = Vec::new();
         for angle in told.into_iter().chain(tried) {
             let (sin, cos) = angle.sin_cos();
-            let mut hidden: Vec<(f32, f32)> = placed
-                .iter()
-                .filter_map(|&([x, y], other)| {
-                    let along = x * cos + y * sin;
-                    let off = x * sin - y * cos;
+            let turned = |[x, y]: [f32; 2]| [x * cos - y * sin, x * sin + y * cos];
+            hidden.clear();
+            for &(part, radius) in parts {
+                let part = turned(part);
+                let patch = ([0.0; 2], inner);
+                for &([x, y], other) in placed.circles.iter().chain([&patch]) {
+                    let w = [part[0] - x, part[1] - y];
+                    let along = w[0] * cos + w[1] * sin;
+                    let off = w[0] * sin - w[1] * cos;
                     let reach = other + radius + self.gap;
                     let half = (reach * reach - off * off).sqrt();
-                    (half > 0.0).then_some((along - half, along + half))
-                })
-                .collect();
+                    if half > 0.0 {
+                        hidden.push((-along - half, -along + half));
+                    }
+                }
+            }
             hidden.sort_by(|a, b| a.0.total_cmp(&b.0));
-            let far = hidden.iter().fold(inner + radius + self.gap, |far, &(a, b)| {
+            let far = hidden.iter().fold(inner + self.gap, |far, &(a, b)| {
                 if far > a && far < b { b } else { far }
             });
-            let at = [far * cos, far * sin];
-            let crosses = placed.iter().any(|&(p, other)| {
-                off_line(at, p) < other + self.gap / 2.0 || off_line(p, at) < radius + self.gap / 2.0
+            let dot = [far * cos, far * sin];
+            let crosses = placed.circles.iter().any(|&(p, other)| {
+                off_line(dot, p) < other + self.gap / 2.0
+            }) || parts.iter().any(|&(part, radius)| {
+                let [x, y] = turned(part);
+                let at = [dot[0] + x, dot[1] + y];
+                let behind = if at[0] < 0.0 { at[1].abs() } else { at[0].hypot(at[1]) };
+                (self.back && behind < radius + self.gap / 2.0)
+                    || placed.dots.iter().any(|&p| off_line(p, at) < radius + self.gap / 2.0)
             });
-            let behind = if at[0] < 0.0 { at[1].abs() } else { at[0].hypot(at[1]) };
-            let crosses = crosses || (self.back && behind < radius + self.gap / 2.0);
-            let cost = (at[0] / self.aspect).hypot(at[1]);
+            let cost = ((far + on) * cos / self.aspect).hypot((far + on) * sin);
             if best.is_none_or(|(c, least, ..)| (crosses, cost) < (c, least - 0.01)) {
                 best = Some((crosses, cost, angle, far));
             }
@@ -192,8 +236,43 @@ impl Room {
             }
         }
         let (crosses, _, angle, far) = best.expect("some way was tried");
-        placed.push(([far * angle.cos(), far * angle.sin()], radius));
+        let (sin, cos) = angle.sin_cos();
+        let dot = [far * cos, far * sin];
+        placed.dots.push(dot);
+        placed.circles.extend(parts.iter().map(|&([x, y], radius)| {
+            ([dot[0] + x * cos - y * sin, dot[1] + x * sin + y * cos], radius)
+        }));
         (angle, far, !crosses)
+    }
+}
+
+/// Draws the smallest circles into others until only `most` are left, which still cover them.
+fn merge(circles: &mut Vec<Circle>, most: usize) {
+    let both = |(a, r): Circle, (b, s): Circle| -> Circle {
+        let far = (b[0] - a[0]).hypot(b[1] - a[1]);
+        if far + s <= r {
+            (a, r)
+        } else if far + r <= s {
+            (b, s)
+        } else {
+            let radius = (far + r + s) / 2.0;
+            let t = (radius - r) / far;
+            ([a[0] + (b[0] - a[0]) * t, a[1] + (b[1] - a[1]) * t], radius)
+        }
+    };
+    circles.sort_by(|a, b| b.1.total_cmp(&a.1));
+    while circles.len() > most {
+        let small = circles.pop().expect("more than are kept");
+        let into = (0..circles.len())
+            .min_by(|&a, &b| {
+                let grown = |n: usize| {
+                    let (_, r) = both(circles[n], small);
+                    r * r - circles[n].1 * circles[n].1
+                };
+                grown(a).total_cmp(&grown(b))
+            })
+            .expect("at least one is kept");
+        circles[into] = both(circles[into], small);
     }
 }
 
