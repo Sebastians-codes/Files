@@ -4,12 +4,12 @@ use crate::zip::tests::zipped;
 const CONTAINER: &str = r#"<?xml version="1.0"?><container><rootfiles>
     <rootfile full-path="OPS/book.opf"/></rootfiles></container>"#;
 
-fn chapter(title: &str, body: &str) -> String {
+pub(super) fn chapter(title: &str, body: &str) -> String {
     format!("<html><head><title>{title}</title></head><body><h1>{title}</h1>{body}</body></html>")
 }
 
 /// A book of these chapters, with a list of contents, and `more` files besides.
-fn book(chapters: &[(&str, String)], more: &[(&str, &[u8])]) -> Vec<u8> {
+pub(super) fn book(chapters: &[(&str, String)], more: &[(&str, &[u8])]) -> Vec<u8> {
     let items = |one: &dyn Fn(usize, &str) -> String| -> String {
         chapters.iter().enumerate().map(|(i, (title, _))| one(i, title)).collect()
     };
@@ -50,7 +50,7 @@ fn small() -> Vec<u8> {
     book(&[("One", first), ("Two", second)], &[])
 }
 
-fn put(rig: &Rig, name: &str, bytes: &[u8]) -> PathBuf {
+pub(super) fn put(rig: &Rig, name: &str, bytes: &[u8]) -> PathBuf {
     let path = rig.folder.join(name);
     fs::write(&path, bytes).unwrap();
     path

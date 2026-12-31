@@ -9,7 +9,7 @@ use crate::preview::tones::Tones;
 
 /// A PDF of `pages`, each with its lines in a large type, and chapters with the pages they
 /// begin on.
-fn pdf(pages: &[&[&str]], chapters: &[(&str, usize)], extra: &str) -> String {
+pub(super) fn pdf(pages: &[&[&str]], chapters: &[(&str, usize)], extra: &str) -> String {
     let (first, marks) = (4, 4 + 2 * pages.len());
     let kids: String = (0..pages.len()).map(|at| format!("{} 0 R ", first + 2 * at)).collect();
     let mut objects = vec![
@@ -194,6 +194,23 @@ fn words_are_found_in_a_paper_and_copied_from_it() {
         _ => None,
     });
     assert_eq!(copied.as_deref(), Some("Bees and\nbeans here"));
+}
+
+#[test]
+fn a_drag_over_a_page_copies_its_words() {
+    let mut rig = Rig::with_pictures("paper-drag");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.mouse(MouseKind::Press, 2, 2);
+    // its words are read once somebody begins to select
+    rig.settle();
+    rig.mouse(MouseKind::Motion, 56, 9);
+    rig.settle();
+    rig.mouse(MouseKind::Release, 56, 9);
+    assert_eq!(rig.copied().as_deref(), Some("The first page"));
+    rig.press(KeyEvent::of(Key::Escape));
+    assert_eq!(rig.copied(), None);
 }
 
 #[test]
