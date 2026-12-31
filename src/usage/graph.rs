@@ -322,6 +322,8 @@ pub(super) struct Graph {
     opened: HashMap<u64, u32>,
     /// The dots are new and have no places of their own yet.
     loose: bool,
+    /// The camera that shows all of it.
+    all: Option<Camera>,
     shift: Option<Shift>,
     press: Option<Press>,
     glide: Option<(AnimId, [Camera; 2])>,
@@ -382,11 +384,7 @@ impl Graph {
         }
         self.bodies = bodies;
         (self.loose, self.shift) = (true, None);
-        if was.is_empty() {
-            self.room = [0.0; 2];
-        }
         self.glide = None;
-        
     }
 
     /// The places the dots belong at in a chart of this size, and the camera that shows them
@@ -437,6 +435,7 @@ impl Graph {
             (body.at, body.radius) = (at, radius);
             (body.lined, body.crowded) = (lined, crowded);
         }
+        self.all = Some(camera);
         if !self.moved {
             self.camera = Some(camera);
         }
@@ -684,7 +683,29 @@ impl Graph {
 
     /// The camera that shows all of it.
     fn whole(&self) -> Camera {
-        self.places().2
+        // kept from the placing: a great many take seconds to place
+        self.all.unwrap_or_else(|| self.places().2)
+    }
+
+    /// Takes the chart's size, placing the dots for it where that is quick or not done yet.
+    fn shape_to(&mut self, room: [f32; 2]) {
+        let first = self.camera.is_none();
+        if first || room != self.room {
+            let was = std::mem::replace(&mut self.room, room);
+            // another shape of chart is another shape of web, but placing a great many again
+            // would hold the window: they are only looked at from nearer or further
+            if first || self.dots.len() <= MANY || was.iter().any(|&side| side <= 0.0) {
+                self.settle();
+            } else {
+                for camera in self.camera.iter_mut().chain(self.all.iter_mut()) {
+                    let by = (room[0] / was[0]).min(room[1] / was[1]);
+                    let [x, y] = [0, 1].map(|axis| room[axis] / 2.0);
+                    camera.x = x + (camera.x - was[0] / 2.0) * by;
+                    camera.y = y + (camera.y - was[1] / 2.0) * by;
+                    camera.zoom *= by;
+                }
+            }
+        }
     }
 
     pub(super) fn paint(
@@ -698,26 +719,8 @@ impl Graph {
             return;
         }
         let units = canvas.units();
-        let room = units.of(area.w, area.h);
         (self.row, self.column) = (units.row, units.of(1, 0)[0]);
-        if room != self.room {
-            let was = self.room;
-            if let Some(camera) = &mut self.camera {
-                camera.x += (room[0] - self.room[0]) / 2.0;
-                camera.y += (room[1] - self.room[1]) / 2.0;
-            }
-            self.room = room;
-            // another shape of chart is another shape of web, but placing a great many again
-            // would hold the window: they are only looked at from nearer or further
-            if self.dots.len() <= MANY {
-                self.settle();
-            } else if let Some(camera) = &mut self.camera {
-                let by = (room[0] / was[0]).min(room[1] / was[1]);
-                let [x, y] = [room[0] / 2.0, room[1] / 2.0];
-                (camera.x, camera.y) = (x + (camera.x - x) * by, y + (camera.y - y) * by);
-                camera.zoom *= by;
-            }
-        }
+        self.shape_to(units.of(area.w, area.h));
         let Some(camera) = self.camera else { return };
         self.lay(lit);
         let labels = self.names(canvas, area, inks, camera, lit);
@@ -776,7 +779,7 @@ impl Graph {
             // the top of a cell has no ink, so a dot may reach a little into it
             let last = units.cell([x + radius, (y + radius - 0.6).max(y)]);
             for row in first.y..=last.y {
-                taken.fill(first.x, row, last.x - first.x + 1, DOT);
+                taken.fill(first.x, row, last.x.saturating_sub(first.x).saturating_add(1), DOT);
             }
         }
         // nor over a line, where that can be helped
@@ -910,7 +913,7 @@ impl Graph {
         cx: &mut Tree<'_, A, E>,
         pointed: Option<u32>,
     ) {
-        if self.loose && self.room[0] > 0.0 {
+        if self.loose && self.camera.is_some() {
             self.loose = false;
             let (Packed { at: to, lined, crowded }, radii, camera) = self.places();
             let found = radii.into_iter().zip(lined).zip(crowded);
@@ -1116,12 +1119,14 @@ impl Taken {
         Self { cells: vec![FREE; (width * height).max(0) as usize], width }
     }
 
+    /// The cells of a row from `x` on, as many as lie inside: any numbers will do.
     fn row(&mut self, x: i32, y: i32, columns: i32) -> &mut [u8] {
         let rows = self.cells.len() as i32 / self.width.max(1);
         if !(0..rows).contains(&y) {
             return &mut [];
         }
-        let (from, to) = (x.clamp(0, self.width), (x + columns).clamp(0, self.width));
+        let from = x.clamp(0, self.width);
+        let to = x.saturating_add(columns).clamp(from, self.width);
         &mut self.cells[(y * self.width + from) as usize..(y * self.width + to) as usize]
     }
 
@@ -1138,10 +1143,10 @@ impl Taken {
     /// Takes the cells for a name at `at` where there is nothing worse than `over`: free cells
     /// only, lines too, or dots as well. Never another name.
     fn place(&mut self, at: Point, columns: i32, over: u8) -> Option<Point> {
-        if at.x < 0 || at.x + columns > self.width {
+        if at.x < 0 || at.x.saturating_add(columns) > self.width {
             return None;
         }
-        let apart = self.row(at.x - 1, at.y, columns + 2).iter().all(|&has| has != NAME);
+        let apart = self.row(at.x - 1, at.y, columns.saturating_add(2)).iter().all(|&has| has != NAME);
         let fits = |has: u8| match over {
             FREE => has == FREE,
             LINE => has == FREE || has == LINE,
@@ -1195,6 +1200,39 @@ mod tests {
         let dots = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most));
         assert_eq!(dots.len(), 1 + 2 + 3040);
         assert!(dots.iter().all(|d| d.shape != Shape::Rest));
+    }
+
+    #[test]
+    fn a_great_many_keep_the_charts_size_while_placed_beside_the_window_and_after() {
+        let folders = (0..25).map(|n| folder(&format!("f{n}"), 2_000));
+        let middle = Piece::folder("r", folders.collect());
+        let seen = Graph { room: [92.0, 104.0], row: 4.0, column: 2.0, ..Graph::default() };
+        // as the thread beside the window makes it
+        let mut graph = seen.afresh().expect("the size is known");
+        graph.sync(&middle, &[], 0, 46 * 26);
+        graph.settle();
+        assert!(graph.dots.len() > MANY);
+        assert_eq!(graph.room, seen.room);
+        for room in [[92.0, 104.0], [240.0, 224.0], [20.0, 16.0], [92.0, 104.0]] {
+            graph.shape_to(room);
+            let c = graph.camera.expect("placed");
+            assert!([c.x, c.y].iter().all(|v| v.abs() < 1e6), "{room:?} {c:?}");
+            assert!((0.001..=MOST_ZOOM).contains(&c.zoom), "{room:?} {c:?}");
+            assert_eq!(graph.room, room);
+        }
+    }
+
+    #[test]
+    fn a_name_far_outside_takes_no_cells() {
+        let mut taken = Taken::new(46, 4);
+        for x in [i32::MIN, -5, 46, i32::MAX - 2, i32::MAX] {
+            for y in [i32::MIN, 0, 2, i32::MAX] {
+                assert_eq!(taken.place(Point::new(x, y), 7, NAME), None);
+                taken.fill(x, y, 7, DOT);
+                taken.line(x, y);
+            }
+        }
+        assert!(taken.place(Point::new(3, 1), 7, FREE).is_some());
     }
 
     #[test]
