@@ -101,7 +101,10 @@ impl Contents {
         let Surface { tones, ground, masks } = *surface;
         let plain = TextStyle { fg: tones.text, bg: ground, bold: false };
         let dim = TextStyle { fg: tones.dim, ..plain };
-        canvas.vline(area.right() - 2, area.y, area.h, tones.track, '│');
+        // written row by row: a line drawn without a ground takes the panel's
+        for y in area.y..area.bottom() {
+            canvas.text(area.right() - 2, y, "│", TextStyle { fg: tones.track, ..plain });
+        }
         canvas.scrolls(Rect { w: area.w - 3, ..area }, self.rows.first());
         let shown = self.chapters.iter().enumerate().skip(self.rows.first() as usize);
         for (y, (number, chapter)) in (area.y..area.bottom()).zip(shown) {

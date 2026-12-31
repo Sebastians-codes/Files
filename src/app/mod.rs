@@ -221,6 +221,7 @@ pub enum Msg {
     Preview(PreviewEvent),
     /// The viewer, on these files.
     View(open::Way),
+    ViewedWay(open::Way),
     Viewed(ViewerEvent),
     /// The line between the folder and the preview was moved.
     PreviewSized,
@@ -357,6 +358,8 @@ pub struct Files {
     /// The file the preview or the viewer was last given, as it was then.
     previewing: Previewed,
     open: Option<open::Open>,
+    /// How many files were opened: what comes late is told by it.
+    turn: u64,
     types: Types,
     thumbs: Thumbs,
     /// Set while the half not in use is drawn or scrolled.
@@ -1551,6 +1554,7 @@ impl App for Files {
             }
             Msg::Preview(event) => self.previewed(ui, event),
             Msg::View(way) => self.view(ui, way),
+            Msg::ViewedWay(way) => self.viewed_way(ui, way),
             Msg::Viewed(event) => self.viewed(ui, event),
             Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Search => self.open_find(ui, Within::Names),
@@ -1881,6 +1885,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         known: HashMap::new(),
         previewing: None,
         open: None,
+        turn: 0,
         types,
         thumbs,
         permissions: Default::default(),

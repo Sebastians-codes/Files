@@ -479,9 +479,6 @@ impl Preview {
         });
     }
 
-    /// It is to have `size` cells, all of the window if it is to be `whole`. What is on the screen
-    /// stays as it is until there is a picture for that, a few milliseconds and [`HOLDS`] at
-    /// most: then [`PreviewEvent::Filled`] says so. Asked again before that, all stays as it is.
     /// Whether what shows is read, a text or a paper, rather than looked at.
     pub fn is_read(&self) -> bool {
         matches!(
@@ -490,6 +487,9 @@ impl Preview {
         )
     }
 
+    /// It is to have `size` cells, all of the window if it is to be `whole`. What is on the screen
+    /// stays as it is until there is a picture for that, a few milliseconds and [`HOLDS`] at
+    /// most: then [`PreviewEvent::Filled`] says so. Asked again before that, all stays as it is.
     pub fn fill<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, whole: bool, size: Size) {
         let Rect { w, h, .. } = self.areas(size).content;
         let Content::Media(stage) = &mut self.content else { return self.fill_now(cx, whole) };

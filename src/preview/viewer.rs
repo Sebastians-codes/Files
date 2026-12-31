@@ -116,6 +116,22 @@ impl Viewer {
         self.paths.get(self.at).map_or(Path::new(""), |path| path)
     }
 
+    /// Goes through `paths` from here on; `at` is the file on the screen among them.
+    pub fn set_way<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, ViewerEvent>,
+        paths: Vec<PathBuf>,
+        at: usize,
+    ) where
+        A::Msg: Send,
+    {
+        self.paths = paths;
+        self.at = at;
+        self.strip.go(at as f32);
+        self.look_ahead(cx);
+        cx.ui.repaint();
+    }
+
     /// Offers to open the file on the screen in the program of this name.
     pub fn set_program<A: App>(
         &mut self,

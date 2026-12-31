@@ -457,6 +457,10 @@ fn in_the_viewer_the_bar_and_the_chapters_stand_on_its_ground() {
     assert_eq!(ground(&rig, 2, row(&rig, "Start")), tones.body);
     assert_eq!(ground(&rig, 2, row(&rig, "Last words")), tones.stage);
 
+    // the line beside them stands on the same ground
+    let line = column(&rig, row(&rig, "Start"), '│');
+    assert_eq!(ground(&rig, line, row(&rig, "Start")), tones.stage);
+
     // a sign lights under the pointer and goes out with it
     let next = column(&rig, y, '›');
     let ink = |rig: &Rig| rig.ui.screen().get(next, y).unwrap().fg;

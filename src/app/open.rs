@@ -1,8 +1,11 @@
 //! Opening a file: in the viewer where the preview can show its kind, else with the program the
 //! desktop has for it. A file the viewer shows can be handed to that program from there.
 
+use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc;
+use std::time::Duration;
 use std::time::SystemTime;
 
 use qxtui::Point;
@@ -85,6 +88,8 @@ pub struct Way {
     has_strip: bool,
     /// Whether the desktop's program takes the first file if it can't be read after all.
     hands_on: bool,
+    /// Which opening it belongs to.
+    turn: u64,
 }
 
 /// The viewer that is open.
@@ -95,7 +100,11 @@ pub struct Open {
     hands_on: Option<PathBuf>,
     /// The desktop's program for the file on the screen.
     program: Option<Program>,
+    turn: u64,
 }
+
+/// How long the menu of a row waits for the desktop's program before it opens without it.
+const MENU_WAITS: Duration = Duration::from_secs(1);
 
 fn is_media(category: Category) -> bool {
     matches!(category, Category::Picture | Category::Video | Category::Sound)
@@ -163,6 +172,8 @@ impl Files {
         let listing = self.tab().usage.is_none().then(|| self.listing());
         let shown = listing.and_then(|listing| listing.shown.clone());
         let marked = listing.map(|listing| listing.picked().clone()).unwrap_or_default();
+        self.turn += 1;
+        let turn = self.turn;
         std::thread::spawn(move || {
             let kind = here.then(|| preview::kind_of(&path, &types)).flatten();
             if kind.is_some_and(|kind| kind.has_view()) || !hands_on {
@@ -170,8 +181,18 @@ impl Files {
                     preview::kind_of(path, &types).is_some_and(|kind| kind.has_view())
                 };
                 let is_media = kind.is_some_and(|kind| kind.is_media());
-                let way = way(path, is_media, shown.as_ref(), &marked, is_read);
-                sender.post(Msg::View(Way { hands_on, ..way }));
+                // the file shows at once; its neighbours whose names say nothing are looked
+                // into after, which takes long in a large folder
+                let unnamed = Cell::new(false);
+                let named = way(path.clone(), is_media, shown.as_ref(), &marked, |_| {
+                    unnamed.set(true);
+                    false
+                });
+                sender.post(Msg::View(Way { hands_on, turn, ..named }));
+                if unnamed.get() {
+                    let all = way(path, is_media, shown.as_ref(), &marked, is_read);
+                    sender.post(Msg::ViewedWay(Way { turn, ..all }));
+                }
             } else if let Err(error) = start(&dirs, path) {
                 sender.post(Msg::Say(error));
             }
@@ -198,8 +219,21 @@ impl Files {
         let path = viewer.path().to_owned();
         let viewer = ui.open(viewer);
         ui.on(viewer, |event| Some(Msg::Viewed(event)));
-        self.open = Some(Open { viewer, ids: way.ids, hands_on, program: None });
+        self.open = Some(Open { viewer, ids: way.ids, hands_on, program: None, turn: way.turn });
         self.seek_program(ui, path);
+    }
+
+    /// Has the open viewer go through all of its neighbours, now that they are known.
+    pub fn viewed_way(&mut self, ui: &mut Ui<Self>, way: Way) {
+        let Some(open) = &mut self.open else { return };
+        if open.turn != way.turn {
+            return;
+        }
+        let viewer = open.viewer;
+        let Some(path) = ui.get(viewer).map(|viewer| viewer.path().to_owned()) else { return };
+        let Some(at) = way.paths.iter().position(|one| *one == path) else { return };
+        open.ids = way.ids;
+        ui.with(self, viewer, |viewer, cx| viewer.set_way(cx, way.paths, at));
     }
 
     fn seek_program(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
@@ -235,9 +269,16 @@ impl Files {
         };
         let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
         let types = self.types.clone();
+        let (found, looked) = mpsc::channel();
+        let asked = path.clone();
         std::thread::spawn(move || {
-            let is_viewed = preview::kind_of(&path, &types).is_some_and(|kind| kind.has_view());
-            let program = is_viewed.then(|| program_for(&dirs, &path)).flatten();
+            let is_viewed = preview::kind_of(&asked, &types).is_some_and(|kind| kind.has_view());
+            let program = is_viewed.then(|| program_for(&dirs, &asked)).flatten();
+            let _ = found.send(program);
+        });
+        // a disk that doesn't answer must not keep the menu away
+        std::thread::spawn(move || {
+            let program = looked.recv_timeout(MENU_WAITS).ok().flatten();
             sender.post(Msg::RowMenu(at, path, program));
         });
     }
@@ -440,6 +481,7 @@ mod tests {
         let (mut ui, mut app, _) = among("open-read", &files, "a.txt");
         key(&mut ui, &mut app, Key::Enter);
         says(&mut ui, &mut app, "first words");
+        until(&mut ui, &mut app, |app| app.open.as_ref().is_some_and(|open| open.ids.len() == 4));
         // `note` is the folder's own, `c` is empty, and neither name says what it is
         assert_eq!(way_of(&ui, &app), ["a.txt", "c", "f.md", "note"]);
         for stays in [Key::Down, Key::Up] {
