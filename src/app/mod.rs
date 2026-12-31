@@ -1,6 +1,7 @@
 //! The window.
 
 mod actions;
+mod ajar;
 mod before;
 #[cfg(test)]
 mod blinks;
@@ -11,22 +12,27 @@ mod find;
 mod folder_art;
 mod format;
 mod halves;
+mod image;
 mod inside;
 mod jobs;
 mod kept;
 mod kind;
 mod lanes;
+mod letters;
 mod model;
 mod open;
 mod paint;
+mod pale;
 mod pathbar;
 mod peek;
 mod places;
+mod prints;
 mod props;
 mod rename_many;
 mod rows;
 mod settings_page;
 mod sidebar;
+mod taken;
 mod thumbs;
 mod views;
 
@@ -206,12 +212,21 @@ pub enum Msg {
     Stir(PathBuf),
     Again(PathBuf),
     /// A folder's own picture, painted, then once painting it shows it.
-    Painted(PathBuf, peek::Look, folder_art::Image),
+    Painted(PathBuf, peek::Look, image::Image),
     Drawn(PathBuf, peek::Look, Picture),
     /// The picture of folders with nothing to show.
     Plain(peek::Look, Picture),
     /// How far up what has just been found in a folder has come.
     Rise(PathBuf, f32),
+    /// How far a folder that a drop would go into is open.
+    Ajar(PathBuf, f32),
+    /// Paler pictures of what is cut or dragged are made, then one is there.
+    Paled(pale::Made),
+    Pale(thumbs::Of, Picture, Size),
+    /// The letters of a drag's look are drawn.
+    Lettered,
+    /// The look of the drag with this number; `None`: it is taking long.
+    Dressed(u32, Option<taken::Made>),
     CutOff(Vec<ops::Unfinished>),
     Offered(Id<Modal<Files>>, Option<usize>),
     Quit,
@@ -334,7 +349,9 @@ pub struct Files {
     /// The preview shows.
     side: bool,
     pictures: Pictures,
+    pales: pale::Pales,
     peeks: Peeks,
+    ajar: Vec<ajar::Ajar>,
     /// The user's folders that carry a sign, by where they are.
     known: HashMap<PathBuf, PlaceKind>,
     permissions: actions::Permissions,
@@ -376,6 +393,7 @@ pub struct Files {
     says: Option<String>,
     /// The folder a drag rests on, and the wait before it opens.
     rest: Option<((PathBuf, Option<bool>), qxtui::anim::AnimId)>,
+    taken: taken::Taken,
 }
 
 impl Files {
@@ -1547,9 +1565,17 @@ impl App for Files {
             Msg::PreviewSized => self.keep_preview_size(ui),
             Msg::Search => self.open_find(ui, Within::Names),
             Msg::Thumb(of, thumb) => self.pictured(ui, of, thumb),
-            Msg::Pictured(of, picture, size) => self.pictures.made(of, Some((picture, size))),
+            Msg::Pictured(of, picture, size) => {
+                self.pales.stale(&of.0);
+                self.pictures.made(of, Some((picture, size)));
+            }
             Msg::Unpictured(of) => self.pictures.gone(&of),
             Msg::Fetched if self.before.is_none() => return,
+            Msg::Lettered => return,
+            Msg::Paled(made) => return self.paled(ui, made),
+            Msg::Pale(of, picture, size) => self.pale_came(&of, picture, size),
+            Msg::Ajar(path, open) => self.swung(&path, open),
+            Msg::Dressed(turn, made) => return self.dressed(ui, turn, made),
             Msg::Fetched => {}
             Msg::Late => self.go_over(ui),
             Msg::Peek(of, found) => self.peeked(ui, of, found),
@@ -1878,7 +1904,9 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         panes,
         side: shows,
         pictures,
+        pales: Default::default(),
         peeks,
+        ajar: Vec::new(),
         known: HashMap::new(),
         previewing: None,
         open: None,
@@ -1899,6 +1927,7 @@ fn build(ui: &mut Ui<Files>, env: Env, start: PathBuf) -> Files {
         spot: Default::default(),
         says: None,
         rest: None,
+        taken: Default::default(),
         #[cfg(test)]
         asked_to_quit: 0,
     };
@@ -3040,7 +3069,7 @@ pub(super) mod tests {
     }
 
     /// Until what was asked for shows and is laid out.
-    fn frames(ui: &mut Ui<Files>, app: &mut Files) {
+    pub(super) fn frames(ui: &mut Ui<Files>, app: &mut Files) {
         until(ui, app, |app| app.before.is_none());
         for _ in 0..3 {
             ui.frame(app, &mut Vec::new());
@@ -3096,7 +3125,7 @@ pub(super) mod tests {
     }
 
     /// Two halves, the right one in `box`, which holds `inner`, and in use.
-    fn two_halves(test: &str) -> (Ui<Files>, Files, PathBuf) {
+    pub(super) fn two_halves(test: &str) -> (Ui<Files>, Files, PathBuf) {
         let (mut ui, mut app, home) = window(test);
         std::fs::write(home.join("box/inner"), "y").unwrap();
         app.settings.ask_trash = false;
@@ -3538,7 +3567,7 @@ pub(super) mod tests {
     }
 
     /// A window over `box`, `note` and `other`, in a list.
-    fn carrying(test: &str) -> (Ui<Files>, Files, PathBuf) {
+    pub(super) fn carrying(test: &str) -> (Ui<Files>, Files, PathBuf) {
         let (mut ui, mut app, home) = window_with(test, "view = details\n");
         std::fs::write(home.join("other"), "y").unwrap();
         app.settings.ask_trash = false;

@@ -114,6 +114,12 @@ impl Listing {
         entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
     }
 
+    /// The bytes of the files among [`Listing::targets`].
+    pub fn taken_bytes(&self) -> u64 {
+        let lone = self.lone_row().and_then(|at| self.entry(at)).filter(|e| !e.is_folder());
+        lone.and_then(|e| e.facts).map_or_else(|| self.picked_bytes(), |facts| facts.size)
+    }
+
     /// Whether there is a folder among [`Listing::targets`].
     pub fn targets_hold_folder(&self) -> bool {
         let Some(shown) = &self.shown else { return false };
