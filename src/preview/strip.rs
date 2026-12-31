@@ -140,6 +140,8 @@ pub struct Strip {
     area: Rect,
     screen: Option<(Picture, Frames, Size)>,
     drawn: bool,
+    /// Its picture is a new one that has no frame yet.
+    is_bare: bool,
 }
 
 impl Strip {
@@ -155,6 +157,7 @@ impl Strip {
             area: Rect::default(),
             screen: None,
             drawn: false,
+            is_bare: false,
         }
     }
 
@@ -170,13 +173,15 @@ impl Strip {
     }
 
     /// Draws it for `files` into the cells of `room`, and has their pictures fetched. `at` is
-    /// the file shown. `false` when the terminal has no memory for it now.
+    /// the file shown, `is_seen` whether the row is on the screen. `false` when the terminal has
+    /// no memory for it now.
     pub fn draw<A: App, E: 'static>(
         &mut self,
         cx: &mut Cx<'_, A, E>,
         room: Rect,
         files: &[PathBuf],
         at: usize,
+        is_seen: bool,
     ) -> bool
     where
         A::Msg: Send,
@@ -209,12 +214,16 @@ impl Strip {
         self.area = area;
         let mut bytes = vec![0; size.w as usize * size.h as usize * 4];
         self.compose(&mut Pixels { bytes: &mut bytes, size }, &measure, sides, files);
-        if self.screen.as_ref().is_none_or(|(.., last)| *last != size) {
+        // a terminal may take a frame of a picture nobody sees only once it is seen again, and
+        // shows the one before until then; the first of a new picture it takes at once
+        let is_late = !is_seen && !self.is_bare;
+        if is_late || self.screen.as_ref().is_none_or(|(.., last)| *last != size) {
             let (picture, frames) = cx.ui.video(size, Format::Rgba);
             self.screen = Some((picture, frames, size));
         }
         if let Some((_, frames, _)) = &mut self.screen {
             self.drawn = frames.put(&bytes, size.w as usize * 4);
+            self.is_bare = !self.drawn;
         }
         self.drawn
     }
@@ -326,6 +335,12 @@ impl Strip {
             self.drawn = false;
         }
         true
+    }
+
+    /// Its picture, and the place that was drawn for last if it is the one it has now.
+    #[cfg(test)]
+    pub fn stands(&self) -> (Option<qxtui::core::PictureId>, Option<f32>) {
+        (self.screen.as_ref().map(|(picture, ..)| picture.id()), self.drawn.then_some(self.at))
     }
 
     /// Has the terminal shown again what it lost. Worth a call now and then.

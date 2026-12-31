@@ -66,6 +66,7 @@ const WHEELED: u32 = 6;
 const RESTED: u32 = 7;
 const LEFT: u32 = 8;
 const HELD: u32 = 9;
+const LIT: u32 = 10;
 
 /// Tells a file's MIME type. It may read the disk: the preview calls it in its jobs.
 pub type Types = Arc<dyn Fn(&Path) -> String + Send + Sync>;
@@ -189,6 +190,8 @@ pub struct Preview {
     /// The bar goes when this ends, and by this.
     leaves: Option<AnimId>,
     fading: Option<AnimId>,
+    /// What is written on the bar waits for the frame with the bar's body, at most this long.
+    lights: Option<AnimId>,
     /// Runs since the wheel went on to another file.
     wheeled: Option<AnimId>,
     /// Runs while the pointer has only just come to a sign of the bar.
@@ -247,6 +250,8 @@ enum Said {
     /// Of the content with this number.
     Read(u64, Read),
     Drawn(Arc<Loupe>),
+    /// The terminal has the moving picture of the content with this number.
+    Moving(u64, Picture),
     Sharp(u64, Vec<Arc<Level>>),
     Letters(u64, Option<(Size, Vec<u8>)>),
 }
@@ -320,6 +325,7 @@ impl Preview {
             clock: None,
             leaves: None,
             fading: None,
+            lights: None,
             wheeled: None,
             rests: None,
             begins: None,
@@ -537,6 +543,11 @@ impl Preview {
     /// The file asked for last.
     pub fn path(&self) -> Option<&Path> {
         self.path.as_deref()
+    }
+
+    #[cfg(test)]
+    pub fn expected(&self) -> &[PathBuf] {
+        &self.likely
     }
 
     /// The file on the screen, which is an earlier one while the one asked for is being read.
@@ -1478,6 +1489,7 @@ where
             }
             WHEELED => self.wheeled = None,
             HELD => self.filled(cx),
+            LIT => self.light_up(cx),
             RESTED => {
                 self.rests = None;
                 self.tell();
@@ -1590,7 +1602,12 @@ where
             Said::Playing(number, note) => return self.playing(cx, number, note),
             Said::There(number, seen) => return self.there(cx, number, seen),
             Said::Drawn(loupe) => return self.seen(cx, &loupe),
-            Said::Sharp(part, _) | Said::Letters(part, _) if part != self.part => return,
+            Said::Moving(part, _) | Said::Sharp(part, _) | Said::Letters(part, _)
+                if part != self.part =>
+            {
+                return;
+            }
+            Said::Moving(_, picture) => return self.moved(cx, picture),
             Said::Sharp(_, levels) => return self.sharp(levels),
             Said::Letters(_, drawn) => {
                 self.letters(cx, drawn);
