@@ -1,10 +1,11 @@
 //! The file operations under way: started here, their questions asked, their news taken in.
 
+use std::cmp::Reverse;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use qxtui::core::{Id, Ui};
+use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
 use super::places::ShelfKind;
@@ -27,7 +28,7 @@ pub struct Job {
     /// A tab touched after this keeps its cursor and marks.
     since: u64,
     /// An archive being unpacked and where to, in case it asks for a passphrase.
-    sealed: Option<(PathBuf, PathBuf)>,
+    sealed: Option<(PathBuf, PathBuf, Vec<PathBuf>)>,
     /// It was given a passphrase.
     tried: bool,
     /// It was stopped to ask for the passphrase.
@@ -62,7 +63,7 @@ fn put_in(folder: &Path, steps: &[Step]) -> Vec<OsString> {
     here.filter_map(|path| path.file_name().map(OsStr::to_os_string)).collect()
 }
 
-fn is_locked(error: &str) -> bool {
+pub(super) fn is_locked(error: &str) -> bool {
     ["assphrase", "Wrong password", "encrypted"].iter().any(|why| error.contains(why))
 }
 
@@ -91,7 +92,9 @@ impl Files {
             _ => ("Working", None),
         };
         let sealed = match &op {
-            Op::Extract { archive, into, .. } => Some((archive.clone(), into.clone())),
+            Op::Extract { archive, into, only, .. } => {
+                Some((archive.clone(), into.clone(), only.clone()))
+            }
             _ => None,
         };
         let tried = matches!(&op, Op::Extract { passphrase: Some(_), .. });
@@ -195,7 +198,11 @@ impl Files {
     pub fn answer(&mut self, ui: &mut Ui<Self>, id: u64, chip: Option<usize>) {
         let Some(job) = self.jobs.iter_mut().find(|job| job.id == id) else { return };
         let answer = match chip {
-            None => Answer::Cancel,
+            // Escape: nothing is overwritten and the job goes on; stopping it has its own button
+            None => {
+                job.for_all = false;
+                Answer::Skip
+            }
             Some(chip) => match job.answers.get(chip) {
                 Some(Some(answer)) => *answer,
                 // the one button that is no answer turns "for all" on and off
@@ -223,8 +230,8 @@ impl Files {
             ui.close(modal);
         }
         let locked = job.locked || summary.failed.iter().any(|(_, error)| is_locked(error));
-        if let Some((archive, into)) = job.sealed.filter(|_| locked) {
-            self.ask_passphrase(ui, archive, into, job.tried);
+        if let Some((archive, into, only)) = job.sealed.filter(|_| locked) {
+            self.ask_passphrase(ui, archive, into, only, job.tried);
         } else if let Some((path, error)) = summary.failed.first() {
             let more = summary.failed.len() - 1;
             let others = if more > 0 { format!(" (and {more} more)") } else { String::new() };
@@ -236,6 +243,7 @@ impl Files {
         let mut touched = job.touched;
         touched.extend(disk::touched_in(summary.record.steps()));
         self.recount(&touched);
+        self.weigh_drives(ui);
         let made = job.into.map(|folder| {
             let names = put_in(&folder, summary.record.steps());
             (folder, names)
@@ -255,15 +263,15 @@ impl Files {
         self.each_half(|app, at| {
             let tab = &mut app.tabs[at];
             if let Some((folder, names)) = &made
-                && tab.folder.path() == folder
                 && !names.is_empty()
                 && tab.folder_listing().touched() < job.since
+                && let Some(names) = tab.sought(folder, names)
             {
-                tab.folder_listing().seek_made(names.clone());
+                tab.folder_listing().seek_made(names);
             }
             // where the disk doesn't tell of changes itself
             if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {
-                tab.folder.refresh();
+                tab.refresh();
             }
         });
     }
@@ -362,7 +370,15 @@ impl Files {
             ui.toast("Put it back, or copy it out");
             return;
         }
-        let paths = self.listing().targets();
+        if self.in_archive() {
+            if cut {
+                self.only_looked_into(ui);
+            } else {
+                self.hold_inside(ui);
+            }
+            return;
+        }
+        let paths = self.listing().targets_whole();
         if paths.is_empty() {
             return;
         }
@@ -370,8 +386,10 @@ impl Files {
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
-        ui.toast(format!("{} {what}: paste with Ctrl+V", if cut { "Cut" } else { "Copied" }));
+        let done = if cut { "Cut" } else { "Copied" };
+        ui.toast(format!("{done} {what}{}", self.paste_with(ui)));
         self.held = paths.into_iter().collect();
+        self.held_inside = None;
         self.cut = cut;
     }
 
@@ -384,13 +402,18 @@ impl Files {
             ui.toast("Paste into a folder, not among search results");
             return;
         }
+        if self.held_inside.is_some() {
+            let into = self.place();
+            return self.paste_inside(ui, into);
+        }
         if self.held.is_empty() {
             ui.toast("Nothing to paste");
             return;
         }
         let mut sources: Vec<PathBuf> = self.held.iter().cloned().collect();
-        sources.sort();
-        let into = self.tab().folder.path().to_owned();
+        // what is in another of them before that, which may be a link and the only way to it
+        sources.sort_by_cached_key(|path| (Reverse(path.components().count()), path.clone()));
+        let into = self.place();
         if self.cut {
             self.held.clear();
             self.start(ui, Op::Move { sources, into });
@@ -404,19 +427,24 @@ impl Files {
         if self.tab().shelf.is_some() {
             return self.shelf_delete(ui);
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         self.trash_these(ui, paths, self.settings.ask_trash);
     }
 
     /// Moves these to the trash, after asking if `ask` says so.
-    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, ask: bool) {
+    pub fn trash_these(
+        &mut self,
+        ui: &mut Ui<Self>,
+        paths: Vec<PathBuf>,
+        ask: bool,
+    ) -> Option<WidgetId> {
         if paths.is_empty() {
-            return;
+            return None;
         }
         if !ask {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
-            return;
+            return None;
         }
         let what = match paths.as_slice() {
             [one] => format!("“{}”", shown(one)),
@@ -430,6 +458,7 @@ impl Files {
             ModalEvent::Chip(_) => Some(Msg::Close(modal)),
             _ => None,
         });
+        Some(modal.into())
     }
 
     /// Asks before what cannot be undone.
@@ -437,27 +466,38 @@ impl Files {
         if self.tab().shelf.is_some() {
             return self.shelf_delete(ui);
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
+        self.ask_delete(ui, paths, Vec::new());
+    }
+
+    /// The question before these are deleted for good, with what is `told` of them.
+    pub(super) fn ask_delete(
+        &mut self,
+        ui: &mut Ui<Self>,
+        paths: Vec<PathBuf>,
+        told: Vec<String>,
+    ) -> Option<WidgetId> {
         let what = match paths.as_slice() {
-            [] => return,
+            [] => return None,
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
-        let modal = ui.open(
-            Modal::new(format!("Delete {what} for good?"))
-                .line("This cannot be undone.")
-                .chip("Keep")
-                .chip("Delete"),
-        );
+        let modal = Modal::new(format!("Delete {what} for good?"));
+        let modal = told.into_iter().fold(modal, Modal::line);
+        let modal = ui.open(modal.line("This cannot be undone.").chip("Keep").chip("Delete"));
         let mut paths = Some(paths);
         ui.on(modal, move |event| match event {
             ModalEvent::Chip(1) => paths.take().map(|paths| Msg::Delete(Some(modal), paths)),
             ModalEvent::Chip(_) => Some(Msg::Close(modal)),
             _ => None,
         });
+        Some(modal.into())
     }
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         if self.shelf_kind() == Some(ShelfKind::Trash) {
             ui.toast("Put it back first");
             return;
@@ -489,8 +529,12 @@ impl Files {
             ui.toast("Make it in a folder, not among search results");
             return;
         }
-        let into = self.tab().folder.path().to_owned();
-        let title = if folder { "New folder" } else { "New file (end with / for a folder)" };
+        let into = self.place();
+        let within = self.said_of(&into).map_or_else(String::new, |said| format!(" in {said}"));
+        let title = match folder {
+            true => format!("New folder{within}"),
+            false => format!("New file{within} (end with / for a folder)"),
+        };
         let prompt = ui.open(Prompt::new(title, "name"));
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(name) => Some(Msg::Made(into.clone(), name.clone(), folder)),

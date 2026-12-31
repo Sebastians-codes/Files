@@ -96,6 +96,7 @@ impl Film {
             cache: at.join("cache"),
             settings: at.join("config/files"),
             runtime: at.join("run"),
+            program: at.join("files"),
         };
         let mut ui = Ui::new(SCREEN.w, SCREEN.h);
         let app = build(&mut ui, env, home.clone());
@@ -465,4 +466,42 @@ fn folders_keep_their_signs_until_their_tiles_change_size() {
         widths.push(width(&film));
     }
     assert!(widths[1] < widths[0] && widths[2] == widths[0], "{widths:?}");
+}
+
+#[test]
+fn what_is_dragged_goes_pale_and_a_folder_opens_without_a_blink() {
+    for keeps in [true, false] {
+        let mut film = Film::new(if keeps { "blinks-drag" } else { "blinks-drag-blocks" }, keeps);
+        let view = settings::OPTIONS.iter().position(|option| option.name == "view").unwrap();
+        film.app.update(&mut film.ui, Msg::Set(view, "grid".to_owned()));
+        film.made(4, &["a photos"]);
+        let find = |film: &Film, name: &str| {
+            let rows = (0..SCREEN.h).map(|y| (film.ui.screen().row_text(y), y));
+            let found = rows.filter_map(|(row, y)| Some((row.find(name)?, row, y))).last();
+            let (at, row, y) = found.unwrap_or_else(|| panic!("no {name}:\n{}", film.words()));
+            (row[..at].chars().count() as i32, y)
+        };
+        let ((x, y), onto) = (find(&film, "z.png"), find(&film, "a photos"));
+        let (photo, folder) = (film.home.join("z.png"), film.home.join("a photos"));
+        let mouse = |film: &mut Film, kind, (x, y)| {
+            let (px, py, button) = (-1, -1, 0);
+            let (shift, ctrl, alt) = (false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            film.ui.dispatch_mouse(&mut film.app, &event);
+        };
+        mouse(&mut film, MouseKind::Press, (x, y));
+        film.watch_on(5, "press", |_| true);
+        film.missing = 0;
+        mouse(&mut film, MouseKind::Motion, (x + 1, y));
+        // under the names, where the look at the pointer covers neither
+        mouse(&mut film, MouseKind::Motion, (x, SCREEN.h - 2));
+        film.watch_on(20, "paler picture", |film| film.app.pales.of(&photo).is_some());
+        assert!(film.app.is_pale(&photo));
+        mouse(&mut film, MouseKind::Motion, onto);
+        film.watch_on(20, "open folder", |film| film.app.openness(&folder) == 1.0);
+        film.ui.cancel_drag();
+        film.watch_on(20, "end", |film| film.app.ajar.is_empty());
+        assert!(!film.app.is_pale(&photo) && film.app.pales.of(&photo).is_none());
+        assert_eq!(film.missing, 0, "keeps: {keeps}");
+    }
 }

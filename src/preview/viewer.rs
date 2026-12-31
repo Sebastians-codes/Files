@@ -3,15 +3,18 @@
 
 use std::any::Any;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::time::Duration;
 
+use super::view::IN_VIEW;
 use qxtui::anim::{AnimId, Easing, Transition};
 use qxtui::core::canvas::Canvas;
+use qxtui::core::keymap::Keymap;
 use qxtui::core::{App, Cx, Flags, Id, Overlay, OverlayKind, View, Widget, WidgetId};
 use qxtui::render::{Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
-use qxtui::terminal::{KeyEvent, MouseEvent, MouseKind, PointerShape};
-use qxtui::{Color, Point, Rect};
+use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind, PointerShape};
+use qxtui::{Color, Point, Rect, Size};
 
 use super::strip::{self, Strip};
 use super::tones::Tones;
@@ -41,6 +44,8 @@ pub enum ViewerEvent {
     Went(usize),
     /// The file on the screen can't be read.
     Unreadable,
+    /// The file on the screen is asked for in the program [`Viewer::set_program`] named.
+    Elsewhere,
     /// The viewer is gone: how far the file it showed last had played, and how loud, of 100, and
     /// whether heard at all.
     Closed { standing: Option<(PathBuf, f64)>, volume: (i32, bool) },
@@ -51,12 +56,16 @@ pub enum ViewerEvent {
 pub struct Viewer {
     /// Whether the files are shown small under the one on the screen.
     pub has_strip: bool,
+    keys: Option<Arc<Keymap>>,
     paths: Vec<PathBuf>,
     at: usize,
     whole: bool,
     /// How much of the row above the content is to be seen.
     light: f32,
     over_close: bool,
+    /// The program the file on the screen can be handed to.
+    program: Option<String>,
+    over_program: bool,
     /// The preview until it is on the screen.
     new: Option<Preview>,
     preview: Option<Id<Preview>>,
@@ -87,11 +96,14 @@ impl Viewer {
         strip.at = at as f32;
         Self {
             has_strip: true,
+            keys: preview.keys.clone(),
             at,
             paths,
             whole: false,
             light: 1.0,
             over_close: false,
+            program: None,
+            over_program: false,
             new: Some(preview),
             preview: None,
             facts: Vec::new(),
@@ -109,17 +121,49 @@ impl Viewer {
         self.paths.get(self.at).map_or(Path::new(""), |path| path)
     }
 
+    /// Goes through `paths` from here on; `at` is the file on the screen among them.
+    pub fn set_way<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, ViewerEvent>,
+        paths: Vec<PathBuf>,
+        at: usize,
+    ) where
+        A::Msg: Send,
+    {
+        self.paths = paths;
+        self.at = at;
+        self.strip.go(at as f32);
+        self.look_ahead(cx);
+        cx.ui.repaint();
+    }
+
+    /// Offers to open the file on the screen in the program of this name.
+    pub fn set_program<A: App>(
+        &mut self,
+        cx: &mut Cx<'_, A, ViewerEvent>,
+        program: Option<String>,
+    ) {
+        self.program = program;
+        self.over_program = false;
+        cx.ui.repaint();
+    }
+
     /// Its box: nearly the whole screen, and all of a small one.
-    fn boxed(&self, screen: Rect) -> Rect {
-        if self.whole || screen.w < 60 || screen.h < 18 {
+    fn boxed(whole: bool, screen: Rect) -> Rect {
+        if whole || screen.w < 60 || screen.h < 18 {
             return screen;
         }
         Rect::new(screen.x + 2, screen.y + 1, screen.w - 4, screen.h - 2)
     }
 
     fn places(&self, screen: Rect, colors: Colors) -> Places {
-        let stage = self.boxed(screen);
-        if self.whole {
+        self.places_if(self.whole, screen, colors)
+    }
+
+    /// Where everything would be if the picture had the whole window, or hadn't.
+    fn places_if(&self, whole: bool, screen: Rect, colors: Colors) -> Places {
+        let stage = Self::boxed(whole, screen);
+        if whole {
             return Places { stage, content: stage, strip: Rect::default() };
         }
         let w = (stage.w - 2 * SIDE).max(0);
@@ -142,6 +186,12 @@ impl Viewer {
         Rect::new(stage.right() - 6, stage.y + 1, 3, 1)
     }
 
+    /// The cells of the sign that opens the file elsewhere, where there is a program for it.
+    fn program_sign(&self, stage: Rect) -> Option<Rect> {
+        let close = Self::close_sign(stage);
+        self.program.as_ref().map(|_| Rect::new(close.x - 4, close.y, 3, 1))
+    }
+
     fn go<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, to: usize)
     where
         A::Msg: Send,
@@ -157,7 +207,8 @@ impl Viewer {
         }
         self.strip.point(None);
         let row = to as f32;
-        if cx.ui.theme().shapes.glide > 0 {
+        // where nobody sees it there is nothing to glide
+        if cx.ui.theme().shapes.glide > 0 && !self.whole {
             let from = self.strip.at.clamp(row - PAST, row + PAST);
             let glide =
                 Transition { duration: GLIDE, easing: Easing::OutCubic, ..Transition::default() };
@@ -211,6 +262,14 @@ impl Viewer {
         }
     }
 
+    /// Whether the file on the screen is read: the wheel is then for its lines alone.
+    fn is_reading<A: App>(&self, cx: &Cx<'_, A, ViewerEvent>) -> bool
+    where
+        A::Msg: Send,
+    {
+        self.preview.and_then(|preview| cx.ui.get(preview)).is_some_and(Preview::is_read)
+    }
+
     fn close<A: App>(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
         let me = cx.ui.me();
         cx.ui.close(me);
@@ -228,12 +287,18 @@ impl Viewer {
         }
         rest.extend(self.facts.iter().cloned());
         let x = stage.x + SIDE;
-        let room = close.x - 2 - x;
+        let sign = self.program_sign(stage);
+        let end = sign.map_or(close.x, |sign| sign.x) - 2;
+        let room = end - x;
         // the name is cut before all of the rest is gone
         let kept = rest.first().map_or(0, |first| first.chars().count() as i32 + 3);
         let wide = canvas.text_fit(x, y, (room - kept).max(0), &name, style(faint(tones.text)));
         let after = x + wide + 3;
-        canvas.text_fit(after, y, close.x - 2 - after, &rest.join(" · "), style(faint(tones.dim)));
+        canvas.text_fit(after, y, end - after, &rest.join(" · "), style(faint(tones.dim)));
+        if let Some(sign) = sign {
+            let ink = if self.over_program { tones.accent } else { tones.dim };
+            canvas.text(sign.x + 1, y, "↗", style(faint(ink)));
+        }
         let ink = if self.over_close { tones.accent } else { tones.dim };
         canvas.text(close.x + 1, y, "×", style(faint(ink)));
     }
@@ -261,18 +326,23 @@ where
     }
 
     fn overlay_box(&self, _cx: &View<'_, A>, screen: Rect) -> Option<Rect> {
-        Some(self.boxed(screen))
+        Some(Self::boxed(self.whole, screen))
     }
 
     fn body_rect(&self, cx: &View<'_, A>, screen: Rect) -> Option<Rect> {
         Some(self.places(screen, cx.graphics().colors).content)
     }
 
-    /// The small pictures are drawn before a frame, not in it: they are a picture themselves.
+    /// The small pictures are drawn before a frame, not in it: they are a picture themselves,
+    /// which takes a way of its own to the terminal and may be there after the cells. So they are
+    /// kept as they are to be while the file has the whole window too.
     fn prepare(&mut self, cx: &mut Cx<'_, A, ViewerEvent>) {
         let colors = cx.ui.pictures_can().colors;
-        let Places { strip, .. } = self.places(cx.ui.rect(), colors);
-        if !strip.is_empty() && !self.strip.draw(cx, strip, &self.paths, self.at) {
+        let Places { strip, .. } = self.places_if(false, cx.ui.rect(), colors);
+        if strip.is_empty() {
+            return;
+        }
+        if !self.strip.draw(cx, strip, &self.paths, self.at, !self.whole) {
             cx.ui.after(AGAIN, strip::AGAIN);
         }
     }
@@ -314,14 +384,35 @@ where
 
     /// The window under it gets none of what is typed, but for the key that copies: it takes the
     /// file shown.
-    fn key(&mut self, _cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
+    fn key(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, key: &KeyEvent) -> bool {
+        let meant = self.keys.as_ref().map_or(*key, |keys| keys.translate(IN_VIEW, key));
+        let asks = meant.key == Key::Char && meant.ch == 'o' && !meant.ctrl && !meant.alt;
+        if asks && self.program.is_some() {
+            cx.ui.emit(ViewerEvent::Elsewhere);
+        }
         !key.is_ctrl('c')
+    }
+
+    fn hover_item(&self, cx: &View<'_, A>, x: i32, y: i32) -> Option<u64> {
+        let Places { stage, .. } = self.places(cx.rect(), cx.graphics().colors);
+        let sign = self.program_sign(stage).filter(|_| !self.whole);
+        sign.filter(|sign| sign.contains(x, y)).map(|_| 0)
+    }
+
+    fn tooltip(&self, _cx: &View<'_, A>, _item: u64) -> Option<String> {
+        let key = self.keys.as_ref().and_then(|keys| {
+            let open = keys.commands().iter().find(|command| command.name == "view_open")?;
+            open.keys().first().map(|key| format!(" ({key})"))
+        });
+        let key = key.unwrap_or_default();
+        self.program.as_ref().map(|name| format!("Open in {name}{key}"))
     }
 
     // the sign that closes it and the small pictures of the other files
     fn pointer_shape(&self, cx: &View<'_, A>, at: Point) -> Option<PointerShape> {
         let Places { stage, strip, .. } = self.places(cx.rect(), cx.graphics().colors);
-        let close = !self.whole && Self::close_sign(stage).contains(at.x, at.y);
+        let sign = self.program_sign(stage).is_some_and(|sign| sign.contains(at.x, at.y));
+        let close = !self.whole && (sign || Self::close_sign(stage).contains(at.x, at.y));
         let over = self.strip.hit(at, self.paths.len()).filter(|_| !strip.is_empty());
         (close || over.is_some_and(|n| n != self.at)).then_some(PointerShape::Hand)
     }
@@ -332,13 +423,20 @@ where
         let at = Point::new(event.x, event.y);
         let over_close = !self.whole && Self::close_sign(stage).contains(at.x, at.y);
         let over = self.strip.hit(at, self.paths.len()).filter(|_| !strip.is_empty());
-        if over_close != self.over_close || self.strip.point(over.filter(|&n| n != self.at)) {
-            self.over_close = over_close;
+        let over_program = self.program_sign(stage).filter(|_| !self.whole);
+        let over_program = over_program.is_some_and(|sign| sign.contains(at.x, at.y));
+        let signs = (over_close, over_program) != (self.over_close, self.over_program);
+        if signs | self.strip.point(over.filter(|&n| n != self.at)) {
+            (self.over_close, self.over_program) = (over_close, over_program);
             cx.ui.repaint();
         }
         match event.kind {
             MouseKind::Press if event.button == 0 && over_close => {
                 self.close(cx);
+                return true;
+            }
+            MouseKind::Press if event.button == 0 && over_program => {
+                cx.ui.emit(ViewerEvent::Elsewhere);
                 return true;
             }
             MouseKind::Press if event.button == 0 => {
@@ -348,7 +446,9 @@ where
             }
             // hyq's size of letters
             MouseKind::WheelUp | MouseKind::WheelDown if event.ctrl => return false,
-            MouseKind::WheelUp | MouseKind::WheelDown if self.wheeled.is_none() => {
+            MouseKind::WheelUp | MouseKind::WheelDown
+                if self.wheeled.is_none() && !self.is_reading(cx) =>
+            {
                 self.wheeled = Some(cx.ui.after(WHEELED, NOTCH));
                 let by = if event.kind == MouseKind::WheelDown { 1 } else { -1 };
                 self.step(cx, by);
@@ -362,7 +462,8 @@ where
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, ViewerEvent>, _to: WidgetId) {
-        if std::mem::take(&mut self.over_close) | self.strip.point(None) {
+        let signs = std::mem::take(&mut self.over_close) | std::mem::take(&mut self.over_program);
+        if signs | self.strip.point(None) {
             cx.ui.repaint();
         }
     }
@@ -381,12 +482,14 @@ where
             PreviewEvent::Step(by) => self.step(cx, *by),
             PreviewEvent::Close | PreviewEvent::Quit => self.close(cx),
             PreviewEvent::Whole => {
-                self.whole = !self.whole;
-                let whole = self.whole;
+                let (whole, colors) = (!self.whole, cx.ui.pictures_can().colors);
+                let Rect { w, h, .. } = self.places_if(whole, cx.ui.rect(), colors).content;
                 if let Some(preview) = self.preview {
-                    cx.ui.with(cx.app, preview, |preview, _| preview.whole = whole);
+                    let size = Size::new(w, h);
+                    cx.ui.with(cx.app, preview, |preview, cx| preview.fill(cx, whole, size));
                 }
             }
+            PreviewEvent::Filled(whole) => self.whole = *whole,
             PreviewEvent::Light(light) => self.light = *light,
             // whoever closed the viewer, what it shows goes with it
             PreviewEvent::Left { standing, volume } => {

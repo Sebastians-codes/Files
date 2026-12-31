@@ -4,13 +4,17 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
+use qxtui::anim::Clock;
 use qxtui::core::Ui;
+use qxtui::core::theme::Theme;
+use qxtui::geom::Size;
 use qxtui::terminal::{HeadlessTerminal, Key};
 use qxtui::widgets::Label;
 
 use super::*;
 use crate::preview::bar::Does;
 use crate::preview::stage::Stage;
+use crate::preview::view::HOLDS;
 use crate::preview::{Thumbs, Types};
 
 struct Window;
@@ -96,8 +100,8 @@ const STRIP: Point = Point::new(8, 27);
 fn two_clicks_on_a_picture_go_closer_and_it_follows_only_a_held_button() {
     let mut rig = Rig::new("viewer-picture", "a.png", "image/png", "testsrc2=s=2000x1200:d=0.04");
     rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.fit.is_some()));
-    let percent = |rig: &Rig| rig.stage().unwrap().loupe.as_ref().unwrap().percent();
-    let seen = |rig: &Rig| rig.stage().unwrap().loupe.as_ref().unwrap().middle();
+    let percent = |rig: &Rig| rig.stage().unwrap().loupes().next().unwrap().percent();
+    let seen = |rig: &Rig| rig.stage().unwrap().loupes().next().unwrap().middle();
     let fitted = percent(&rig);
     rig.click(MIDDLE);
     assert_eq!(percent(&rig), fitted);
@@ -159,6 +163,69 @@ fn a_click_stops_a_video_and_two_give_it_the_window() {
     rig.wait_for("the end", |rig| rig.ui.get(rig.viewer).is_none());
 }
 
+/// The sizes a red picture has had on the screen, one after the other, since `does` was done and
+/// until nothing has changed for a while.
+fn sizes(rig: &mut Rig, does: impl FnOnce(&mut Rig)) -> Vec<(i32, i32)> {
+    let mut seen = vec![red(rig)];
+    does(rig);
+    let mut since = Instant::now();
+    while since.elapsed() < Duration::from_millis(300) {
+        rig.ui.frame(&mut Window, &mut Vec::new());
+        let now = red(rig);
+        if seen.last() != Some(&now) {
+            seen.push(now);
+            since = Instant::now();
+        }
+        thread::sleep(Duration::from_millis(1));
+    }
+    seen
+}
+
+/// The columns and rows with red in them.
+fn red(rig: &Rig) -> (i32, i32) {
+    let screen = rig.ui.screen();
+    let is_red = |x, y| {
+        let cell = screen.get(x, y).unwrap();
+        [cell.fg, cell.bg].iter().any(|of| of.r() > 150 && of.g() < 60 && of.b() < 60)
+    };
+    let Size { w, h } = rig.ui.size();
+    let columns = (0..w).filter(|x| (0..h).any(|y| is_red(*x, y))).count();
+    let rows = (0..h).filter(|y| (0..w).any(|x| is_red(x, *y))).count();
+    (columns as i32, rows as i32)
+}
+
+#[test]
+fn a_picture_goes_from_one_size_to_the_next_in_one_frame() {
+    let mut rig = Rig::new("viewer-sizes", "a.png", "image/png", "color=red:s=2000x1200:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.fit.is_some()));
+    // a slow machine isn't to reach the limit
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    // the small ones below may come after it
+    sizes(&mut rig, |_| {});
+    let press = |rig: &mut Rig| {
+        rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('f'));
+    };
+    let seen = sizes(&mut rig, press);
+    let [small, whole] = seen[..] else { panic!("into the whole window: {seen:?}") };
+    assert!(rig.viewer().whole && whole > small, "{seen:?}");
+    assert_eq!(sizes(&mut rig, press), [whole, small], "and back");
+    assert!(!rig.viewer().whole);
+    // what is round it goes with the window at once, the picture keeps its size until the next
+    let seen = sizes(&mut rig, |rig| rig.ui.resize(80, 28));
+    let columns: Vec<i32> = seen.iter().map(|size| size.0).collect();
+    assert!(matches!(columns[..], [one, two, next] if one == two && next < two), "{seen:?}");
+}
+
+#[test]
+fn the_small_pictures_stay_until_those_in_other_colours_are_there() {
+    let mut rig = Rig::new("viewer-strip", "a.png", "image/png", "color=red:s=200x120:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.loupe.is_some()));
+    let seen = sizes(&mut rig, |_| {});
+    let last = *seen.last().unwrap();
+    assert!(last.1 > rig.stage().unwrap().placed().picture.h, "no small pictures: {last:?}");
+    assert_eq!(sizes(&mut rig, |rig| rig.ui.set_theme(Theme::NIGHT_RGB)), [last]);
+}
+
 #[test]
 fn the_pointer_is_a_hand_over_the_viewer_s_buttons() {
     let source = "testsrc2=s=160x90:r=10:d=60";
@@ -175,7 +242,7 @@ fn the_pointer_is_a_hand_over_the_viewer_s_buttons() {
     let placed = rig.stage().unwrap().placed();
     let sign = placed.plan.cells(Does::Whole, placed.bar).unwrap();
     let sign = Point::new(own.x + sign.x, own.y + sign.y);
-    let close = Viewer::close_sign(rig.viewer().boxed(rig.ui.rect(rig.viewer)));
+    let close = Viewer::close_sign(Viewer::boxed(rig.viewer().whole, rig.ui.rect(rig.viewer)));
     let mut shape = String::new();
     let mut over = |rig: &mut Rig, at: Point| {
         handle.input(format!("\x1b[<35;{};{}M", at.x + 1, at.y + 1).as_bytes());
@@ -194,4 +261,79 @@ fn the_pointer_is_a_hand_over_the_viewer_s_buttons() {
     assert_eq!(over(&mut rig, sign), "pointer", "a button of the video's bar");
     assert_eq!(over(&mut rig, MIDDLE), "", "the video itself");
     assert_eq!(over(&mut rig, Point::new(close.x + 1, close.y)), "pointer", "the closing sign");
+}
+
+#[test]
+fn a_picture_that_takes_long_does_not_hold_the_window() {
+    let mut rig = Rig::new("viewer-limit", "a.png", "image/png", "color=red:s=200x120:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.loupe.is_some()));
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('f'));
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    let preview = rig.viewer().preview.unwrap();
+    rig.ui.with(&mut Window, preview, |preview, _| preview.lose_coming());
+    rig.ui.clock_mut().advance(HOLDS - Duration::from_millis(1));
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    assert!(!rig.viewer().whole);
+    rig.ui.clock_mut().advance(Duration::from_millis(1));
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    assert!(rig.viewer().whole);
+}
+
+#[test]
+fn the_small_pictures_go_along_while_nobody_sees_them() {
+    let mut rig = Rig::new("viewer-along", "a.png", "image/png", "color=red:s=200x120:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.loupe.is_some()));
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('f'));
+    rig.wait_for("all of the window", |rig| rig.viewer().whole);
+    let (seen, _) = rig.viewer().strip.stands();
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of(Key::Right));
+    // the picture is there before the cells that show it, and one the terminal takes at once
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    let (new, at) = rig.viewer().strip.stands();
+    assert_eq!((rig.viewer().at, at), (1, Some(1.0)));
+    assert!(seen.is_some() && new != seen);
+}
+
+/// Whether what is written on the bar is on the screen, and whether its body is.
+fn bar(rig: &Rig) -> (bool, bool) {
+    let stage = rig.stage().unwrap();
+    let is_written = (0..rig.ui.size().h).any(|y| rig.ui.screen().row_text(y).contains('%'));
+    (is_written, stage.loupe.as_ref().is_some_and(|loupe| loupe.has_bar()))
+}
+
+#[test]
+fn what_is_written_on_a_bar_never_comes_before_its_body() {
+    let mut rig = Rig::new("viewer-bar", "a.png", "image/png", "color=red:s=2000x1200:d=0.04");
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    rig.wait_for("the bar", |rig| rig.stage().is_some() && bar(rig) == (true, true));
+    let fade = |rig: &mut Rig| {
+        let begun = Instant::now();
+        while bar(rig) != (false, false) || rig.viewer().light > 0.0 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "it stays");
+            rig.ui.clock_mut().advance(Duration::from_millis(100));
+            rig.ui.frame(&mut Window, &mut Vec::new());
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for key in ['r', 'f'] {
+        fade(&mut rig);
+        rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char(key));
+        rig.wait_for("the bar again", |rig| {
+            let (is_written, has_body) = bar(rig);
+            assert!(has_body || !is_written && rig.viewer().light == 0.0, "{key}");
+            is_written && rig.viewer().light == 1.0
+        });
+    }
+    assert!(rig.viewer().whole);
+
+    // a frame that never comes doesn't keep them away
+    fade(&mut rig);
+    rig.stage().unwrap().loupes().for_each(|loupe| loupe.stop());
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('r'));
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    assert!(!bar(&rig).0);
+    rig.ui.clock_mut().advance(HOLDS);
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    assert!(bar(&rig).0);
 }

@@ -6,7 +6,6 @@ use qxtui::terminal::MouseEvent;
 
 use super::Files;
 use super::model::Take;
-use crate::settings;
 
 /// A press on the entry `at`, or beside all of them. Answers whether it did something.
 pub fn press(cx: &mut Cx<'_, Files, ()>, event: &MouseEvent, at: Option<usize>) -> bool {
@@ -19,10 +18,6 @@ pub fn press(cx: &mut Cx<'_, Files, ()>, event: &MouseEvent, at: Option<usize>) 
                 () => Take::One,
             };
             cx.app.listing_mut().take(at, how);
-            let plain = !event.ctrl && !event.shift;
-            if plain && cx.app.settings.clicks == settings::Clicks::One {
-                cx.app.enter(&mut cx.ui);
-            }
         }
         (1, Some(at)) => {
             let listing = cx.app.listing_mut();
@@ -40,7 +35,11 @@ pub fn press(cx: &mut Cx<'_, Files, ()>, event: &MouseEvent, at: Option<usize>) 
                 Some(at) => listing.take(at, Take::One),
                 None => listing.deselect(),
             }
-            cx.app.menu(&mut cx.ui, Point::new(event.x, event.y), at.is_some());
+            let point = Point::new(event.x, event.y);
+            match at {
+                Some(_) => cx.app.row_menu(&mut cx.ui, point),
+                None => cx.app.menu(&mut cx.ui, point, false, None),
+            }
         }
         (8, _) => cx.app.back(&mut cx.ui),
         (9, _) => cx.app.forward(&mut cx.ui),

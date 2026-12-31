@@ -1,9 +1,14 @@
 //! The folder a tab shows: the rows as read, the cursor and what is picked.
 
+use std::cell::Cell;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsString;
-use std::path::PathBuf;
+use std::os::unix::ffi::OsStrExt;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
+
+use qxtui::render::width;
 
 use super::views::Flow;
 use crate::read::{Entry, Id, Look, Shown, Sort};
@@ -33,6 +38,8 @@ pub fn tick() -> u64 {
 #[derive(Clone, Default)]
 pub struct Listing {
     pub shown: Option<Shown>,
+    /// The columns of its longest name, once a view has asked.
+    longest: Cell<Option<i32>>,
     pub look: Look,
     picked: HashSet<Id>,
     pub cursor: usize,
@@ -56,6 +63,9 @@ pub struct Listing {
     seek: Vec<OsString>,
     /// Set where these are sure to come: `touched` as it was then.
     made: Option<u64>,
+    /// Set where the view is to stay as it is although rows come above the cursor: `touched` as
+    /// it was then.
+    still: Option<u64>,
     touched: u64,
 }
 
@@ -66,6 +76,20 @@ impl Listing {
 
     pub fn len(&self) -> usize {
         self.shown.as_ref().map_or(0, Shown::len)
+    }
+
+    /// The columns that the longest name takes.
+    pub fn longest(&self) -> i32 {
+        self.longest.get().unwrap_or_else(|| {
+            let wide = |entry: Entry<'_>| match entry.name.as_bytes() {
+                // most are, and there may be a hundred thousand of them
+                name if name.is_ascii() => i32::try_from(name.len()).unwrap_or(i32::MAX),
+                _ => width::of_text(&entry.name.to_string_lossy()),
+            };
+            let longest = self.shown.iter().flat_map(Shown::iter).map(wide).max().unwrap_or(0);
+            self.longest.set(Some(longest));
+            longest
+        })
     }
 
     pub fn entry(&self, at: usize) -> Option<Entry<'_>> {
@@ -102,6 +126,11 @@ impl Listing {
         self.picked.len()
     }
 
+    /// Whether something was marked, or marking is going on: the cursor's own row is neither.
+    pub fn marked(&self) -> bool {
+        self.visual || !self.picked.is_empty()
+    }
+
     /// The bytes of the picked files.
     pub fn picked_bytes(&self) -> u64 {
         let Some(shown) = &self.shown else { return 0 };
@@ -109,19 +138,83 @@ impl Listing {
         entries.filter(|e| !e.is_folder()).filter_map(|e| e.facts.map(|f| f.size)).sum()
     }
 
-    /// What an action takes: the rows shown as selected, in the order shown.
+    /// The rows an action takes: those shown as selected, but for what lies in a folder that is
+    /// taken itself and goes along with it. With each, how many links the way to it leads through.
+    fn taken(&self) -> impl Iterator<Item = (usize, Entry<'_>)> {
+        let lone = self.lone_row().and_then(|at| self.entry(at));
+        let picked = self.shown.iter().filter(|_| !self.picked.is_empty());
+        let picked = picked.flat_map(move |shown| {
+            // of each folder on the way to the row: whether what is in it goes along with it, and
+            // how many links there are up to it
+            let mut way: Vec<(bool, usize)> = Vec::new();
+            shown.iter().filter_map(move |entry| {
+                way.truncate(shown.depth_of(&entry));
+                let (along, links) = way.last().copied().unwrap_or_default();
+                let picked = self.picked.contains(&entry.id);
+                // a link is taken as a link, without what it leads to
+                way.push((!entry.link && (along || picked), links + usize::from(entry.link)));
+                (picked && !along).then_some((links, entry))
+            })
+        });
+        lone.map(|entry| (0, entry)).into_iter().chain(picked)
+    }
+
+    /// Of the rows an action takes, those that one takes which moves, copies or removes them whole:
+    /// what a search found in a folder that is taken itself goes along with it.
+    fn taken_whole(&self) -> impl Iterator<Item = (usize, Entry<'_>)> {
+        let found = |entry: &Entry<'_>| {
+            let shown = self.shown.as_ref()?;
+            let path = &*shown.hit(entry)?.path;
+            // a search follows no link below its folder; whether there is one on the way to a
+            // file of another list, such as the recent ones, is not known
+            path.starts_with(shown.path()).then_some(path)
+        };
+        let folders = self.taken().filter(|(_, entry)| entry.is_folder() && !entry.link);
+        let folders: HashSet<&Path> = folders.filter_map(|(_, entry)| found(&entry)).collect();
+        self.taken().filter(move |(_, entry)| {
+            let mut above = found(entry).into_iter().flat_map(|path| path.ancestors().skip(1));
+            !above.any(|folder| folders.contains(folder))
+        })
+    }
+
+    /// The bytes of the files among [`Listing::targets_whole`].
+    pub fn taken_bytes(&self) -> u64 {
+        let files = self.taken_whole().filter(|(_, entry)| !entry.is_folder());
+        files.filter_map(|(_, entry)| entry.facts.map(|facts| facts.size)).sum()
+    }
+
+    /// Whether there is a folder among [`Listing::targets_whole`].
+    pub fn targets_hold_folder(&self) -> bool {
+        self.taken_whole().any(|(_, entry)| entry.is_folder())
+    }
+
+    /// Whether [`Listing::targets_whole`] are folders and nothing else.
+    pub fn targets_all_folders(&self) -> bool {
+        self.targets_hold_folder() && self.taken_whole().all(|(_, entry)| entry.is_folder())
+    }
+
+    /// Whether [`Listing::targets`] are folders and nothing else.
+    pub fn targets_are_folders(&self) -> bool {
+        let mut taken = self.taken().peekable();
+        taken.peek().is_some() && taken.all(|(_, entry)| entry.is_folder())
+    }
+
+    /// What an action takes, in the order shown, but first what is reached through a link: once
+    /// that has gone there is no way to it.
     pub fn targets(&self) -> Vec<PathBuf> {
+        self.paths_of(self.taken().collect())
+    }
+
+    /// The same for an action that moves, copies or removes what it takes, folders with all that
+    /// is in them.
+    pub fn targets_whole(&self) -> Vec<PathBuf> {
+        self.paths_of(self.taken_whole().collect())
+    }
+
+    fn paths_of(&self, mut taken: Vec<(usize, Entry<'_>)>) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };
-        if self.picked.is_empty() {
-            return self
-                .lone_row()
-                .and_then(|at| shown.get(at))
-                .map(|e| shown.path_of(&e))
-                .into_iter()
-                .collect();
-        }
-        let picked = shown.iter().filter(|e| self.picked.contains(&e.id));
-        picked.map(|e| shown.path_of(&e)).collect()
+        taken.sort_by_key(|&(links, _)| Reverse(links));
+        taken.iter().map(|(_, entry)| shown.path_of(entry)).collect()
     }
 
     /// When the user last moved the cursor or marked something.
@@ -182,6 +275,7 @@ impl Listing {
     pub fn update(&mut self, shown: Shown) {
         let ready = !matches!(shown.state, crate::read::State::Reading);
         self.shown = Some(shown);
+        self.longest.set(None);
         let Some(shown) = &self.shown else { return };
         if !self.picked.is_empty() {
             // what is hidden from sight must not be acted on
@@ -191,7 +285,7 @@ impl Listing {
         if let Some(id) = self.on {
             match shown.row_of(id) {
                 Some(at) => {
-                    self.reveal |= at != self.cursor;
+                    self.reveal |= at != self.cursor && self.still != Some(self.touched);
                     self.cursor = at;
                 }
                 None => {
@@ -296,6 +390,17 @@ impl Listing {
     /// Puts the cursor on `at` and leaves what is picked: a right click on it.
     pub fn point(&mut self, at: usize) {
         self.put(at);
+    }
+
+    /// The cursor's row is about to go, and the one it lies in, `at`, gets the cursor.
+    pub fn go_out(&mut self, at: usize) {
+        (self.cursor, self.on, self.reveal) = (at, self.id_at(at), true);
+    }
+
+    /// The view stays where it is although rows come or go above the cursor, until that is moved.
+    pub fn stay(&mut self) {
+        self.touched = tick();
+        self.still = Some(self.touched);
     }
 
     /// Moves the cursor by key.

@@ -7,16 +7,9 @@ use qxtui::core::theme::Theme;
 use qxtui::render::TextStyle;
 use qxtui::{Color, Rect, Size};
 
+use super::image::{Image, Point, Rgb, circle, rgb, rounded};
+use super::paint::{paler, solid};
 use crate::desktop::places::PlaceKind;
-
-pub type Rgb = [u8; 3];
-
-/// A picture, four bytes a pixel.
-pub struct Image {
-    pub w: usize,
-    pub h: usize,
-    pub rgba: Vec<u8>,
-}
 
 /// Those of the user's folders that carry a sign.
 pub fn signed(kind: PlaceKind) -> bool {
@@ -24,16 +17,17 @@ pub fn signed(kind: PlaceKind) -> bool {
     matches!(kind, Documents | Music | Pictures | Downloads | Videos)
 }
 
-fn accent_ground(theme: &Theme) -> Color {
-    match theme.panel_bg.is_rgb() {
-        true => theme.panel_bg,
-        false => theme.overlay_ground(),
-    }
+/// How a folder stands.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Pose {
+    /// How far up the pictures inside have come, 1 where they rest.
+    pub rise: f32,
+    /// How far it has opened for what is to go into it.
+    pub open: f32,
 }
 
-fn rgb(c: Color) -> Rgb {
-    let c = c.to_rgb();
-    [c.r(), c.g(), c.b()]
+impl Pose {
+    pub const REST: Self = Self { rise: 1.0, open: 0.0 };
 }
 
 /// The folder's colours: the accent, held back over the theme's ground.
@@ -44,9 +38,10 @@ pub struct Tones {
 }
 
 impl Tones {
-    pub fn of(theme: &Theme) -> Self {
-        let ground = accent_ground(theme);
-        Self { front: ground.mix(theme.accent, 0.72), back: ground.mix(theme.accent, 0.46) }
+    /// Those of a folder that is so far `open`: it lights up with it.
+    pub fn of(theme: &Theme, open: f32) -> Self {
+        let tone = |part| solid(theme).mix(theme.accent, part);
+        Self { front: tone(0.72 + 0.14 * open), back: tone(0.46 + 0.06 * open) }
     }
 
     fn line(self) -> Rgb {
@@ -61,113 +56,6 @@ impl Tones {
     fn sign(self) -> Color {
         self.front.mix(self.back, 0.4).mix(Color::rgb(0, 0, 0), 0.3)
     }
-}
-
-type Point = (f32, f32);
-
-/// Rows of the picture each row of pixels is sampled at.
-const SUBROWS: usize = 4;
-
-impl Image {
-    pub fn new(w: usize, h: usize) -> Self {
-        Self { w, h, rgba: vec![0; w * h * 4] }
-    }
-
-    /// Lays `colour` where the outlines hold the picture, an outline inside another a hole in it,
-    /// and nothing at or below the row `floor`.
-    fn fill(&mut self, outlines: &[&[Point]], floor: f32, colour: impl Fn(f32, f32) -> Rgb) {
-        let mut cover = vec![0f32; self.w];
-        let mut cuts = Vec::new();
-        let points = || outlines.iter().flat_map(|outline| outline.iter());
-        let top = points().map(|p| p.1).fold(f32::MAX, f32::min).max(0.0) as usize;
-        let low = points().map(|p| p.1).fold(0.0, f32::max).min(floor).ceil() as usize;
-        for y in top..low.min(self.h) {
-            cover.fill(0.0);
-            let (mut left, mut right) = (self.w, 0);
-            for sub in 0..SUBROWS {
-                let at = y as f32 + (sub as f32 + 0.5) / SUBROWS as f32;
-                if at >= floor {
-                    continue;
-                }
-                cuts.clear();
-                for outline in outlines {
-                    let mut last = outline[outline.len() - 1];
-                    for &p in *outline {
-                        if (p.1 > at) != (last.1 > at) {
-                            cuts.push(p.0 + (at - p.1) / (last.1 - p.1) * (last.0 - p.0));
-                        }
-                        last = p;
-                    }
-                }
-                cuts.sort_by(f32::total_cmp);
-                for pair in cuts.as_chunks::<2>().0 {
-                    let (from, to) = (pair[0].max(0.0), pair[1].min(self.w as f32));
-                    if to <= from {
-                        continue;
-                    }
-                    let (first, end) = (from as usize, (to.ceil() as usize).min(self.w));
-                    (left, right) = (left.min(first), right.max(end));
-                    for (x, share) in (first..end).zip(&mut cover[first..end]) {
-                        let held = to.min(x as f32 + 1.0) - from.max(x as f32);
-                        *share += held / SUBROWS as f32;
-                    }
-                }
-            }
-            for (x, share) in (left..).zip(cover.get(left..right).unwrap_or_default()) {
-                let a = share.min(1.0);
-                if a <= 0.0 {
-                    continue;
-                }
-                let c = colour(x as f32 + 0.5, y as f32 + 0.5);
-                let at = (y * self.w + x) * 4;
-                let pixel = &mut self.rgba[at..at + 4];
-                let under = f32::from(pixel[3]) / 255.0;
-                let out = a + under * (1.0 - a);
-                for k in 0..3 {
-                    let now = f32::from(c[k]) * a + f32::from(pixel[k]) * under * (1.0 - a);
-                    pixel[k] = (now / out).round() as u8;
-                }
-                pixel[3] = (out * 255.0).round() as u8;
-            }
-        }
-    }
-
-    fn lay(&mut self, outline: &[Point], colour: Rgb) {
-        self.fill(&[outline], f32::MAX, |_, _| colour);
-    }
-}
-
-/// The outline through `corners`, each with its corner rounded by its radius.
-fn rounded(corners: &[(f32, f32, f32)]) -> Vec<Point> {
-    let n = corners.len();
-    let mut out = Vec::new();
-    for i in 0..n {
-        let (x, y, r) = corners[i];
-        let toward = |(px, py, _): (f32, f32, f32)| {
-            let long = ((px - x).powi(2) + (py - y).powi(2)).sqrt();
-            let cut = r.min(long / 2.0) / long.max(1e-3);
-            (x + (px - x) * cut, y + (py - y) * cut)
-        };
-        let (from, to) = (toward(corners[(i + n - 1) % n]), toward(corners[(i + 1) % n]));
-        for k in 0..=8 {
-            let t = k as f32 / 8.0;
-            let u = 1.0 - t;
-            out.push((
-                u * u * from.0 + 2.0 * u * t * x + t * t * to.0,
-                u * u * from.1 + 2.0 * u * t * y + t * t * to.1,
-            ));
-        }
-    }
-    out
-}
-
-fn circle(x: f32, y: f32, r: f32) -> Vec<Point> {
-    (0..24)
-        .map(|i| {
-            let a = i as f32 / 24.0 * std::f32::consts::TAU;
-            (x + r * a.cos(), y + r * a.sin())
-        })
-        .collect()
 }
 
 /// Where the folder lies in its picture, in whole pixels so its straight edges are sharp.
@@ -208,12 +96,13 @@ impl Frame {
         ])
     }
 
-    /// The front leaf, from `top` pixels under the folder's own.
-    fn front(&self, top: f32) -> Vec<Point> {
+    /// The front leaf, from `top` pixels under the folder's own. As the folder opens, its upper
+    /// edge leans out to who looks.
+    fn front(&self, top: f32, open: f32) -> Vec<Point> {
         let Self { x, y, w, h } = *self;
         let r = (h * 0.075).max(1.5);
-        let t = y + top;
-        rounded(&[(x, t, r), (x + w, t, r), (x + w, y + h, r), (x, y + h, r)])
+        let (t, out) = (y + top, w * 0.045 * open);
+        rounded(&[(x - out, t, r), (x + w + out, t, r), (x + w, y + h, r), (x, y + h, r)])
     }
 }
 
@@ -224,11 +113,11 @@ pub fn photo_size(w: i32, h: i32) -> Size {
     Size::new(wide, (wide * 3 / 4).max(6))
 }
 
-/// The folder in `w` x `h` pixels. `photos` stand `rise` of the way up, 1 where they rest.
+/// The folder in `w` x `h` pixels.
 pub fn folder(
     known: Option<PlaceKind>,
     photos: &[Image],
-    rise: f32,
+    pose: Pose,
     w: usize,
     h: usize,
     tones: Tones,
@@ -244,11 +133,11 @@ pub fn folder(
         (false, true) => 0.2,
         (false, false) => 0.27,
     };
-    let top = (f.h * part).round();
+    let top = (f.h * (part + 0.1 * pose.open)).round();
     if filled {
-        peek(&mut image, &f, photos, rise, top);
+        peek(&mut image, &f, photos, pose, top);
     }
-    let front = f.front(top);
+    let front = f.front(top, pose.open);
     image.lay(&front, rgb(tones.front));
     // the light on the front's top edge
     let line = if small { 1.0 } else { (f.h / 90.0).round().max(1.0) };
@@ -310,7 +199,7 @@ fn sign(image: &mut Image, known: PlaceKind, (cx, cy): Point, s: f32, colour: Rg
 }
 
 /// The pictures inside, fanned, their lower parts hidden by the front.
-fn peek(image: &mut Image, f: &Frame, photos: &[Image], rise: f32, top: f32) {
+fn peek(image: &mut Image, f: &Frame, photos: &[Image], pose: Pose, top: f32) {
     let count = photos.len().min(3);
     // where each stands: across the folder, its turn, and down from the folder's top
     let places: &[(f32, f32, f32)] = match count {
@@ -321,14 +210,17 @@ fn peek(image: &mut Image, f: &Frame, photos: &[Image], rise: f32, top: f32) {
     let pw = f.w * 0.44;
     let ph = pw * 0.75;
     let border = if f.h < 60.0 { 1.0 } else { (f.h / 64.0).round().max(1.0) };
-    let under = (1.0 - rise) * f.h * 0.3;
+    let under = (1.0 - pose.rise) * f.h * 0.3 - pose.open * f.h * 0.06;
     // never below the front's edge
     let floor = f.y + top + 1.0;
     // the newest is laid last, on top of the others
     let order = photos.iter().take(count).zip(places).rev();
     for (photo, &(px, turn, down)) in order {
-        let (cx, cy) = (f.x + f.w * px, f.y + f.h * down + ph / 2.0 + under);
-        let (sin, cos) = f32::sin_cos(turn);
+        let (sin, cos) = f32::sin_cos(turn * (1.0 + 0.25 * pose.open));
+        // no corner leaves the picture
+        let highest = (pw * sin.abs() + ph * cos) / 2.0;
+        let cy = (f.y + f.h * down + ph / 2.0 + under).max(highest);
+        let cx = f.x + f.w * px;
         let quad = |w: f32, h: f32| {
             [(-w, -h), (w, -h), (w, h), (-w, h)]
                 .map(|(x, y)| (cx + x * cos - y * sin, cy + x * sin + y * cos))
@@ -376,10 +268,12 @@ pub fn blocks(
     area: Rect,
     known: Option<PlaceKind>,
     photos: &[Image],
-    rise: f32,
+    (pose, pale): (Pose, bool),
     ground: Color,
 ) {
-    let tones = Tones::of(canvas.theme());
+    let theme = canvas.theme();
+    let tones = Tones::of(theme, pose.open);
+    let shown = |c: Color| if pale && c != ground { paler(theme, ground, c) } else { c };
     let (w, h) = (area.w * 2, area.h * 2);
     // an odd number of cells, so that the sign has a middle
     let (left, wide) = match area.w % 2 {
@@ -415,7 +309,7 @@ pub fn blocks(
             let across = (x - 2) / 2 * 2;
             let photo = &photos[(across / each).min(count - 1) as usize];
             let u = (across % each) as f32 / each as f32;
-            let v = (y - gap_from) as f32 / gap_high as f32 - (1.0 - rise);
+            let v = (y - gap_from) as f32 / gap_high as f32 - (1.0 - pose.rise);
             if v >= 0.0 {
                 let step = (2.0 / each as f32, 1.0 / gap_high as f32);
                 return mean(photo, (u, v), (u + step.0, v + step.1));
@@ -436,14 +330,14 @@ pub fn blocks(
                     mask |= usize::from(c == fg) << bit;
                 }
             }
-            let style = TextStyle { fg, bg, bold: false };
+            let style = TextStyle { fg: shown(fg), bg: shown(bg), bold: false };
             canvas.text(area.x + cx, area.y + cy, QUARTERS[mask], style);
         }
     }
     let Some(known) = known else { return };
     let y = area.y + (front_from / 2 + area.h) / 2;
     let x = area.x + (area.w - 1) / 2;
-    let style = TextStyle { fg: tones.sign(), bg: tones.front, bold: true };
+    let style = TextStyle { fg: shown(tones.sign()), bg: shown(tones.front), bold: true };
     canvas.text(x, y.min(area.y + area.h - 1), letter(known), style);
 }
 
@@ -484,7 +378,7 @@ mod tests {
     #[test]
     fn a_picture_inside_shows_above_the_front_and_never_on_it() {
         let photos = [red()];
-        let image = folder(None, &photos, 1.0, 130, 100, tones());
+        let image = folder(None, &photos, Pose::REST, 130, 100, tones());
         assert!(holds(&image, [200, 0, 0]));
         let frame = Frame::in_room(130, 100);
         let under = (frame.y + frame.h * 0.42) as usize + 3;
@@ -494,20 +388,26 @@ mod tests {
             }
         }
         // not yet risen, and a plain folder: none of it
-        assert!(!holds(&folder(None, &photos, 0.0, 130, 100, tones()), [200, 0, 0]));
-        assert!(!holds(&folder(None, &[], 1.0, 130, 100, tones()), [200, 0, 0]));
+        assert!(!holds(
+            &folder(None, &photos, Pose { rise: 0.0, open: 0.0 }, 130, 100, tones()),
+            [200, 0, 0]
+        ));
+        assert!(!holds(&folder(None, &[], Pose::REST, 130, 100, tones()), [200, 0, 0]));
     }
 
     #[test]
     fn a_known_folder_carries_its_sign_in_its_front() {
         use PlaceKind::*;
-        let plain = folder(None, &[], 1.0, 130, 100, tones());
+        let plain = folder(None, &[], Pose::REST, 130, 100, tones());
         let dark = rgb(tones().sign());
         assert!(!holds(&plain, dark));
         for known in [Documents, Music, Pictures, Downloads, Videos] {
             assert!(signed(known));
-            assert!(holds(&folder(Some(known), &[], 1.0, 130, 100, tones()), dark), "{known:?}");
-            assert!(holds(&folder(Some(known), &[red()], 1.0, 130, 100, tones()), dark));
+            assert!(
+                holds(&folder(Some(known), &[], Pose::REST, 130, 100, tones()), dark),
+                "{known:?}"
+            );
+            assert!(holds(&folder(Some(known), &[red()], Pose::REST, 130, 100, tones()), dark));
         }
         assert!(!signed(Home) && !signed(Desktop));
     }
@@ -520,7 +420,14 @@ mod tests {
         image.fill(&[&outer, &inner], f32::MAX, |_, _| [9, 9, 9]);
         assert_eq!((pixel(&image, 1, 1), pixel(&image, 5, 5)), ([9, 9, 9, 255], [0; 4]));
         for (w, h) in [(0, 0), (1, 1), (3, 2), (16, 16), (360, 288)] {
-            let image = folder(Some(PlaceKind::Music), &[red()], 0.5, w, h, tones());
+            let image = folder(
+                Some(PlaceKind::Music),
+                &[red()],
+                Pose { rise: 0.5, open: 1.0 },
+                w,
+                h,
+                tones(),
+            );
             assert_eq!(image.rgba.len(), w * h * 4);
         }
     }

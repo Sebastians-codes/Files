@@ -13,6 +13,8 @@ use qxtui::Point;
 use qxtui::core::{ContextMenu, MenuItem, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
+use super::commands::Do;
+use super::inside;
 use super::jobs::shown;
 use super::sidebar::Role;
 use super::{Files, Msg, format};
@@ -24,6 +26,8 @@ use crate::read::{Facts, Hit, Kind, Line, Look, Results, Sort};
 pub enum ShelfKind {
     Trash,
     Recent,
+    /// The rows of an archive, at a path that goes on into it.
+    Archive,
 }
 
 impl ShelfKind {
@@ -31,6 +35,7 @@ impl ShelfKind {
         match self {
             ShelfKind::Trash => "Trash",
             ShelfKind::Recent => "Recent",
+            ShelfKind::Archive => "Archive",
         }
     }
 }
@@ -46,13 +51,26 @@ pub struct Shelf {
     /// Tells the news of the latest reading from that of an earlier one.
     serial: u64,
     pub loaded: bool,
+    /// What an archive calls each of its rows.
+    members: HashMap<PathBuf, PathBuf>,
+    /// Why it could not be read.
+    pub failed: Option<String>,
+}
+
+impl Shelf {
+    pub fn members(&self) -> &HashMap<PathBuf, PathBuf> {
+        &self.members
+    }
 }
 
 /// A shelf as read from the disk.
+#[derive(Default)]
 pub struct Loaded {
-    hits: Vec<Hit>,
+    pub hits: Vec<Hit>,
     trashed: Vec<Trashed>,
     recent: Vec<(PathBuf, String)>,
+    pub members: HashMap<PathBuf, PathBuf>,
+    pub failed: Option<String>,
 }
 
 /// Something the sidebar or a shelf is asked to do, or has news of.
@@ -60,6 +78,7 @@ pub enum Act {
     Loaded(u64, Loaded),
     Open(PathBuf),
     OpenTab(PathBuf),
+    OpenWindow(PathBuf),
     PutBack,
     AskEmpty,
     Purge(qxtui::core::Id<Modal<Files>>, Vec<Trashed>),
@@ -92,6 +111,15 @@ fn act(act: Act) -> Msg {
 
 fn item(label: &str, msg: Act) -> MenuItem<Msg> {
     MenuItem::new(label, act(msg))
+}
+
+/// The ways to open the folder at `path`, for a menu.
+pub(super) fn open_here(path: &Path) -> Vec<MenuItem<Msg>> {
+    vec![
+        item("Open", Act::Open(path.to_owned())),
+        item("Open in new tab", Act::OpenTab(path.to_owned())),
+        item("Open in new window", Act::OpenWindow(path.to_owned())),
+    ]
 }
 
 fn hit(path: PathBuf, said: String) -> Option<Hit> {
@@ -130,7 +158,7 @@ fn said(path: &Path, home: &Path) -> String {
 }
 
 fn read_trash(dirs: &ops::Dirs, home: &Path) -> Loaded {
-    let mut loaded = Loaded { hits: Vec::new(), trashed: Vec::new(), recent: Vec::new() };
+    let mut loaded = Loaded::default();
     for item in ops::trash_list(dirs) {
         let from = item.original.parent().map(|at| said(at, home)).unwrap_or_default();
         let when = item.deleted.get(..16).unwrap_or(&item.deleted).replace('T', " ");
@@ -148,7 +176,7 @@ fn read_trash(dirs: &ops::Dirs, home: &Path) -> Loaded {
 }
 
 fn read_recent(dirs: &crate::desktop::Dirs) -> Loaded {
-    let mut loaded = Loaded { hits: Vec::new(), trashed: Vec::new(), recent: Vec::new() };
+    let mut loaded = Loaded::default();
     let mut had = HashSet::new();
     for entry in recent::load(dirs).unwrap_or_default() {
         let Some(path) = entry.path else { continue };
@@ -168,11 +196,11 @@ fn read_recent(dirs: &crate::desktop::Dirs) -> Loaded {
 
 impl Files {
     fn trash_folder(&self) -> PathBuf {
-        self.env.ops.data.join("Trash/files")
+        self.env.trash_folder()
     }
 
     pub(super) fn recent_file(&self) -> PathBuf {
-        self.env.desktop.data_home.join("recently-used.xbel")
+        self.env.recent_file()
     }
 
     /// Which shelf a tab at `path` shows.
@@ -182,7 +210,7 @@ impl Files {
         } else if path == self.recent_file() {
             Some(ShelfKind::Recent)
         } else {
-            None
+            inside::split(path).map(|_| ShelfKind::Archive)
         }
     }
 
@@ -199,6 +227,8 @@ impl Files {
             recent: HashMap::new(),
             serial: 0,
             loaded: false,
+            members: HashMap::new(),
+            failed: None,
         })
     }
 
@@ -214,10 +244,14 @@ impl Files {
         let Some(shelf) = &mut self.tabs[at].shelf else { return };
         shelf.serial = serial;
         let (kind, sender) = (shelf.kind, ui.sender());
+        let path = self.tabs[at].folder.path().to_owned();
+        let listed = self.listed.clone();
+        let key = inside::split(&path).and_then(|(archive, _)| self.keys.get(archive)).cloned();
         std::thread::spawn(move || {
             let loaded = match kind {
                 ShelfKind::Trash => read_trash(&dirs, &desktop.home),
                 ShelfKind::Recent => read_recent(&desktop),
+                ShelfKind::Archive => inside::read(&path, &listed, key.as_deref()),
             };
             sender.post(act(Act::Loaded(serial, loaded)));
         });
@@ -239,8 +273,9 @@ impl Files {
         dirs
     }
 
-    fn loaded(&mut self, serial: u64, loaded: Loaded) {
+    fn loaded(&mut self, ui: &mut Ui<Self>, serial: u64, loaded: Loaded) {
         let mut loaded = Some(loaded);
+        let mut sealed = None;
         self.each_half(|app, at| {
             let tab = &mut app.tabs[at];
             let Some(shelf) = &mut tab.shelf else { return };
@@ -251,9 +286,22 @@ impl Files {
             shelf.results.take(&loaded.hits, true);
             shelf.trashed = loaded.trashed.into_iter().map(|t| (t.file.clone(), t)).collect();
             shelf.recent = loaded.recent.into_iter().collect();
+            shelf.members = loaded.members;
+            let locked = loaded.failed.as_deref().is_some_and(super::jobs::is_locked);
+            if locked && let Some((archive, _)) = inside::split(tab.folder.path()) {
+                // asked once, and again after a word that did not open it
+                let wrong = app.keys.remove(archive).is_some();
+                if wrong || shelf.failed.is_none() {
+                    sealed = Some((archive.to_owned(), wrong));
+                }
+            }
+            shelf.failed = loaded.failed;
             shelf.loaded = true;
             tab.listing.update(shelf.results.shown(&tab.listing.look));
         });
+        if let Some((archive, wrong)) = sealed {
+            self.ask_names(ui, archive, wrong);
+        }
     }
 
     /// The rows of the current shelf again, in the order now asked for.
@@ -305,6 +353,9 @@ impl Files {
                 self.ask_purge(ui, items, false);
             }
             Some(ShelfKind::Recent) => self.forget(ui),
+            Some(ShelfKind::Archive) => {
+                self.only_looked_into(ui);
+            }
             None => {}
         }
     }
@@ -325,29 +376,39 @@ impl Files {
     /// The menu of a row on a shelf, or of the blank beside them.
     pub(super) fn shelf_menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
         let Some(shelf) = &self.tab().shelf else { return };
-        let hinted = |label: &str, key: &str, msg: Msg| {
+        let hint = self.key_hints(ui);
+        let hinted = |label: &str, what: Option<Do>, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
-            item.hint = (!key.is_empty()).then(|| key.to_owned());
+            item.hint = what.and_then(&hint);
             item
         };
         let mut items = Vec::new();
         match (shelf.kind, on_row) {
             (ShelfKind::Trash, true) => items.extend([
                 item("Put back", Act::PutBack),
-                hinted("Open", "Enter", Msg::Enter),
+                hinted("Open", Some(Do::Open), Msg::Enter),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Delete for good", "Del", Msg::Trash),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Delete for good", Some(Do::Trash), Msg::Trash),
+                hinted("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
             ]),
             (ShelfKind::Recent, true) => items.extend([
-                hinted("Open", "Enter", Msg::Enter),
-                hinted("Open with…", "", Msg::OpenWith(false)),
-                hinted("Open its folder", "L", Msg::Reveal),
+                hinted("Open", Some(Do::Open), Msg::Enter),
+                hinted("Open with…", None, Msg::OpenWith(false)),
+                hinted("Open its folder", Some(Do::Reveal), Msg::Reveal),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Copy path", "yp", Msg::CopyPath),
-                hinted("Remove from this list", "Del", Msg::Trash),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Copy path", Some(Do::CopyPath), Msg::CopyPath),
+                hinted("Remove from this list", Some(Do::Trash), Msg::Trash),
+                hinted("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
             ]),
+            (ShelfKind::Archive, true) => items.extend([
+                hinted("Open", Some(Do::Open), Msg::Enter),
+                MenuItem::separator(),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Copy path", Some(Do::CopyPath), Msg::CopyPath),
+            ]),
+            (ShelfKind::Archive, false) => {}
             (ShelfKind::Trash, false) => {
                 let mut empty = item("Empty the trash", Act::AskEmpty);
                 empty.enabled = !shelf.trashed.is_empty();
@@ -360,9 +421,12 @@ impl Files {
             }
         }
         if !on_row {
+            let shown = self.tab().folder.path().to_owned();
             items.extend([
-                hinted("Back", "b", Msg::Back),
-                hinted("Settings…", ",", Msg::OpenSettings),
+                hinted("New window", Some(Do::NewWindow), Msg::NewWindow(vec![shown])),
+                hinted("Back", Some(Do::Back), Msg::Back),
+                hinted("Commands…", Some(Do::Commands), Msg::Commands(false)),
+                hinted("Settings…", Some(Do::Settings), Msg::OpenSettings),
             ]);
         }
         ui.open(ContextMenu::new(items, at));
@@ -370,12 +434,7 @@ impl Files {
 
     /// What a right click on a place offers.
     pub(super) fn place_menu(&self, path: &Path, role: &Role) -> Vec<MenuItem<Msg>> {
-        let open = || {
-            vec![
-                item("Open", Act::Open(path.to_owned())),
-                item("Open in new tab", Act::OpenTab(path.to_owned())),
-            ]
-        };
+        let open = || open_here(path);
         let mut items = Vec::new();
         match role {
             Role::Folder => items = open(),
@@ -438,9 +497,10 @@ impl Files {
 
     pub(super) fn side(&mut self, ui: &mut Ui<Self>, msg: Act) {
         match msg {
-            Act::Loaded(serial, loaded) => self.loaded(serial, loaded),
+            Act::Loaded(serial, loaded) => self.loaded(ui, serial, loaded),
             Act::Open(path) => self.open(ui, path),
             Act::OpenTab(path) => self.new_tab(ui, path),
+            Act::OpenWindow(path) => self.new_windows(ui, vec![path]),
             Act::PutBack => {
                 let items = self.chosen_trash();
                 if !items.is_empty() {
@@ -472,7 +532,11 @@ impl Files {
                 self.edit_marks(ui, |marks| marks.retain(|mark| mark.uri != address));
             }
             Act::AskMarkName(address, name) => {
-                let prompt = ui.open(Prompt::new("Name in the sidebar", "name").text(&name));
+                // emptied, it takes the given name away: the folder's own stands there then
+                let own = uri::to_path(&address);
+                let own = own.as_deref().and_then(Path::file_name).unwrap_or_default();
+                let prompt = Prompt::new("Name in the sidebar", own.to_string_lossy());
+                let prompt = ui.open(prompt.text(&name).may_be_empty());
                 ui.on(prompt, move |event| match event {
                     PromptEvent::Submitted(name) => {
                         Some(act(Act::MarkNamed(address.clone(), name.clone())))
@@ -533,6 +597,26 @@ impl Files {
         self.edit_marks(ui, |marks| marks.push(mark));
     }
 
+    /// Keeps `folders` in the sidebar ahead of the bookmark `before`, or last; those that
+    /// are in it already move there.
+    pub(super) fn mark_at(&mut self, ui: &mut Ui<Self>, folders: &[PathBuf], before: Option<&str>) {
+        let kept = |path: &PathBuf| {
+            let held = self.marks.iter().find(|mark| mark.path().as_ref() == Some(path));
+            held.map_or_else(|| uri::from_path(path), |mark| mark.uri.clone())
+        };
+        let addresses: Vec<String> = folders.iter().map(kept).collect();
+        self.move_marks(ui, &addresses, before);
+    }
+
+    pub(super) fn move_marks(
+        &mut self,
+        ui: &mut Ui<Self>,
+        addresses: &[String],
+        before: Option<&str>,
+    ) {
+        self.edit_marks(ui, |marks| place_marks(marks, addresses, before));
+    }
+
     fn edit_marks(
         &mut self,
         ui: &mut Ui<Self>,
@@ -571,18 +655,23 @@ impl Files {
         for volume in volumes {
             let known = before.iter().find(|(old, _)| old.mounted == volume.mounted);
             let usage = known.and_then(|(_, usage)| *usage);
-            // each on its own: one that does not answer must not hold the others
-            if let Some(at) = volume.mounted.clone() {
-                let sender = ui.sender();
-                std::thread::spawn(move || {
-                    if let Ok(usage) = drives::usage(&at) {
-                        sender.post(Msg::Usage(at, usage));
-                    }
-                });
-            }
             self.drives.push((volume, usage));
         }
+        self.weigh_drives(ui);
         self.arrange_places();
+    }
+
+    /// Asks each mounted drive how full it is.
+    pub(super) fn weigh_drives(&self, ui: &Ui<Self>) {
+        // each on its own: one that does not answer must not hold the others
+        for at in self.drives.iter().filter_map(|(volume, _)| volume.mounted.clone()) {
+            let sender = ui.sender();
+            std::thread::spawn(move || {
+                if let Ok(usage) = drives::usage(&at) {
+                    sender.post(Msg::Usage(at, usage));
+                }
+            });
+        }
     }
 
     /// Does `work` to a drive off the frame thread, says what came of it, and lists them again.
@@ -770,6 +859,22 @@ fn ask(ui: &mut Ui<Files>, question: &network::Question, reply: mpsc::Sender<Opt
         ModalEvent::Dismissed => Some(act(Act::Answer(modal, reply.clone(), None))),
         ModalEvent::Moved => None,
     });
+}
+
+/// Puts the bookmarks of `addresses`, new ones among them, ahead of `before`.
+fn place_marks(marks: &mut Vec<bookmarks::Bookmark>, addresses: &[String], before: Option<&str>) {
+    let at = before.and_then(|before| marks.iter().position(|mark| mark.uri == before));
+    let at = at.unwrap_or(marks.len());
+    let at = at - marks[..at].iter().filter(|mark| addresses.contains(&mark.uri)).count();
+    let taken: Vec<_> = addresses
+        .iter()
+        .map(|address| {
+            let held = marks.iter().find(|mark| mark.uri == *address).cloned();
+            held.unwrap_or_else(|| bookmarks::Bookmark { uri: address.clone(), label: None })
+        })
+        .collect();
+    marks.retain(|mark| !addresses.contains(&mark.uri));
+    marks.splice(at..at, taken);
 }
 
 #[cfg(test)]

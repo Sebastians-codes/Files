@@ -3,13 +3,16 @@
 use std::path::{Path, PathBuf};
 
 use qxtui::Rect;
+use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState};
-use qxtui::core::{Cx, Flags, Styled, View, Widget};
+use qxtui::core::{Cx, Drag, DropEffect, Flags, Offer, Styled, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
-use super::Files;
+use super::carry;
 use super::paint::ink;
+use super::places::{self, ShelfKind};
+use super::{Files, Msg};
 use crate::read::Within;
 use crate::settings::View as ViewKind;
 
@@ -105,8 +108,8 @@ impl Widget<Files> for PathBar {
         let seen = cx.app.seen_at(self.side.unwrap_or(cx.app.sides().right));
         self.calm = seen.calm;
         // where a shelf's list is kept is nobody's business: it has its name and no way up
-        let shelf = seen.shelf.is_some();
-        let parts = match seen.shelf {
+        let shelf = seen.shelf.filter(|kind| *kind != ShelfKind::Archive);
+        let parts = match shelf {
             Some(kind) => vec![(kind.name().to_owned(), seen.path.to_owned())],
             None => parts(seen.path, cx.app.home()),
         };
@@ -141,7 +144,7 @@ impl Widget<Files> for PathBar {
             x = self.chip(canvas, x, "‹", Act::Back, seen.back);
             x = self.chip(canvas, x, "›", Act::Forward, seen.forward);
         }
-        x = self.chip(canvas, x, "↑", Act::Up, !shelf && seen.path.parent().is_some());
+        x = self.chip(canvas, x, "↑", Act::Up, shelf.is_none() && seen.path.parent().is_some());
         x += 2;
         // how the folder shows, at the right
         let mut right = canvas.width();
@@ -208,6 +211,13 @@ impl Widget<Files> for PathBar {
         self.spot(at.x - cx.rect().x).map(|_| PointerShape::Hand)
     }
 
+    fn menu(&self, _cx: &View<'_, Files>, at: qxtui::Point) -> Vec<MenuItem<Msg>> {
+        match self.spot(at.x) {
+            Some((_, _, Act::Go(path))) => places::open_here(path),
+            _ => Vec::new(),
+        }
+    }
+
     fn click(&mut self, cx: &mut Cx<'_, Files, ()>, at: qxtui::Point) {
         let Some((_, _, act)) = self.spot(at.x) else { return };
         match act.clone() {
@@ -222,6 +232,49 @@ impl Widget<Files> for PathBar {
             Act::Two => cx.app.toggle_two(&mut cx.ui),
         }
         cx.app.changed(&mut cx.ui);
+    }
+
+    fn drag_over(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &mut Drag,
+        at: qxtui::Point,
+    ) -> DropEffect {
+        let part = match self.spot(at.x) {
+            Some((_, _, Act::Go(path))) if drag.offer().is_none_or(Offer::is_placed) => {
+                Some(path.clone())
+            }
+            _ => None,
+        };
+        let effect = part.as_ref().map_or(DropEffect::None, |path| cx.app.drop_answer(drag, path));
+        let lit = (effect != DropEffect::None).then_some(at.x);
+        if let Some(into) = part.filter(|_| lit.is_some()) {
+            let spot = carry::Spot { into, opens: Some(self.side), marks: false };
+            *cx.app.spot.borrow_mut() = Some(spot);
+        }
+        if std::mem::replace(&mut self.hover, lit) != lit {
+            cx.ui.repaint();
+        }
+        effect
+    }
+
+    fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
+        self.hover = None;
+        cx.ui.repaint();
+    }
+
+    fn dropped(
+        &mut self,
+        cx: &mut Cx<'_, Files, ()>,
+        drag: &Drag,
+        at: qxtui::Point,
+        _effect: DropEffect,
+    ) {
+        self.hover = None;
+        if let Some((_, _, Act::Go(path))) = self.spot(at.x) {
+            let path = path.clone();
+            cx.app.take_drop(&mut cx.ui, drag, path);
+        }
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, Files, ()>, _to: qxtui::core::WidgetId) {

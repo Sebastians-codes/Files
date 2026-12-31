@@ -130,6 +130,9 @@ pub struct Strip {
     thumbs: Thumbs,
     set: Option<Set>,
     held: HashMap<PathBuf, Held>,
+    /// Pictures of another size of letters or in other colours, and their size: each stands in
+    /// for the new one until that is there.
+    before: HashMap<PathBuf, (Vec<u8>, Size)>,
     /// The file in the middle, with parts of one while it glides.
     pub at: f32,
     /// The file under the pointer.
@@ -137,6 +140,8 @@ pub struct Strip {
     area: Rect,
     screen: Option<(Picture, Frames, Size)>,
     drawn: bool,
+    /// Its picture is a new one that has no frame yet.
+    is_bare: bool,
 }
 
 impl Strip {
@@ -146,11 +151,13 @@ impl Strip {
             thumbs,
             set: None,
             held: HashMap::new(),
+            before: HashMap::new(),
             at: 0.0,
             over: None,
             area: Rect::default(),
             screen: None,
             drawn: false,
+            is_bare: false,
         }
     }
 
@@ -166,24 +173,35 @@ impl Strip {
     }
 
     /// Draws it for `files` into the cells of `room`, and has their pictures fetched. `at` is
-    /// the file shown. `false` when the terminal has no memory for it now.
+    /// the file shown, `is_seen` whether the row is on the screen. `false` when the terminal has
+    /// no memory for it now.
     pub fn draw<A: App, E: 'static>(
         &mut self,
         cx: &mut Cx<'_, A, E>,
         room: Rect,
         files: &[PathBuf],
         at: usize,
+        is_seen: bool,
     ) -> bool
     where
         A::Msg: Send,
     {
-        let cell = cx.ui.cell_pixels();
-        let cell = if cell.w > 0 && cell.h > 0 { cell } else { Size::new(8, 16) };
-        let colors = cx.ui.pictures_can().colors;
+        let (cell, colors) = (cx.ui.cell_pixels(), cx.ui.pictures_can().colors);
+        // half blocks are the same for letters of any size
+        let is_told = cell.w > 0 && cell.h > 0 && colors == Colors::Full;
+        let cell = if is_told { cell } else { Size::new(8, 16) };
         let set = Set { cell, colors, tones: Tones::of(cx.ui.theme()) };
         if self.set != Some(set) {
             self.stop();
-            self.held.clear();
+            if let Some(last) = self.set {
+                let size = Measure::of(last.cell, last.colors).large;
+                self.before.extend(self.held.drain().filter_map(|(path, held)| match held {
+                    Held::Made(thumb) | Held::Without(thumb, _) => {
+                        Some((path, (thumb.large, size)))
+                    }
+                    _ => None,
+                }));
+            }
             (self.set, self.drawn) = (Some(set), false);
         }
         let (area, measure, sides) = self.laid(room, &set);
@@ -196,12 +214,16 @@ impl Strip {
         self.area = area;
         let mut bytes = vec![0; size.w as usize * size.h as usize * 4];
         self.compose(&mut Pixels { bytes: &mut bytes, size }, &measure, sides, files);
-        if self.screen.as_ref().is_none_or(|(.., last)| *last != size) {
+        // a terminal may take a frame of a picture nobody sees only once it is seen again, and
+        // shows the one before until then; the first of a new picture it takes at once
+        let is_late = !is_seen && !self.is_bare;
+        if is_late || self.screen.as_ref().is_none_or(|(.., last)| *last != size) {
             let (picture, frames) = cx.ui.video(size, Format::Rgba);
             self.screen = Some((picture, frames, size));
         }
         if let Some((_, frames, _)) = &mut self.screen {
             self.drawn = frames.put(&bytes, size.w as usize * 4);
+            self.is_bare = !self.drawn;
         }
         self.drawn
     }
@@ -230,6 +252,10 @@ impl Strip {
                     } else {
                         paste(whole, at, &scaled(&thumb.large, measure.large, size), size, alpha);
                     }
+                }
+                _ if self.before.contains_key(path) => {
+                    let (last, of) = &self.before[path];
+                    paste(whole, at, &scaled(last, *of, size), size, alpha);
                 }
                 _ => {
                     let [x, y] = at.map(|side| side as f32);
@@ -302,10 +328,19 @@ impl Strip {
         let Ok(fetched) = what.downcast::<Fetched>() else { return false };
         let Fetched { path, of, found } = *fetched;
         if self.set == Some(of) {
+            if found.is_some() {
+                self.before.remove(&path);
+            }
             self.held.insert(path, found.unwrap_or(Held::Unmade));
             self.drawn = false;
         }
         true
+    }
+
+    /// Its picture, and the place that was drawn for last if it is the one it has now.
+    #[cfg(test)]
+    pub fn stands(&self) -> (Option<qxtui::core::PictureId>, Option<f32>) {
+        (self.screen.as_ref().map(|(picture, ..)| picture.id()), self.drawn.then_some(self.at))
     }
 
     /// Has the terminal shown again what it lost. Worth a call now and then.
@@ -343,6 +378,7 @@ impl Strip {
         let around = (1..=far).flat_map(|by| [after(by), before(by)]);
         let wanted: Vec<&PathBuf> =
             std::iter::once(files.get(at)).chain(around).flatten().collect();
+        self.before.retain(|path, _| wanted.contains(&path));
         let many = self.held.len() > KEPT;
         self.held.retain(|path, held| {
             let stays = wanted.contains(&path);
@@ -434,7 +470,7 @@ fn tile(size: Size, tones: &Tones, sign: Option<Sign>) -> Vec<u8> {
     bytes
 }
 
-/// `from` of `size` pixels made smaller: each new pixel is the middle of those it covers.
+/// `from` of `size` pixels in another size: each new pixel is the middle of those it covers.
 fn scaled(from: &[u8], size: Size, to: Size) -> Vec<u8> {
     /// Which pixels each new one covers, and how much of the first and the last of them.
     fn covers(from: i32, to: i32) -> impl Fn(i32) -> (usize, usize, f32, f32) {

@@ -14,10 +14,10 @@ use qxtui::core::{Id, Ui};
 use super::halves::Sides;
 use super::model::Listing;
 use super::places::ShelfKind;
-use super::views::{self, Mode, Wanted};
+use super::views::{self, Mode, Spacing, Wanted};
 use super::{Files, Msg};
 use crate::read::State;
-use crate::settings::FolderView;
+use crate::settings::{FolderView, View as ViewKind};
 use crate::usage::UsageView;
 
 /// How long what was left may stay. After this the new one shows as far as it has come.
@@ -43,8 +43,10 @@ struct Left {
     path: PathBuf,
     listing: Listing,
     view: FolderView,
-    step: i32,
+    spacing: Spacing,
     shelf: Option<ShelfKind>,
+    depth: Option<usize>,
+    walk: Vec<views::Pillar>,
     note: Option<String>,
     back: bool,
     forward: bool,
@@ -59,10 +61,12 @@ pub struct Seen<'a> {
     pub path: &'a Path,
     pub listing: &'a Listing,
     pub view: FolderView,
-    /// The rows from one line of the list to the next.
-    pub step: i32,
+    pub spacing: Spacing,
     /// The shelf it is, where it shows no folder.
     pub shelf: Option<ShelfKind>,
+    /// How many folders it lies in, and those shown beside it in columns.
+    pub depth: Option<usize>,
+    pub walk: views::Walk<'a>,
     /// Its disk use, which is then painted in place of the listing.
     pub usage: Option<Id<UsageView>>,
     /// Whether there is a folder to go back to, and one to go forward to.
@@ -100,8 +104,10 @@ impl Files {
                 path: &left.path,
                 listing: &left.listing,
                 view: left.view,
-                step: left.step,
+                spacing: left.spacing,
                 shelf: left.shelf,
+                depth: left.depth,
+                walk: views::Walk::Kept(&left.walk),
                 usage: left.usage,
                 back: left.back,
                 forward: left.forward,
@@ -113,8 +119,10 @@ impl Files {
             path: tab.folder.path(),
             listing: &tab.listing,
             view: tab.view,
-            step: self.step_of(tab),
+            spacing: self.spacing_of(tab),
             shelf: tab.shelf.as_ref().map(|shelf| shelf.kind),
+            depth: tab.depth(),
+            walk: views::Walk::Live(&tab.walk),
             usage: tab.usage.as_ref().map(|usage| usage.view()),
             back: !tab.back.is_empty(),
             forward: !tab.forward.is_empty(),
@@ -163,8 +171,10 @@ impl Files {
                 path: seen.path.to_owned(),
                 listing: seen.listing.clone(),
                 view: seen.view,
-                step: seen.step,
+                spacing: seen.spacing,
                 shelf: seen.shelf,
+                depth: seen.depth,
+                walk: seen.walk.iter().cloned().collect(),
                 note: views::note(self.half(right)),
                 back: seen.back,
                 forward: seen.forward,
@@ -184,7 +194,9 @@ impl Files {
 
     /// The listing, for a key that moves the cursor. Further keys don't make the wait longer.
     pub fn moving(&mut self) -> &mut Listing {
-        if self.is_grid() && self.before.is_none() {
+        let view = self.tab().view.view;
+        let waits = !matches!(view, ViewKind::Details | ViewKind::Compact | ViewKind::Tree);
+        if waits && self.before.is_none() {
             self.leave();
             if let Some(before) = &mut self.before {
                 before.moved = true;
@@ -269,17 +281,30 @@ impl Files {
         for right in [used, !used] {
             rows[usize::from(right)] = self.lay(ui, right, &mut wanted);
         }
-        self.ask_pictures(wanted);
+        self.ask_pictures(ui, wanted);
         // a folder that both show is painted as large as the larger needs it
         let larger = self.half(true).mode().tile() > self.half(false).mode().tile();
         let mut drawn = HashSet::new();
         for right in [larger, !larger] {
             self.look_at_side(right);
-            if let (Some(rows), Mode::Grid(size)) = (&rows[usize::from(right)], self.tab().mode()) {
+            let tiles = self.tab().mode().tiles();
+            if let (Some(rows), Some(size)) = (&rows[usize::from(right)], tiles) {
                 views::draw_folders(self, ui, size, rows.clone(), &mut drawn);
             }
         }
+        for right in [used, !used] {
+            self.look_at_side(right);
+            if rows[usize::from(right)].is_some()
+                && let Mode::Gallery(strip) = self.tab().mode()
+                && let Some(high) = strip.large()
+                && let Some(at) = self.listing().cursor_row()
+            {
+                let room = qxtui::Size::new(self.tab().width, high);
+                super::gallery::draw_sign(self, ui, room, at);
+            }
+        }
         self.aside.set(false);
+        self.show_large(ui);
         rows
     }
 
@@ -292,9 +317,10 @@ impl Files {
         let kept = [false, true].map(|right| self.left(right).and_then(|left| left.usage));
         let room = self.room(ui, right, kept);
         self.look_at_side(right);
-        self.tab_mut().width = room.w;
-        let (mode, step) = (self.tab().mode(), self.step_of(self.tab()));
-        let flow = views::flow(self.listing(), mode, step, room.w);
+        (self.tab_mut().width, self.tab_mut().height) = (room.w, room.h);
+        self.tab_mut().fit_tree();
+        let (mode, spacing) = (self.tab().mode(), self.spacing_of(self.tab()));
+        let flow = views::flow(self.listing(), mode, spacing, room.w);
         // not laid out yet: scrolling to the cursor now would go by a room that isn't there
         if room.w < 1 || room.h <= flow.shape.head {
             return None;
@@ -313,11 +339,12 @@ impl Files {
         self.tab_mut().laid = Some((room.w, room.h, seen));
         let listing = self.listing();
         let shown = flow.shown(listing.offset, room.h);
+        self.walk(ui, mode);
         // the rows of a search are not the folder's
         if self.tab().find.is_none() {
-            self.tab().folder.in_view(shown.clone());
+            self.tab_mut().in_view(shown.clone());
         }
-        if let Mode::Grid(size) = mode {
+        if let Some(size) = mode.tiles() {
             views::want(self, size, ui.cell_pixels(), shown.clone(), wanted);
         }
         Some(shown)
@@ -327,7 +354,11 @@ impl Files {
     /// in a moment. A picture that has yet to be made doesn't count.
     fn is_ready(&self, rows: Range<usize>) -> bool {
         let listing = self.listing();
+        let walked = self.tab().walk.iter().all(|held| held.pillar.is_read());
         if self.before.as_ref().is_some_and(|before| before.moved) {
+            if self.tab().view.view == ViewKind::Columns {
+                return walked;
+            }
             let left = self.left(self.looked_at());
             return left.is_none_or(|left| left.listing.offset == listing.offset)
                 || views::has_pictures(self, rows);
@@ -340,6 +371,7 @@ impl Files {
             State::Reading => shown.settled && rows.clone().all(known),
             _ => true,
         };
-        whole && (self.tab().mode() == Mode::Details || views::has_pictures(self, rows))
+        let pictured = self.tab().mode().tiles().is_none();
+        whole && walked && (pictured || views::has_pictures(self, rows))
     }
 }

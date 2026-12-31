@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use qxtui::core::Picture;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::ThemeRole;
+use qxtui::core::{Picture, PictureId};
 use qxtui::render::{Kind as ShapeKind, Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
 use qxtui::terminal::{MouseEvent, MouseKind};
@@ -14,14 +14,15 @@ use qxtui::{Color, Point, Rect, Size};
 use super::bar::{self, Brush, Does, Plan, SMALL, Shows, TALL, Way};
 use super::blend::{Area, Laid};
 use super::kind::Format;
-use super::loupe::{self, Loupe};
+use super::loupe::{self, Level, Loupe};
 use super::media::{self, Fit, Info, Look};
 use super::play::Run;
+use super::thumbs::Thumb;
 use super::tones::Tones;
 
 mod song;
 
-pub use song::{SQUARE, drawn_cover, finish, pill};
+pub use song::{Pill, SQUARE, drawn_cover, finish};
 
 /// A wheel's step changes the volume by this much.
 pub const LOUDER: i32 = 5;
@@ -43,6 +44,8 @@ pub struct Setting {
     pub whole: bool,
     /// There are others to go to.
     pub steps: bool,
+    /// The bar's body is there for what is written on it.
+    pub lit: bool,
     pub volume: i32,
     pub muted: bool,
 }
@@ -73,11 +76,11 @@ pub struct Stage {
     pub is_small: bool,
     /// The number of the picture; one with a lower number comes too late.
     pub number: u64,
-    /// The one that moves, until its first frame is there.
-    pub coming: Option<(Option<Picture>, Fit)>,
+    /// What shows it next, until that is on the screen.
+    pub coming: Option<Coming>,
     /// What plays, and its number.
     pub run: Option<(u64, Arc<Run>)>,
-    /// A picture in the viewer: what shows it.
+    /// A picture in the viewer: what draws it, in the cells its `fit` says.
     pub loupe: Option<Arc<Loupe>>,
     /// Its own size was asked for.
     pub sharpens: bool,
@@ -89,8 +92,12 @@ pub struct Stage {
     pub lettering: Option<(Picture, Size)>,
     /// The cells its letters were asked for.
     pub lettered: Option<Size>,
-    /// The body of a bar that floats on no picture, and what it was made for.
-    pub pill: Option<(Picture, (Size, Color))>,
+    /// The body of a bar that is in no frame, and what it was made for.
+    pub pill: Option<(Picture, Pill)>,
+    /// The small one as it was found.
+    pub thumb: Option<Thumb>,
+    /// Its pixels under what plays, until there are frames with the bar in them.
+    pub small: Option<Level>,
     /// How much of the bar is there: it fades away while nobody needs it.
     pub light: f32,
     /// What was painted last, for the pointer.
@@ -100,6 +107,16 @@ pub struct Stage {
     /// What the sign is for that the pointer rests on.
     pub tip: Option<(Does, Cow<'static, str>)>,
     held: Option<Held>,
+}
+
+/// A picture in frames that somebody draws: a run, or a loupe.
+pub struct Coming {
+    /// Which picture it is, also while it is away to the terminal.
+    pub id: PictureId,
+    /// `None` once it was sent there to be waited for.
+    pub picture: Option<Picture>,
+    pub fit: Fit,
+    pub loupe: Option<Arc<Loupe>>,
 }
 
 /// What the pointer holds.
@@ -154,6 +171,8 @@ impl Stage {
             lettering: None,
             lettered: None,
             pill: None,
+            thumb: None,
+            small: None,
             light: 1.0,
             placed: Placed::default(),
             over: None,
@@ -167,9 +186,24 @@ impl Stage {
         if let Some((_, run)) = self.run.take() {
             run.stop();
         }
-        if let Some(loupe) = self.loupe.take() {
+        self.loupes().for_each(Loupe::stop);
+    }
+
+    /// The picture is no longer wanted at the size that is on its way. A video on its way stays
+    /// on it: there is no other to come.
+    pub fn stay(&mut self) {
+        if let Some(loupe) =
+            self.coming.take_if(|coming| coming.loupe.is_some()).and_then(|coming| coming.loupe)
+        {
             loupe.stop();
         }
+    }
+
+    /// What it is looked at through: the one on the screen, and one for another room that is on
+    /// its way.
+    pub fn loupes(&self) -> impl Iterator<Item = &Loupe> {
+        let coming = self.coming.as_ref().and_then(|coming| coming.loupe.as_ref());
+        self.loupe.iter().chain(coming).map(|loupe| &**loupe)
     }
 
     pub fn run(&self) -> Option<&Run> {
@@ -264,7 +298,7 @@ impl Stage {
         if self.moving().is_some() {
             return Some(Shows::Round { paused: !self.goes() });
         }
-        Some(Shows::Still { percent: self.loupe.as_ref()?.percent() })
+        Some(Shows::Still { percent: self.loupes().next()?.percent() })
     }
 
     /// The bar for something of `room` cells.
@@ -277,6 +311,33 @@ impl Stage {
         let louder = matches!(self.pointed(), Some(Does::Sound | Does::Loudness))
             || self.held == Some(Held::Loudness);
         Plan::new(&shows, room.w - 2, tall, set.cell, set.steps, louder)
+    }
+
+    /// Its first frame is on its way and brings the bar along, which has round ends only there.
+    pub(super) fn has_yet_to_draw(&self) -> bool {
+        self.loupe.is_none() && self.loupes().next().is_some()
+    }
+
+    /// Whether what is written on the bar would be there before the bar's body, which comes with
+    /// the next frame.
+    pub fn is_dark(&self) -> bool {
+        let has_bar = match (&self.loupe, self.run()) {
+            (Some(loupe), _) => loupe.has_bar(),
+            // its frames are seen only once it has taken the thumbnail's place
+            (None, Some(run)) => self.coming.is_none() && run.has_bar(),
+            (None, None) => return false,
+        };
+        self.light < 0.5 && !has_bar && self.fit.is_some()
+    }
+
+    /// The part of `area` that what it is looked at through has: drawn for another room it keeps
+    /// its size until there is one for this.
+    pub fn stands(&self, area: Rect) -> Rect {
+        let Some(Fit { cells, .. }) = self.fit.filter(|_| self.loupe.is_some()) else {
+            return area;
+        };
+        let (x, y) = (area.x + (area.w - cells.w) / 2, area.y + (area.h - cells.h) / 2);
+        Rect::new(x, y, cells.w, cells.h)
     }
 
     /// Where a picture and its bar go in `area`.
@@ -302,7 +363,7 @@ impl Stage {
             Rect::new(of.x + (of.w - plan.wide) / 2, y, plan.wide, plan.tall)
         };
         let frame = match () {
-            () if self.loupe.is_some() => area,
+            () if self.loupes().next().is_some() => area,
             () if bar.is_empty() || self.moving().is_none() => picture,
             // with the row the time at the pointer is in
             () => around(picture, Rect { y: bar.y - 2, h: bar.h + 2, ..bar }),
@@ -394,6 +455,14 @@ impl Stage {
         }
     }
 
+    /// Lays out the first frame of the loupe that is on its way.
+    pub fn lay_coming(&self, set: &Setting) {
+        let Some(Coming { fit, loupe: Some(loupe), .. }) = &self.coming else { return };
+        let placed = self.place(Rect::new(0, 0, fit.cells.w, fit.cells.h), set);
+        // the pointer is on what there is now
+        loupe.lay(Laid { bubble: None, ..self.laid(&placed, fit, set) });
+    }
+
     /// The time at the pointer or what the sign there is for, and the cells that takes above
     /// the bar.
     fn bubble(&self, placed: &Placed, set: &Setting) -> Option<(Rect, String)> {
@@ -428,7 +497,10 @@ impl Stage {
             canvas.text_centered(area.y + area.h / 2, "This terminal can't show pictures", dim);
             return;
         }
-        let placed = self.place(area, set);
+        let mut placed = self.place(self.stands(area), set);
+        if self.has_yet_to_draw() {
+            (placed.plan, placed.bar) = Default::default();
+        }
         if set.viewer {
             let (seen, frame) = match (&self.loupe, &self.fit) {
                 (Some(loupe), _) => (loupe.seen(), placed.frame),
@@ -458,7 +530,7 @@ impl Stage {
     /// What is written on the bar. The cells go when they have become as the bar's body, which
     /// the picture under them has too: from there on that fades.
     fn paint_bar(&self, canvas: &mut Canvas<'_>, set: &Setting) {
-        let Some(shows) = self.shows(set).filter(|_| self.light > 0.5) else { return };
+        let Some(shows) = self.shows(set).filter(|_| set.lit && self.light > 0.5) else { return };
         let Placed { bar, plan, .. } = &self.placed;
         if bar.is_empty() {
             return;
@@ -557,7 +629,7 @@ impl Stage {
         match self.held {
             Some(Held::Picture(last, moved)) => {
                 let now = pixel(event, set.cell);
-                if let Some(loupe) = &self.loupe {
+                for loupe in self.loupes() {
                     loupe.drag([now[0] - last[0], now[1] - last[1]]);
                 }
                 self.held = Some(Held::Picture(now, moved || now != last));
@@ -729,10 +801,11 @@ mod tests {
 
     use super::*;
 
-    #[test]
-    fn a_bar_lies_on_the_picture_or_below_it_and_never_on_its_edge() {
+    const AREA: Rect = Rect::new(3, 4, 106, 25);
+
+    fn viewer() -> Setting {
         let tones = Tones::of(&Theme::default());
-        let set = Setting {
+        Setting {
             colors: Colors::Full,
             cell: Size::new(12, 24),
             masks: None,
@@ -741,20 +814,66 @@ mod tests {
             viewer: true,
             whole: false,
             steps: true,
+            lit: true,
             volume: 100,
             muted: false,
-        };
-        let area = Rect::new(3, 4, 106, 25);
+        }
+    }
+
+    /// A video of a minute, this wide and 1000 pixels high.
+    fn video(width: i32) -> Stage {
+        let look = Look { width: f64::from(width), height: 1000.0, rate: Some(25.0), tiles: None };
+        let mut stage = Stage::new(Format::Matroska, 0);
+        stage.look = Some(look);
+        stage.info = Some(Info { picture: Some(look), length: Some(60.0), ..Info::default() });
+        stage
+    }
+
+    #[test]
+    fn beside_the_round_ends_of_a_bar_is_the_small_picture_it_floats_on() {
+        let set = viewer();
+        // red tells how far to the right a pixel is, green how far down
+        let size = Size::new(200, 100);
+        let pixel = |n: i32| [(n % 200) as u8, (n / 200) as u8, 0, 255];
+        let level = || Level { size, bytes: (0..20_000).flat_map(pixel).collect() };
+        for (width, is_on) in [(2000, true), (400, false)] {
+            let mut stage = video(width);
+            stage.small = Some(level());
+            let Placed { picture, bar, .. } = stage.place(AREA, &set);
+            assert_eq!(picture.x < bar.x && bar.right() < picture.right(), is_on);
+            let (pill, bytes) = stage.new_pill(AREA, &set).unwrap();
+            let at = |x: i32, y: i32| {
+                let at = (y * pill.size.w + x) as usize * 4;
+                <[u8; 4]>::try_from(&bytes[at..at + 4]).unwrap()
+            };
+            let Size { w, h } = pill.size;
+            let body = set.tones.body;
+            assert_eq!(at(w / 2, h / 2), [body.r(), body.g(), body.b(), 255]);
+            for (x, y) in [(0, 0), (w - 1, 0), (0, h - 1), (w - 1, h - 1)] {
+                let [red, green, _, alpha] = at(x, y);
+                assert_eq!(alpha, if is_on { 255 } else { 0 }, "{width}: at {x}, {y}");
+                if is_on {
+                    let across =
+                        f64::from((bar.x - picture.x) * 12 + x) / f64::from(picture.w * 12);
+                    let down = f64::from((bar.y - picture.y) * 24 + y) / f64::from(picture.h * 24);
+                    let is_near = |seen: u8, is: f64| (f64::from(seen) - is).abs() < 2.0;
+                    let place = (across * 200.0, down * 100.0);
+                    assert!(
+                        is_near(red, place.0) && is_near(green, place.1),
+                        "{red}, {green} at {place:?}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_bar_lies_on_the_picture_or_below_it_and_never_on_its_edge() {
+        let set = viewer();
         let (mut on, mut below) = (0, 0);
         for width in (200..4000).step_by(40) {
-            let look =
-                Look { width: f64::from(width), height: 1000.0, rate: Some(25.0), tiles: None };
-            let mut stage = Stage::new(Format::Matroska, 0);
-            stage.look = Some(look);
-            let length = Some(60.0);
-            stage.info = Some(Info { picture: Some(look), length, ..Info::default() });
-            let Placed { picture, bar, plan, .. } = stage.place(area, &set);
-            assert!(!plan.is_empty() && bar.bottom() < area.bottom(), "{width}: {bar:?}");
+            let Placed { picture, bar, plan, .. } = video(width).place(AREA, &set);
+            assert!(!plan.is_empty() && bar.bottom() < AREA.bottom(), "{width}: {bar:?}");
             if bar.y >= picture.bottom() {
                 below += 1;
             } else {

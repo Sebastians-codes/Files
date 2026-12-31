@@ -7,23 +7,24 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use qxtui::core::View;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::render::{Style, TextStyle, width};
-use qxtui::{Rect, Size};
+use qxtui::{Color, Rect, Size};
 
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::model::Listing;
-use super::super::paint::{calm_colors, ink, row_colors};
+use super::super::paint::{calm_colors, ink, row_colors, target_colors};
 use super::super::place_look;
-use super::{Files, Flow, Shape, cut};
+use super::{Files, Flow, Shape, Spacing, Under, pale};
 use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Hit, Line, Sort};
+use crate::settings::Rows;
 
-/// The row of the column heads and the rule under them.
-const HEAD: i32 = 2;
-
-pub fn flow(width: i32, step: i32) -> Shape {
+pub fn flow(width: i32, spacing: Spacing) -> Shape {
+    let Spacing { step, rows } = spacing;
+    // the row of the column heads, and the rule under them where there is room to spare
+    let head = if rows == Rows::Tight { 1 } else { 2 };
     let pitch = Size::new((width - 1).max(1), step);
-    Shape { head: HEAD, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step }
+    Shape { head, left: 0, pitch, gap: Size::new(0, 0), across: 1, heading: step, sideways: None }
 }
 
 /// The column whose head is on cell `x`.
@@ -168,8 +169,20 @@ fn columns(setting: &str, width: i32) -> Columns {
     Columns { shown, name_end: end }
 }
 
+/// Where the sign of an entry stands that lies in `depth` unfolded folders. However deep, there
+/// is room to read its name.
+fn sign_x(name_end: i32, depth: usize) -> i32 {
+    let indent = i32::try_from(depth).unwrap_or(i32::MAX).saturating_mul(2);
+    4 + indent.min(name_end - 7 - 12).max(0)
+}
+
+/// Where the mark stands that unfolds a folder in a list this wide.
+pub fn mark_x(setting: &str, width: i32, depth: usize) -> i32 {
+    sign_x(columns(setting, width).name_end, depth) - 2
+}
+
 fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
-    let listing = cx.app.seen().listing;
+    let (listing, spacing) = (cx.app.seen().listing, cx.app.seen().spacing);
     let theme = canvas.theme();
     let after = columns.shown.iter().map(|s| (s.x, s.wide, s.column.sort(), s.column.title()));
     for (x, wide, column, title) in std::iter::once((3, 0, Sort::Name, "Name")).chain(after) {
@@ -188,16 +201,15 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
         };
         canvas.text(x, 0, &said, style);
     }
-    canvas.hline(1, 1, canvas.width() - 2, theme.border, '─');
+    if spacing.rows != Rows::Tight {
+        canvas.hline(1, 1, canvas.width() - 2, theme.border, '─');
+    }
 }
 
 /// One run of rows that lie together: the selection reads as one block.
-fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartState) {
-    let calm = lit && !state.focus;
-    let (_, bg) = if calm { calm_colors(canvas) } else { row_colors(canvas, lit) };
+fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, bg: Color, state: PartState) {
     let area = Rect::new(0, top, canvas.width() - 1, rows);
-    let marked = PartState { current: lit, ..state };
-    canvas.part(Part::Row(bg), area, marked);
+    canvas.part(Part::Row(bg), area, state);
     canvas.fill_rect(area, bg);
 }
 
@@ -214,50 +226,79 @@ fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
     cx.app.known.get(&shown.path_of(entry)).copied()
 }
 
-/// `lit`: the row lies on the selection's band. `cursor`: it is the one keys act on.
+/// How a row is shown.
+#[derive(Clone, Copy)]
+struct Shows {
+    /// It lies on the selection's band.
+    lit: bool,
+    /// It is the one keys act on.
+    cursor: bool,
+    hover: bool,
+    /// What is dragged would go into it.
+    into: bool,
+    pale: bool,
+    calm: bool,
+}
+
+impl Shows {
+    fn colors(self, canvas: &Canvas<'_>) -> (Color, Color) {
+        match self {
+            Shows { into: true, .. } => target_colors(canvas.theme()),
+            Shows { lit: true, calm: true, .. } => calm_colors(canvas),
+            _ => row_colors(canvas, self.lit),
+        }
+    }
+}
+
 fn row(
     canvas: &mut Canvas<'_>,
-    y: i32,
-    entry: &Entry<'_>,
-    (lit, cursor, hover, cut, calm): (bool, bool, bool, bool, bool),
+    (x, y, unfolded): (i32, i32, Option<bool>),
+    (entry, name): (&Entry<'_>, &str),
+    shows: Shows,
     c: &Columns,
     known: Option<PlaceKind>,
     found: Option<(&Hit, &Path)>,
 ) {
     let theme = canvas.theme();
-    let (fg, bg) = if calm && lit { calm_colors(canvas) } else { row_colors(canvas, lit) };
-    let ground = match lit || hover {
+    let Shows { lit, cursor, hover, into, pale, calm } = shows;
+    let (fg, bg) = shows.colors(canvas);
+    let ground = match lit || hover || into {
         true => bg,
         false => theme.panel_bg,
     };
-    let text = if cut { theme.dim } else { fg };
+    let text = if pale { theme.dim } else { fg };
     let strong = ink(text, ground);
-    let quiet = match lit && !cut {
+    let quiet = match lit && !pale {
         true => strong,
         false => ink(theme.dim, ground),
     };
     let kind = Kind::of(entry.kind, entry.name);
-    let tint = if cut { theme.dim } else { kind.colour(theme) };
-    let at = Rect::new(2, y, 2, 1);
+    let tint = if pale { theme.dim } else { kind.colour(theme) };
+    let at = Rect::new(x, y, 2, 1);
     let (sign, letter) = match known.and_then(|known| place_look(known, theme)) {
         Some((sign, letter, _)) => (sign, letter),
         None => (kind.sign(), kind.letter()),
     };
     canvas.part(Part::Mark { sign, ink: tint, ground }, at, PartState::default());
-    canvas.text(2, y, letter, ink(tint, ground));
+    canvas.text(x, y, letter, ink(tint, ground));
+    if let Some(open) = unfolded {
+        let part = Part::Folder { open, ink: if pale { theme.dim } else { fg }, ground };
+        canvas.part(part, Rect::new(x - 2, y, 2, 1), PartState::default());
+        canvas.text(x - 2, y, if open { "▾" } else { "▸" }, quiet);
+    }
+    let x = x + 3;
     if lit && !calm && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
-    let name = entry.name.to_string_lossy();
-    let room = c.name_end - 5 - if entry.link { 2 } else { 0 };
-    let wrote = canvas.text_fit(5, y, room, &name, strong);
+    let room = c.name_end - x - if entry.link { 2 } else { 0 };
+    let wrote = canvas.text_fit(x, y, room, name, strong);
     if entry.link {
-        canvas.text(5 + wrote + 1, y, "↗", ink(theme.dim, ground));
+        canvas.text(x + wrote + 1, y, "↗", ink(theme.dim, ground));
     }
     if let Some((hit, root)) = found {
         let marked = ink(theme.accent, ground);
-        mark(canvas, (5, y), wrote, &name, &hit.spots, marked);
-        let after = 5 + wrote + 2 + if entry.link { 2 } else { 0 };
+        mark(canvas, (x, y), wrote, name, &hit.spots, marked);
+        let after = x + wrote + 2 + if entry.link { 2 } else { 0 };
         // where a name alone does not tell which of several it is
         let below = hit.folder_below(root);
         let worded = hit.lines.first().is_some_and(|line| line.number == 0);
@@ -272,7 +313,9 @@ fn row(
     // where the cursor's row is not selected, a line under its name and no ground
     if cursor && !calm {
         let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
-        canvas.style(5, y, wrote, mark);
+        canvas.style(x, y, wrote, mark);
+    } else if into {
+        canvas.style(x, y, wrote, Style::BOLD);
     }
     let Some(facts) = entry.facts else { return };
     let date = |nanos: i64| {
@@ -287,6 +330,9 @@ fn row(
                 canvas.text(x + wide - said.chars().count() as i32, y, &said, quiet);
                 continue;
             }
+            // nothing says when: an archive's folder that it has no entry for
+            Column::Modified if facts.modified == 0 => continue,
+            Column::Accessed if facts.accessed == 0 => continue,
             Column::Modified => date(facts.modified),
             Column::Accessed => date(facts.accessed),
             Column::Created => match facts.created {
@@ -382,7 +428,7 @@ fn content(
 }
 
 /// The permission bits as `ls` writes them.
-fn permissions(mode: u16) -> String {
+pub fn permissions(mode: u16) -> String {
     let bit = |shift: u32, letter| if mode & (1 << shift) != 0 { letter } else { '-' };
     (0..9).rev().map(|at| bit(at, ['x', 'w', 'r'][at as usize % 3])).collect()
 }
@@ -392,40 +438,54 @@ pub fn paint(
     canvas: &mut Canvas<'_>,
     flow: &Flow,
     shown: Range<usize>,
-    hover: Option<usize>,
+    under: Under,
 ) {
     let columns = columns(&cx.app.settings.columns, canvas.width());
     head(cx, canvas, &columns);
     let listing = cx.app.seen().listing;
     let lit = |at: usize| listing.is_selected(at);
-    let (step, calm) = (cx.app.seen().step, cx.app.seen().calm);
+    let (step, calm) = (cx.app.seen().spacing.step, cx.app.seen().calm);
     let y = |at: usize| flow.rect(at, listing.offset).y;
+    let shows = |at: usize| Shows {
+        lit: lit(at),
+        cursor: listing.cursor_row() == Some(at),
+        hover: under.hover == Some(at),
+        into: under.into == Some(at),
+        pale: listing.entry(at).is_some_and(|entry| pale(cx.app, &entry)),
+        calm,
+    };
     let mut at = shown.start;
     while at < shown.end {
-        if lit(at) {
+        let (_, ground) = shows(at).colors(canvas);
+        // the folder a drop goes into stands out of the selection too
+        let picked = |at: usize| lit(at) && under.into != Some(at);
+        if picked(at) {
             // a heading in between ends the block
-            let joined = |&next: &usize| lit(next) && y(next) == y(at) + (next - at) as i32 * step;
+            let joined =
+                |&next: &usize| picked(next) && y(next) == y(at) + (next - at) as i32 * step;
             let rows = (at..shown.end).take_while(joined).count();
-            let state = PartState { focus: !calm, ..PartState::default() };
+            let state = PartState { current: true, focus: !calm, ..PartState::default() };
             // picked neighbours are one block, the air between them too
             let tall = (rows as i32 - 1) * step + lines(listing, at + rows - 1);
-            band(canvas, y(at), tall, true, state);
+            band(canvas, y(at), tall, ground, state);
             at += rows;
             continue;
         }
-        if hover == Some(at) {
+        if [under.into, under.hover].contains(&Some(at)) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
-            band(canvas, y(at), lines(listing, at), false, state);
+            band(canvas, y(at), lines(listing, at), ground, state);
         }
         at += 1;
     }
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let found = listing.shown.as_ref().and_then(|s| Some((s.hit(&entry)?, s.path())));
-        let cursor = listing.cursor_row() == Some(at);
-        let state = (lit(at), cursor, hover == Some(at), cut(cx.app, &entry), calm);
         let known = known(cx, &entry);
-        row(canvas, y(at), &entry, state, &columns, known, found);
+        let name = cx.app.name_of(&entry);
+        let tree = listing.shown.as_ref().filter(|shown| shown.is_tree());
+        let x = tree.map_or(2, |shown| sign_x(columns.name_end, shown.depth_of(&entry)));
+        let unfolded = tree.and_then(|shown| shown.unfolded(&entry));
+        row(canvas, (x, y(at), unfolded), (&entry, &name), shows(at), &columns, known, found);
     }
 }
 

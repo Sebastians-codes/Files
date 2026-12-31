@@ -8,8 +8,11 @@ use qxtui::core::{Id, Ui};
 
 use super::*;
 use crate::preview::bar::Does;
+use crate::preview::stage::Coming;
 use crate::testing::Keeper;
+use qxtui::core::keymap::{Keymap, parse_keys};
 
+mod book;
 mod paper;
 
 /// Takes the sound and lets nobody hear it.
@@ -62,6 +65,7 @@ impl Rig {
                 ("wav", "audio/x-wav"),
                 ("pdf", "application/pdf"),
                 ("gif", "image/gif"),
+                ("html", "text/html"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -447,6 +451,31 @@ fn a_video_keeps_its_own_size_when_its_thumbnail_comes() {
     assert!(stage.picture.is_some() && stage.fit.is_none(), "not the thumbnail");
     let picture = stage.placed().picture;
     assert_eq!((picture.w, picture.h, stage.is_small), (30, 10, false));
+    assert!(stage.small.is_some(), "nothing to show beside the bar's round ends");
+}
+
+#[test]
+fn a_late_old_picture_leaves_the_one_that_is_coming() {
+    let mut rig = Rig::new("view-late-picture");
+    let photo = rig.ffmpeg("a.png", &["color=red:s=320x200", "-frames:v", "1"]);
+    rig.show(&photo);
+    rig.settle();
+    rig.with(|preview, cx| {
+        let [old, new] = [(); 2].map(|()| cx.ui.video(Size::new(8, 8), Pixels::Rgba).0);
+        let id = new.id();
+        let Content::Media(stage) = &mut preview.content else { panic!("no stage") };
+        let fit = stage.fit.unwrap();
+        stage.coming = Some(Coming { id, picture: None, fit, loupe: None });
+        // asked for another size twice, a video on its way stays on it
+        stage.stay();
+        assert!(stage.coming.is_some(), "the video was given up");
+        preview.moved(cx, old);
+        let Content::Media(stage) = &preview.content else { panic!("no stage") };
+        assert!(stage.coming.is_some(), "the old one took it away");
+        preview.moved(cx, new);
+        let Content::Media(stage) = &preview.content else { panic!("no stage") };
+        assert_eq!(stage.picture.as_ref().map(|picture| picture.id()), Some(id));
+    });
 }
 
 #[test]
@@ -676,4 +705,23 @@ fn what_nobody_can_hear_says_why() {
     let says = |rig: &Rig| rig.widget().says(Does::Sound).unwrap_or_default();
     rig.wait_for("the reason", |rig| says(rig).starts_with("No sound: "));
     assert!(says(&rig).contains("no-such-player"), "{}", says(&rig));
+}
+
+#[test]
+fn a_key_the_user_chose_stands_for_the_one_it_took_the_place_of() {
+    let mut rig = Rig::new("view-own-key");
+    let mut keys = Keymap::default();
+    let find = keys.add("view_find", "Find", IN_VIEW, "/").unwrap();
+    keys.bind(find, parse_keys("z").unwrap());
+    rig.ui.get_mut(rig.preview).unwrap().keys = Some(Arc::new(keys));
+    let path = rig.file("words.txt", "one\ntwo\n");
+    rig.show(&path);
+    rig.settle();
+    assert!(!rig.press(KeyEvent::of_char('/')), "the key taken away still works");
+    assert!(rig.widget().find.is_none());
+    rig.press(KeyEvent::of_char('z'));
+    assert!(rig.widget().find.is_some());
+    // what is typed into the search is not a command
+    rig.write("z/");
+    assert!(rig.all().contains("z/"), "{}", rig.all());
 }

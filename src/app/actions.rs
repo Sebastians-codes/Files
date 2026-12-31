@@ -38,9 +38,25 @@ pub struct Programs {
 const WHO: [(&str, u16); 3] = [("Owner", 6), ("Group", 3), ("Others", 0)];
 const WHAT: [(&str, u16); 3] = [("May read", 4), ("May change", 2), ("May run or enter", 1)];
 
+/// Asks the passphrase of the archive called `name`; `then` says what is done with it.
+fn ask_secret(ui: &mut Ui<Files>, name: &str, wrong: bool, then: impl Fn(String) -> Msg + 'static) {
+    let title = match wrong {
+        true => format!("Wrong passphrase for “{name}”"),
+        false => format!("Passphrase of “{name}”"),
+    };
+    let prompt = ui.open(Prompt::new(title, "passphrase").secret());
+    ui.on(prompt, move |event| match event {
+        PromptEvent::Submitted(word) => Some(then(word.clone())),
+        _ => None,
+    });
+}
+
 impl Files {
     /// Asks which programs there are for the files, off the frame thread.
     pub fn open_with(&mut self, ui: &mut Ui<Self>, always: bool) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let paths = self.listing().targets();
         let Some(first) = paths.first().cloned() else { return };
         let (dirs, sender) = (self.env.desktop.clone(), ui.sender());
@@ -126,27 +142,27 @@ impl Files {
         ui: &mut Ui<Self>,
         archive: PathBuf,
         into: PathBuf,
+        only: Vec<PathBuf>,
         wrong: bool,
     ) {
-        let name = shown(&archive);
-        let title = match wrong {
-            true => format!("Wrong passphrase for “{name}”"),
-            false => format!("Passphrase of “{name}”"),
-        };
-        let prompt = ui.open(Prompt::new(title, "passphrase").secret());
-        ui.on(prompt, move |event| match event {
-            PromptEvent::Submitted(word) => {
-                Some(Msg::Unlock(archive.clone(), into.clone(), word.clone()))
-            }
-            _ => None,
+        ask_secret(ui, &shown(&archive), wrong, move |word| {
+            Msg::Unlock(archive.clone(), into.clone(), only.clone(), word)
         });
     }
 
+    /// The same for an archive that does not even say what it holds.
+    pub(super) fn ask_names(&mut self, ui: &mut Ui<Self>, archive: PathBuf, wrong: bool) {
+        ask_secret(ui, &shown(&archive), wrong, move |word| Msg::Names(archive.clone(), word));
+    }
+
     pub fn ask_compress(&mut self, ui: &mut Ui<Self>) {
-        let sources = self.listing().targets();
+        if self.only_looked_into(ui) {
+            return;
+        }
+        let sources = self.listing().targets_whole();
         let folder = match sources.first().and_then(|first| first.parent()) {
             Some(folder) if self.tab().find.is_some() => folder.to_owned(),
-            _ => self.tab().folder.path().to_owned(),
+            _ => self.place(),
         };
         let name = match sources.as_slice() {
             [] => return,
@@ -157,10 +173,9 @@ impl Files {
             [one] => shown(one),
             _ => folder.file_name().unwrap_or_default().to_string_lossy().into_owned(),
         };
-        let prompt = ui.open(
-            Prompt::new("Compress into (.zip, .7z, .tar.gz, .tar.zst)", "name")
-                .text(&format!("{name}.zip")),
-        );
+        let within = self.said_of(&folder).map_or_else(String::new, |said| format!("{said} "));
+        let title = format!("Compress into {within}(.zip, .7z, .tar.gz, .tar.zst)");
+        let prompt = ui.open(Prompt::new(title, "name").text(&format!("{name}.zip")));
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(name) => {
                 Some(Msg::Compress(sources.clone(), folder.clone(), name.clone()))
@@ -184,6 +199,9 @@ impl Files {
     }
 
     pub fn open_permissions(&mut self, ui: &mut Ui<Self>) {
+        if self.only_looked_into(ui) {
+            return;
+        }
         let listing = self.listing();
         let Some(shown) = &listing.shown else { return };
         let targets = listing.targets();
@@ -294,7 +312,8 @@ impl Files {
     /// Those of the marked files that are archives.
     pub fn archives(&self) -> Vec<PathBuf> {
         let mut paths = self.listing().targets();
-        paths.retain(|path| !self.is_folder(path));
+        // what lies in an archive is not on the disk to be unpacked
+        paths.retain(|path| !self.is_folder(path) && !self.in_archive());
         paths.retain(|path| {
             path.file_name().is_some_and(|name| {
                 super::kind::Kind::of(crate::read::Kind::File, name) == super::kind::Kind::Archive

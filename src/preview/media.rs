@@ -432,9 +432,9 @@ pub fn cover(png: Arc<[u8]>, size: Size, cancel: &Cancel) -> Result<Vec<u8>, Fai
     }
 }
 
-/// `None` for one that is damaged, interlaced or too large, as another program may have left
-/// in the cache.
-fn unpacked(png: &Arc<[u8]>) -> Option<(Size, Arc<[u8]>)> {
+/// A thumbnail's size and its pixels, four bytes each. `None` for one that is damaged,
+/// interlaced or too large, as another program may have left in the cache.
+pub fn unpacked(png: &Arc<[u8]>) -> Option<(Size, Arc<[u8]>)> {
     png::size(png).filter(|size| size.w.max(size.h) <= LONGEST)?;
     match Still::png(Arc::clone(png)).decoded()? {
         Still::Pixels { size, bytes, .. } => Some((size, bytes)),
@@ -524,7 +524,7 @@ pub fn letters(
 }
 
 /// Any text as the value of a filter's option: read once as that, and once as a filter.
-fn quoted(line: &str) -> String {
+pub fn quoted(line: &str) -> String {
     let guard = |line: &str, special: &str| {
         let mut out = String::with_capacity(line.len() + 8);
         for char in line.chars() {

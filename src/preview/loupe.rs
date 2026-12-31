@@ -49,13 +49,14 @@ pub struct Room {
 pub struct Loupe {
     /// The picture's own size.
     side: [f32; 2],
+    /// For as long as it is there: another room gets a loupe of its own.
+    pub room: Room,
     state: Mutex<State>,
     changed: Condvar,
 }
 
 struct State {
     over: bool,
-    room: Room,
     laid: Laid,
     want: Eye,
     /// Where it comes from, and since when.
@@ -64,6 +65,8 @@ struct State {
     levels: Vec<Arc<Level>>,
     /// Fits its room, whatever that is.
     fits: bool,
+    /// Whether the frame on the screen has the bar's body.
+    has_bar: bool,
 }
 
 impl Loupe {
@@ -75,15 +78,38 @@ impl Loupe {
         };
         let state = State {
             over: false,
-            room,
             laid,
             want: eye,
             from: eye,
             since: None,
             levels: vec![Arc::new(fitted)],
             fits: true,
+            has_bar: false,
         };
-        Self { side, state: Mutex::new(state), changed: Condvar::new() }
+        Self { side, room, state: Mutex::new(state), changed: Condvar::new() }
+    }
+
+    /// The same picture in another room, looked at in the same way.
+    pub fn moved(&self, room: Room) -> Self {
+        let state = self.state();
+        let mut eye = state.want;
+        eye.zoom = if state.fits {
+            fitting(self.side, room, eye.turn)
+        } else {
+            eye.zoom * room.scale / self.room.scale
+        };
+        eye.middle = held(self.side, eye, room.size);
+        let state = State {
+            over: false,
+            laid: state.laid,
+            want: eye,
+            from: eye,
+            since: None,
+            levels: state.levels.clone(),
+            fits: state.fits,
+            has_bar: false,
+        };
+        Self { side: self.side, room, state: Mutex::new(state), changed: Condvar::new() }
     }
 
     fn state(&self) -> MutexGuard<'_, State> {
@@ -106,27 +132,16 @@ impl Loupe {
         }
     }
 
-    /// Another room to be shown in.
-    pub fn refit(&self, room: Room) {
-        if self.state().room == room {
-            return;
-        }
-        self.with(|state| {
-            state.room = room;
-            let mut eye = state.want;
-            if state.fits {
-                eye.zoom = fitting(self.side, room, eye.turn);
-            }
-            eye.middle = held(self.side, eye, room.size);
-            (state.want, state.from, state.since) = (eye, eye, None);
-        });
+    /// Whether the frame on the screen has the bar's body, all of it.
+    pub fn has_bar(&self) -> bool {
+        self.state().has_bar
     }
 
     /// The picture made for another room, unless it is there at its own size.
-    pub fn renew(&self, fitted: Level) {
+    pub fn renew(&self, fitted: &Arc<Level>) {
         self.with(|state| {
             if state.levels.len() == 1 {
-                state.levels = vec![Arc::new(fitted)];
+                state.levels = vec![Arc::clone(fitted)];
             }
         });
     }
@@ -142,9 +157,9 @@ impl Loupe {
     }
 
     /// The picture at more sizes: its own, and halves of that.
-    pub fn sharpen(&self, levels: Vec<Arc<Level>>) {
+    pub fn sharpen(&self, levels: &[Arc<Level>]) {
         self.with(|state| {
-            state.levels.extend(levels);
+            state.levels.extend_from_slice(levels);
             state.levels.sort_by_key(|level| level.size.w);
         });
     }
@@ -157,14 +172,14 @@ impl Loupe {
     /// How large it is shown once it got there, of its own size.
     pub fn percent(&self) -> f32 {
         let state = self.state();
-        state.want.zoom / state.room.scale * 100.0
+        state.want.zoom / self.room.scale * 100.0
     }
 
     /// Where the picture is within its frame, as far as that shows it, in the screen's pixels.
     pub fn seen(&self) -> Area {
         let state = self.state();
-        let scale = state.room.scale;
-        cut(outline(self.side, state.want, state.room), state.room.size).map(|at| at / scale)
+        let scale = self.room.scale;
+        cut(outline(self.side, state.want, self.room), self.room.size).map(|at| at / scale)
     }
 
     /// What of the picture is in the middle of its room.
@@ -178,12 +193,12 @@ impl Loupe {
         let state = self.state();
         let [wide, high] = turned(self.side, state.want.turn);
         let zoom = state.want.zoom;
-        wide * zoom > state.room.size.w as f32 + 0.5 || high * zoom > state.room.size.h as f32 + 0.5
+        wide * zoom > self.room.size.w as f32 + 0.5 || high * zoom > self.room.size.h as f32 + 0.5
     }
 
     /// Goes to `eye`, by and by if `gently`.
     fn go(&self, state: &mut State, mut eye: Eye, gently: bool) {
-        eye.middle = held(self.side, eye, state.room.size);
+        eye.middle = held(self.side, eye, self.room.size);
         let now = Instant::now();
         let from = between(state, now);
         (state.want, state.from) = (eye, from);
@@ -198,9 +213,9 @@ impl Loupe {
     pub fn step(&self, steps: i32, at: Option<[f32; 2]>, gently: bool) {
         self.with(|state| {
             let old = state.want.zoom;
-            let fit = fitting(self.side, state.room, state.want.turn);
+            let fit = fitting(self.side, self.room, state.want.turn);
             let mut zoom = old * STEP.powi(steps);
-            for stop in [state.room.scale, fit] {
+            for stop in [self.room.scale, fit] {
                 if (old < stop * 0.999 && zoom > stop) || (old > stop * 1.001 && zoom < stop) {
                     zoom = stop;
                 }
@@ -212,25 +227,25 @@ impl Loupe {
     /// Its own size if it fits its room now, else that.
     pub fn toggle(&self, at: Option<[f32; 2]>, gently: bool) {
         self.with(|state| {
-            let zoom = if state.fits { state.room.scale } else { 0.0 };
+            let zoom = if state.fits { self.room.scale } else { 0.0 };
             self.zoom(state, zoom, at, gently);
         });
     }
 
     /// So many screen pixels for one of its own; 0 fits it into its room.
     pub fn set(&self, zoom: f32, gently: bool) {
-        self.with(|state| self.zoom(state, zoom * state.room.scale, None, gently));
+        self.with(|state| self.zoom(state, zoom * self.room.scale, None, gently));
     }
 
     fn zoom(&self, state: &mut State, zoom: f32, at: Option<[f32; 2]>, gently: bool) {
         let old = state.want;
-        let fit = fitting(self.side, state.room, old.turn);
+        let fit = fitting(self.side, self.room, old.turn);
         // a picture larger than its room is never needed smaller than that
-        let scale = state.room.scale;
+        let scale = self.room.scale;
         let zoom = zoom.clamp(fit.min(scale), (MOST * scale).max(fit));
         state.fits = (zoom - fit).abs() < fit * 0.001;
         let away = at.map_or([0.0; 2], |at| {
-            let home = state.room.home;
+            let home = self.room.home;
             back([at[0] * scale - home[0], at[1] * scale - home[1]], old.turn)
         });
         let along = |n: usize| old.middle[n] + away[n] / old.zoom - away[n] / zoom;
@@ -242,7 +257,7 @@ impl Loupe {
         self.with(|state| {
             let eye = state.want;
             let by = back(by, eye.turn);
-            let along = |n: usize| eye.middle[n] - by[n] * state.room.scale / eye.zoom;
+            let along = |n: usize| eye.middle[n] - by[n] * self.room.scale / eye.zoom;
             self.go(state, Eye { middle: [along(0), along(1)], ..eye }, false);
         });
     }
@@ -252,15 +267,15 @@ impl Loupe {
         self.with(|state| {
             let mut eye = Eye { turn: state.want.turn + 1.0, ..state.want };
             if state.fits {
-                eye.zoom = fitting(self.side, state.room, eye.turn);
+                eye.zoom = fitting(self.side, self.room, eye.turn);
             }
             self.go(state, eye, gently);
         });
     }
 
-    /// Draws it into `frames` until [`Loupe::stop`]. `seen` is called once there is something.
-    pub fn show(&self, mut frames: Frames, seen: impl FnOnce()) {
-        let mut seen = Some(seen);
+    /// Draws it into `frames` until [`Loupe::stop`]. `seen` is called once there is something,
+    /// and whenever the bar's body is back in it.
+    pub fn show(&self, mut frames: Frames, seen: impl Fn()) {
         let mut frame: Vec<u8> = Vec::new();
         let mut shown: Option<(Eye, Laid, Room, usize)> = None;
         loop {
@@ -270,7 +285,7 @@ impl Loupe {
                     return;
                 }
                 let eye = between(&state, Instant::now());
-                (eye, state.laid, state.room, state.levels.clone(), eye != state.want)
+                (eye, state.laid, self.room, state.levels.clone(), eye != state.want)
             };
             let new = (eye, laid, room, levels.len());
             if shown != Some(new) {
@@ -286,8 +301,10 @@ impl Loupe {
                     Laid { picture, radius, ..laid }.paint(&mut pixels);
                 }
                 if frames.put(&frame, size.w as usize * 4) {
-                    shown = Some(new);
-                    if let Some(seen) = seen.take() {
+                    let is_first = shown.replace(new).is_none();
+                    let has_bar = laid.of == size && laid.has_bar();
+                    let had_bar = std::mem::replace(&mut self.state().has_bar, has_bar);
+                    if is_first || has_bar && !had_bar {
                         seen();
                     }
                 }
@@ -307,7 +324,7 @@ impl Loupe {
                 return;
             }
             let state = self.state();
-            let same = (state.want, state.laid, state.room, state.levels.len()) == new;
+            let same = (state.want, state.laid, self.room, state.levels.len()) == new;
             if same && !state.over {
                 drop(self.changed.wait_timeout(state, REST));
             }
@@ -473,7 +490,7 @@ fn draw(
 }
 
 /// The colour at `at`, between the four pixels around it. Outside of the picture there is none.
-fn sample(level: &Level, at: [f32; 2], into: &mut [u8]) {
+pub fn sample(level: &Level, at: [f32; 2], into: &mut [u8]) {
     let (wide, high) = (level.size.w, level.size.h);
     let is_out = |at: f32, side: i32| at < -0.01 || at > side as f32 + 0.01;
     if is_out(at[0], wide) || is_out(at[1], high) {

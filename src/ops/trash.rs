@@ -412,6 +412,20 @@ fn device_of(path: &Path) -> io::Result<u64> {
     }
 }
 
+/// Whether `path` is, or lies in, this user's trash on some drive: by the name alone, so
+/// that no drive is asked.
+pub fn in_drive_trash(path: &Path) -> bool {
+    let uid = rustix::process::getuid().as_raw().to_string();
+    let own = format!(".Trash-{uid}");
+    let mut shared = false;
+    path.components().any(|part| {
+        let name = part.as_os_str();
+        let found = name == OsStr::new(&own) || shared && name == OsStr::new(&uid);
+        shared = name == ".Trash";
+        found
+    })
+}
+
 /// The drive whose trash `file` lies in, when it is not the home trash.
 fn drive_top(file: &Path) -> Option<&Path> {
     let uid = rustix::process::getuid().as_raw();
@@ -534,6 +548,17 @@ fn local_time(time: SystemTime) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_drives_trash_is_known_by_its_name() {
+        let uid = rustix::process::getuid().as_raw();
+        for inside in [format!("/m/.Trash-{uid}/files/a"), format!("/m/.Trash/{uid}/files/a/b")] {
+            assert!(in_drive_trash(Path::new(&inside)), "{inside}");
+        }
+        for outside in [format!("/m/{uid}/a"), "/m/.Trash/notes".into(), "/m/a.Trash-1".into()] {
+            assert!(!in_drive_trash(Path::new(&outside)), "{outside}");
+        }
+    }
 
     #[test]
     fn a_place_that_hangs_holds_up_no_other_and_is_passed_by_until_it_is_back() {
