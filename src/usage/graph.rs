@@ -77,6 +77,9 @@ const COARSE: Grain = Grain {
 };
 /// How many of the largest are named in braille, where zooming in shows little more.
 const NAMED: usize = 8;
+/// Names that found no place, after which only those that stand and those that must are still
+/// looked for: each costs a long search, and thousands of folders would cost one each.
+const MISSES: usize = 12;
 /// The most folders of the middle drawn by themselves in braille.
 const TOP: usize = 16;
 /// All of it is never shown nearer than this, however little there is.
@@ -349,6 +352,9 @@ pub(super) struct Graph {
     lines: Vec<Line>,
     /// Which dots had a name at the last look: they keep it while they can.
     named: Vec<Option<(i32, i32)>>,
+    /// The names a place was looked for, over all paints.
+    #[cfg(test)]
+    searched: usize,
     /// The frames as last painted, in units, by which they are pointed at.
     frames: Vec<(u32, [f32; 2], [f32; 2])>,
     leaders: (Points, Marks),
@@ -409,6 +415,12 @@ impl Graph {
         self.dots = cut(middle, way, &self.opened, (grain, most), self.depth);
         (self.press, self.near, self.pointed, self.fade) = (None, None, None, 0.0);
         self.named.clear();
+        // these go by the old dots' numbers, and by the old web's size; nothing lays them anew
+        // while the chart isn't painted
+        self.seen.clear();
+        self.lines.clear();
+        self.frames.clear();
+        self.all = None;
         // what goes to the middle takes the others along, and the camera keeps them in place
         let [x, y] = was.get(&self.dots[0].id).copied().unwrap_or_default();
         was.values_mut().for_each(|at| *at = [at[0] - x, at[1] - y]);
@@ -969,6 +981,7 @@ impl Graph {
                 *kept = Some((corner, leader));
             }
         }
+        let (mut looked, mut missed) = (0, 0);
         for (rank, n) in order.into_iter().enumerate() {
             // no more names than the chart could hold
             if labels.len() >= area.h as usize * 3 {
@@ -1007,6 +1020,10 @@ impl Graph {
             let large = top && dot.shape == Shape::Folder;
             let stays = must || large || had[n as usize].is_some();
             let found = kept[rank].or_else(|| {
+                if missed >= MISSES && !must {
+                    return None;
+                }
+                looked += 1;
                 let found = self
                     .room_for(&taken, &aim, 1, true)
                     .or_else(|| stays.then(|| self.room_for(&taken, &aim, 2, true))?)
@@ -1017,6 +1034,8 @@ impl Graph {
                 if let Some((corner, leader)) = found {
                     taken.frame(aim.edges(units, corner));
                     taken.leader(&leader, n);
+                } else {
+                    missed += 1;
                 }
                 found
             });
@@ -1054,6 +1073,10 @@ impl Graph {
             had[n as usize] = Some((label.text.x - at.x, label.text.y - at.y));
         }
         self.named = had;
+        #[cfg(test)]
+        {
+            self.searched += looked;
+        }
         labels
     }
 
@@ -1142,6 +1165,7 @@ impl Graph {
                 (body.radius, body.lined, body.crowded) = (radius, lined, crowded);
             }
             let from = self.bodies.iter().map(|b| b.at).collect();
+            self.all = Some(camera);
             let camera = self.camera.filter(|_| !self.moved).map(|now| [now, camera]);
             let duration = Duration::from_millis(350);
             let along = Transition { duration, easing: Easing::OutCubic, ..Transition::default() };
@@ -1777,6 +1801,60 @@ mod tests {
             let few = &found.wrong[..found.wrong.len().min(20)];
             assert!(few.is_empty(), "{} {few:#?}", found.wrong.len());
         }
+    }
+
+    #[test]
+    fn a_new_cut_keeps_no_dot_numbers_and_no_whole_view_of_the_old() {
+        let mut graph = Graph { room: [92.0, 104.0], row: 4.0, column: 2.0, ..Graph::default() };
+        let folders = (0..30).map(|n| folder(&format!("f{n}"), 9)).collect();
+        graph.sync(&Piece::folder("r", folders), &[], 0, 46 * 26);
+        graph.settle();
+        let camera = graph.camera.expect("placed");
+        let places: Vec<[f32; 2]> = graph.bodies.iter().map(|b| camera.units_of(b.at)).collect();
+        graph.sync(&Piece::folder("r", vec![folder("one", 1)]), &[], 1, 46 * 26);
+        for at in places {
+            assert_eq!(graph.at(at), None);
+        }
+        assert_eq!(graph.whole(), graph.places().2);
+    }
+
+    /// Looks for the names once, as a paint in pixels does.
+    struct Named {
+        graph: Graph,
+        names: usize,
+    }
+
+    impl Widget<Nothing> for Named {
+        type Event = ();
+
+        fn paint(&mut self, _cx: &View<'_, Nothing>, canvas: &mut Canvas<'_>) {
+            let area = Rect::new(0, 0, 120, 40);
+            let ink = Color::rgb(200, 200, 200);
+            let of = vec![ink; self.graph.dots.len()];
+            let [panel, ground, text, dim, title, accent, faint] = [ink; 7];
+            let inks = Inks { panel, ground, text, dim, title, accent, faint, of };
+            let units = canvas.units();
+            self.graph.room = units.of(area.w, area.h);
+            (self.graph.row, self.graph.column) = (units.row, units.of(1, 0)[0]);
+            self.graph.settle();
+            let camera = self.graph.camera.expect("placed");
+            self.names = self.graph.names(canvas, area, &inks, camera, None).len();
+        }
+    }
+
+    #[test]
+    fn thousands_of_folders_without_room_for_a_name_are_not_each_looked_for() {
+        let folders = (0..3000).map(|n| folder(&format!("package-{n}"), 2)).collect();
+        let mut graph = Graph { depth: 1, ..Graph::default() };
+        graph.sync(&Piece::folder("r", folders), &[], 0, 120 * 40);
+        let mut ui = qxtui::core::Ui::new(120, 40);
+        let id = ui.root(Named { graph, names: 0 });
+        ui.frame(&mut Nothing, &mut Vec::new());
+        let found = ui.get(id).expect("the root");
+        assert!(found.graph.dots.len() > 1000, "{}", found.graph.dots.len());
+        // the middle's own is looked for whatever has been missed
+        let most = found.names + MISSES + 1;
+        assert!(found.graph.searched <= most, "{} searched, {most}", found.graph.searched);
     }
 
     #[test]

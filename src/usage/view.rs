@@ -396,6 +396,8 @@ impl UsageView {
     ) {
         let keys: Vec<u64> = way.iter().map(|(key, _)| *key).collect();
         self.source = source;
+        // what was started on the old one would come back with the old keys
+        self.job = None;
         let Some(middle) = self.fetch(&keys) else { return };
         let across = |path: &Vec<u32>| {
             if path[..] == [MORE] {
@@ -2082,6 +2084,18 @@ mod tests {
         view.chosen = Some(vec![0]);
         view.take_over(keyed(old).0, Vec::new(), 0, |_, _| false);
         assert_eq!(view.chosen, None);
+    }
+
+    #[test]
+    fn a_graph_begun_on_the_old_source_is_not_taken_after_another_took_over() {
+        let tree = Piece::folder("r", vec![Piece::file("a", 5), Piece::file("b", 3)]);
+        let mut view = UsageView::of(tree.clone());
+        // done, but not yet taken
+        let done = Shared::new(Mutex::new(Some((tree.clone(), Graph::default()))));
+        view.job = Some(Job { way: Vec::new(), depth: view.depth, done });
+        view.take_over(keyed(tree).0, Vec::new(), 0, |_, _| true);
+        view.work();
+        assert_eq!(view.keys(&[0]), [1]);
     }
 
     #[test]
