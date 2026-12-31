@@ -169,6 +169,18 @@ fn columns(setting: &str, width: i32) -> Columns {
     Columns { shown, name_end: end }
 }
 
+/// Where the sign of an entry stands that lies in `depth` unfolded folders. However deep, there
+/// is room to read its name.
+fn sign_x(name_end: i32, depth: usize) -> i32 {
+    let indent = i32::try_from(depth).unwrap_or(i32::MAX).saturating_mul(2);
+    4 + indent.min(name_end - 7 - 12).max(0)
+}
+
+/// Where the mark stands that unfolds a folder in a list this wide.
+pub fn mark_x(setting: &str, width: i32, depth: usize) -> i32 {
+    sign_x(columns(setting, width).name_end, depth) - 2
+}
+
 fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
     let (listing, spacing) = (cx.app.seen().listing, cx.app.seen().spacing);
     let theme = canvas.theme();
@@ -240,7 +252,7 @@ impl Shows {
 
 fn row(
     canvas: &mut Canvas<'_>,
-    y: i32,
+    (x, y, unfolded): (i32, i32, Option<bool>),
     (entry, name): (&Entry<'_>, &str),
     shows: Shows,
     c: &Columns,
@@ -262,25 +274,31 @@ fn row(
     };
     let kind = Kind::of(entry.kind, entry.name);
     let tint = if pale { theme.dim } else { kind.colour(theme) };
-    let at = Rect::new(2, y, 2, 1);
+    let at = Rect::new(x, y, 2, 1);
     let (sign, letter) = match known.and_then(|known| place_look(known, theme)) {
         Some((sign, letter, _)) => (sign, letter),
         None => (kind.sign(), kind.letter()),
     };
     canvas.part(Part::Mark { sign, ink: tint, ground }, at, PartState::default());
-    canvas.text(2, y, letter, ink(tint, ground));
+    canvas.text(x, y, letter, ink(tint, ground));
+    if let Some(open) = unfolded {
+        let part = Part::Folder { open, ink: if pale { theme.dim } else { fg }, ground };
+        canvas.part(part, Rect::new(x - 2, y, 2, 1), PartState::default());
+        canvas.text(x - 2, y, if open { "▾" } else { "▸" }, quiet);
+    }
+    let x = x + 3;
     if lit && !calm && !canvas.has_shapes() {
         canvas.text(0, y, "▌", ink(theme.accent, ground));
     }
-    let room = c.name_end - 5 - if entry.link { 2 } else { 0 };
-    let wrote = canvas.text_fit(5, y, room, name, strong);
+    let room = c.name_end - x - if entry.link { 2 } else { 0 };
+    let wrote = canvas.text_fit(x, y, room, name, strong);
     if entry.link {
-        canvas.text(5 + wrote + 1, y, "↗", ink(theme.dim, ground));
+        canvas.text(x + wrote + 1, y, "↗", ink(theme.dim, ground));
     }
     if let Some((hit, root)) = found {
         let marked = ink(theme.accent, ground);
-        mark(canvas, (5, y), wrote, name, &hit.spots, marked);
-        let after = 5 + wrote + 2 + if entry.link { 2 } else { 0 };
+        mark(canvas, (x, y), wrote, name, &hit.spots, marked);
+        let after = x + wrote + 2 + if entry.link { 2 } else { 0 };
         // where a name alone does not tell which of several it is
         let below = hit.folder_below(root);
         let worded = hit.lines.first().is_some_and(|line| line.number == 0);
@@ -295,9 +313,9 @@ fn row(
     // where the cursor's row is not selected, a line under its name and no ground
     if cursor && !calm {
         let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
-        canvas.style(5, y, wrote, mark);
+        canvas.style(x, y, wrote, mark);
     } else if into {
-        canvas.style(5, y, wrote, Style::BOLD);
+        canvas.style(x, y, wrote, Style::BOLD);
     }
     let Some(facts) = entry.facts else { return };
     let date = |nanos: i64| {
@@ -464,7 +482,10 @@ pub fn paint(
         let found = listing.shown.as_ref().and_then(|s| Some((s.hit(&entry)?, s.path())));
         let known = known(cx, &entry);
         let name = cx.app.name_of(&entry);
-        row(canvas, y(at), (&entry, &name), shows(at), &columns, known, found);
+        let tree = listing.shown.as_ref().filter(|shown| shown.is_tree());
+        let x = tree.map_or(2, |shown| sign_x(columns.name_end, shown.depth_of(&entry)));
+        let unfolded = tree.and_then(|shown| shown.unfolded(&entry));
+        row(canvas, (x, y(at), unfolded), (&entry, &name), shows(at), &columns, known, found);
     }
 }
 

@@ -22,8 +22,10 @@ const LIST: u32 = 1;
 const GRID: u32 = 2;
 const DISK: u32 = 4;
 const STRIP: u32 = 8;
-const TILES: u32 = GRID | STRIP;
-const ROWS: u32 = LIST | TILES;
+const COMPACT: u32 = 16;
+const TREE: u32 = 32;
+const TILES: u32 = GRID | STRIP | COMPACT;
+const ROWS: u32 = LIST | TILES | TREE;
 const ALL: u32 = ROWS | DISK;
 
 /// What the config and the list know a command by.
@@ -60,7 +62,7 @@ commands! {
     Into "into" "Go into the folder" LIST "Right" "Right, l";
     Parent "parent" "Go to the folder above" ALL "Backspace, h, Alt+Up" "Backspace, Alt+Up";
     ParentAside "parent_aside" "Go up, from a list or disk use" ASIDE "Left, -" "Left, h, -";
-    ParentStrip "parent_gallery" "Go up, from a gallery" STRIP "-";
+    ParentStrip "parent_dash" "Go up, from a gallery, compact or tree view" DASH "-";
     Back "back" "Back" ALL "b, Alt+Left";
     Forward "forward" "Forward" ALL "B, Alt+Right";
     Home "home" "Go to your home folder" ALL "~";
@@ -69,8 +71,10 @@ commands! {
 
     Up "up" "Move up" ROWS "Up, k";
     Down "down" "Move down" ROWS "Down, j";
-    Left "left" "Move left in the grid or gallery" TILES "Left" "Left, h";
-    Right "right" "Move right in the grid or gallery" TILES "Right" "Right, l";
+    Left "left" "Move left in the grid, gallery or compact view" TILES "Left" "Left, h";
+    Right "right" "Move right in the grid, gallery or compact view" TILES "Right" "Right, l";
+    Fold "fold" "Tree: fold, or go to the folder it is in" TREE "Left" "Left, h";
+    Unfold "unfold" "Tree: unfold, or go into the folder" TREE "Right" "Right, l";
     First "first" "Go to the first" ROWS "Home, g g";
     Last "last" "Go to the last" ROWS "End, G";
     PageDown "page_down" "Page down" ROWS "PgDn" "PgDn, Ctrl+D, Ctrl+F";
@@ -104,6 +108,8 @@ commands! {
     GridView "grid_view" "Show as a grid" ALL "Ctrl+2";
     ColumnsView "columns_view" "Show as columns" ALL "";
     GalleryView "gallery_view" "Show as a gallery" ALL "";
+    CompactView "compact_view" "Show as a compact list" ALL "";
+    TreeView "tree_view" "Show as a tree" ALL "";
     Views "view_menu" "View…" ROWS "w";
     Bigger "bigger" "Larger pictures" GRID "+, =";
     Smaller "smaller" "Smaller pictures" GRID "-";
@@ -147,12 +153,17 @@ commands! {
 
 /// Where Left and "-" are not wanted for something else.
 const ASIDE: u32 = LIST | DISK;
+/// Where Left is wanted for something else, and "-" is not.
+const DASH: u32 = STRIP | COMPACT | TREE;
 
 impl Do {
     /// Held with Shift it takes what it passes along.
     fn moves(self) -> bool {
         use Do::{Down, First, Last, Left, PageDown, PageUp, Right, Up};
-        matches!(self, Up | Down | Left | Right | First | Last | PageDown | PageUp)
+        matches!(
+            self,
+            Up | Down | Left | Right | Do::Fold | Do::Unfold | First | Last | PageDown | PageUp
+        )
     }
 }
 
@@ -211,11 +222,14 @@ pub struct Capture {
 }
 
 impl Files {
-    fn place(&self) -> u32 {
+    fn key_place(&self) -> u32 {
         let tab = self.tab();
         match tab.view.view {
             _ if tab.usage.is_some() => DISK,
             ViewKind::Gallery => STRIP,
+            ViewKind::Compact => COMPACT,
+            // what a search found is a plain list, in the tree too
+            _ if tab.is_tree() && tab.find.is_none() => TREE,
             _ if self.is_grid() => GRID,
             _ => LIST,
         }
@@ -225,7 +239,7 @@ impl Files {
     pub(super) fn command_key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
         let waiting = self.pending.take();
         let Some(chord) = Chord::of(key) else { return false };
-        let place = self.place();
+        let place = self.key_place();
         let mut hit = self.keymap.hit(place, waiting, chord);
         if hit == Hit::Nothing && chord.shift {
             let bare = Chord { shift: false, ..chord };
@@ -260,8 +274,10 @@ impl Files {
             Do::Escape => self.escape(ui),
             Do::Up => self.step_line(false, extend),
             Do::Down => self.step_line(true, extend),
-            Do::Left => self.moving().step(-1, extend),
-            Do::Right => self.moving().step(1, extend),
+            Do::Left => self.step_aside(false, extend),
+            Do::Right => self.step_aside(true, extend),
+            Do::Fold => self.step_through(false, extend),
+            Do::Unfold => self.step_through(true, extend),
             Do::First => self.moving().step(isize::MIN, extend),
             Do::Last => self.moving().step(isize::MAX, extend),
             Do::PageDown => self.moving().step(page, extend),
@@ -300,7 +316,12 @@ impl Files {
                 let pane = ui.rect(self.panes.folder[usize::from(self.sides().right)]);
                 self.view_menu(ui, Point::new(pane.x + 2, pane.y + 1));
             }
-            Do::ListView | Do::GridView | Do::ColumnsView | Do::GalleryView => {
+            Do::ListView
+            | Do::GridView
+            | Do::ColumnsView
+            | Do::GalleryView
+            | Do::CompactView
+            | Do::TreeView => {
                 if disk {
                     self.leave_usage(ui);
                 }
@@ -308,6 +329,8 @@ impl Files {
                     Do::GridView => ViewKind::Grid,
                     Do::ColumnsView => ViewKind::Columns,
                     Do::GalleryView => ViewKind::Gallery,
+                    Do::CompactView => ViewKind::Compact,
+                    Do::TreeView => ViewKind::Tree,
                     _ => ViewKind::Details,
                 });
             }
@@ -428,7 +451,7 @@ impl Files {
 
     /// The list: of what runs here, or, to change keys, of everything.
     pub fn open_commands(&mut self, ui: &mut Ui<Self>, changing: bool) {
-        let place = self.place();
+        let place = self.key_place();
         let commands = self.keymap.commands();
         let listed = |at: &usize| {
             changing || (commands[*at].places & place != 0 && ENTRIES[*at].what != Do::Commands)

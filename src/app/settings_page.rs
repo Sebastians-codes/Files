@@ -14,9 +14,6 @@ const NOT_YET: &[&str] = &["git"];
 /// The group that ends with the choice of keys, and so has each key after it.
 const KEYS: &str = "Behaviour";
 
-/// Choices of the others that do nothing yet.
-const NOT_YET_CHOICES: &[(&str, &str)] = &[("view", "compact"), ("view", "tree")];
-
 #[cfg(test)]
 mod tests;
 
@@ -33,10 +30,7 @@ fn row(app: &Files, at: usize) -> Setting<Files> {
             move |on| Msg::Set(at, if on { "on" } else { "off" }.to_owned()),
         ),
         Values::Choice(choices) => {
-            let (words, said): (Vec<_>, Vec<_>) = choices
-                .into_iter()
-                .filter(|(word, _)| !NOT_YET_CHOICES.contains(&(option.name, *word)))
-                .unzip();
+            let (words, said): (Vec<_>, Vec<_>) = choices.into_iter().unzip();
             let get = words.clone();
             Setting::choice(
                 option.title,

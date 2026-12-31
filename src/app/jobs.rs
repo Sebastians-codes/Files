@@ -1,5 +1,6 @@
 //! The file operations under way: started here, their questions asked, their news taken in.
 
+use std::cmp::Reverse;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -262,15 +263,15 @@ impl Files {
         self.each_half(|app, at| {
             let tab = &mut app.tabs[at];
             if let Some((folder, names)) = &made
-                && tab.folder.path() == folder
                 && !names.is_empty()
                 && tab.folder_listing().touched() < job.since
+                && let Some(names) = tab.sought(folder, names)
             {
-                tab.folder_listing().seek_made(names.clone());
+                tab.folder_listing().seek_made(names);
             }
             // where the disk doesn't tell of changes itself
             if tab.folder_listing().shown.as_ref().is_some_and(|shown| !shown.live) {
-                tab.folder.refresh();
+                tab.refresh();
             }
         });
     }
@@ -402,7 +403,7 @@ impl Files {
             return;
         }
         if self.held_inside.is_some() {
-            let into = self.tab().folder.path().to_owned();
+            let into = self.place();
             return self.paste_inside(ui, into);
         }
         if self.held.is_empty() {
@@ -410,8 +411,9 @@ impl Files {
             return;
         }
         let mut sources: Vec<PathBuf> = self.held.iter().cloned().collect();
-        sources.sort();
-        let into = self.tab().folder.path().to_owned();
+        // what is in another of them before that, which may be a link and the only way to it
+        sources.sort_by_cached_key(|path| (Reverse(path.components().count()), path.clone()));
+        let into = self.place();
         if self.cut {
             self.held.clear();
             self.start(ui, Op::Move { sources, into });
@@ -527,8 +529,12 @@ impl Files {
             ui.toast("Make it in a folder, not among search results");
             return;
         }
-        let into = self.tab().folder.path().to_owned();
-        let title = if folder { "New folder" } else { "New file (end with / for a folder)" };
+        let into = self.place();
+        let within = self.said_of(&into).map_or_else(String::new, |said| format!(" in {said}"));
+        let title = match folder {
+            true => format!("New folder{within}"),
+            false => format!("New file{within} (end with / for a folder)"),
+        };
         let prompt = ui.open(Prompt::new(title, "name"));
         ui.on(prompt, move |event| match event {
             PromptEvent::Submitted(name) => Some(Msg::Made(into.clone(), name.clone(), folder)),

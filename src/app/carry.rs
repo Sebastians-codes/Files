@@ -32,6 +32,12 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// The files another program can be given. An archive's entries are none until they
+    /// are unpacked, so they stay in this window.
+    fn leaving(&self) -> Option<Vec<PathBuf>> {
+        self.unpacked.is_none().then(|| self.paths.clone())
+    }
+
     /// As it would be with `folder` on a disk of its own.
     #[cfg(test)]
     pub fn across(&self, folder: &Path) -> Self {
@@ -214,12 +220,17 @@ impl Files {
             paths,
         };
         let (count, taken) = (carried.paths.len(), carried.paths.iter().cloned().collect());
+        let files = carried.leaving();
         let look = DragLook { coming: true, ..DragLook::default() };
         let said = label.clone();
         let data =
             DragData { payload: Box::new(carried), label, count, look, ..DragData::default() };
         let begun = ui.begin_drag(pane, data, Point::new(event.x, event.y));
         if begun {
+            // before the look: with it the drag is ready to leave the window
+            if let Some(files) = files {
+                ui.drag_files(files);
+            }
             self.dress_drag(ui, press.at, &said, taken);
             self.status(ui);
         }
@@ -441,7 +452,17 @@ impl Files {
         if side.is_some_and(|right| self.tabs[self.current].right != right) {
             self.turn_half(ui);
         }
-        self.open(ui, path);
+        let listing = self.listing();
+        // a place of the sidebar is no row, although one may be of the same folder
+        let shown = listing.shown.as_ref().filter(|shown| side.is_some() && shown.is_tree());
+        let row = shown.and_then(|shown| {
+            let way = path.strip_prefix(shown.path()).ok()?;
+            shown.row_named(way.as_os_str())
+        });
+        match row {
+            Some(at) => self.fold(at, true),
+            None => self.open(ui, path),
+        }
         self.changed(ui);
     }
 }
@@ -449,6 +470,20 @@ impl Files {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_files_that_are_on_disk_leave_the_window() {
+        let carried = |unpacked| Carried {
+            paths: vec!["/a/b".into()],
+            folders: false,
+            all_folders: false,
+            mounts: Vec::new(),
+            unpacked,
+        };
+        assert_eq!(carried(None).leaving(), Some(vec!["/a/b".into()]));
+        let archive = Some(("/a.zip".into(), vec!["b".into()]));
+        assert_eq!(carried(archive).leaving(), None);
+    }
 
     #[test]
     fn a_disk_is_what_is_mounted_over_a_path() {

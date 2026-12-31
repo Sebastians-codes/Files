@@ -148,6 +148,7 @@ impl Results {
             hidden: 0,
             filtered,
             settled: self.done,
+            branches: None,
         }
     }
 }
