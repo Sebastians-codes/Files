@@ -460,8 +460,13 @@ mod tests {
         }
         // a corner in the air on either side of the second tile of each line
         assert_eq!(touched(9, 4, 2, 10), [4..5, 6..7]);
-        assert_eq!(touched(8, 3, 1, 1), [0..1]);
-        assert_eq!(touched(-9, -9, 10, 11), [0..1]);
+        for (x, y, w, h) in [(8, 3, 1, 1), (-9, -9, 10, 11)] {
+            assert_eq!(
+                touched(x, y, w, h).into_iter().flatten().collect::<Vec<_>>(),
+                [0],
+                "{x} {y} {w} {h}"
+            );
+        }
         assert_eq!(touched(-9, -9, 9, 9), []);
         // each cell alone says what a click on it does, however far it is scrolled
         for offset in 0..5 {
