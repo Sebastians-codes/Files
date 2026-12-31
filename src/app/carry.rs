@@ -10,6 +10,7 @@ use qxtui::core::{ContextMenu, Drag, DragData, DragLook, DropEffect, MenuItem, O
 use qxtui::terminal::MouseEvent;
 
 use super::model::Take;
+use super::start::in_time;
 use super::{Files, Msg, peek};
 use crate::ops::{Op, in_drive_trash};
 use crate::read::State;
@@ -39,25 +40,6 @@ pub struct Carried {
 }
 
 impl Carried {
-    /// The mark of the drag, see [`MARK`].
-    fn mark(&self) -> String {
-        let disk = |path: &PathBuf| {
-            disk_of(&self.mounts, path.parent().unwrap_or(path)).map(disk_name).unwrap_or_default()
-        };
-        let mut disks: Vec<String> = self.paths.iter().map(disk).collect();
-        disks.sort_unstable();
-        disks.dedup();
-        format!("{MARK}{}", disks.join("_"))
-    }
-
-    /// The mark a window on this machine gives a drag of `paths`.
-    #[cfg(test)]
-    pub fn mark_of(paths: &[PathBuf]) -> String {
-        let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-        let paths = paths.to_vec();
-        Self { paths, folders: false, all_folders: false, mounts, unpacked: None }.mark()
-    }
-
     /// The files another program can be given. An archive's entries are none until they
     /// are unpacked, so they stay in this window.
     fn leaving(&self) -> Option<Vec<PathBuf>> {
@@ -85,14 +67,6 @@ impl Carried {
     /// Whether `into` is one of them or lies in one.
     pub(super) fn holds(&self, into: &Path) -> bool {
         self.paths.iter().any(|path| into.starts_with(path))
-    }
-
-    /// Whether all of them lie on the disk `into` is on.
-    fn on_disk_of(&self, sources: &[PathBuf], into: &Path) -> bool {
-        let there = disk_of(&self.mounts, into);
-        sources
-            .iter()
-            .all(|source| disk_of(&self.mounts, source.parent().unwrap_or(source)) == there)
     }
 }
 
@@ -167,6 +141,57 @@ impl Press {
 }
 
 impl Files {
+    /// The mount table. The kernel answers it at once, where a question to a disk could
+    /// hang.
+    fn mounts(&self) -> Vec<u8> {
+        #[cfg(test)]
+        if let Some(made) = &self.made_mounts {
+            return made.clone();
+        }
+        std::fs::read("/proc/self/mountinfo").unwrap_or_default()
+    }
+
+    /// The disk `folder` really lies on, as a link may lead to another. `None`: it can't be
+    /// told. The disk is asked once for a drag, and one that doesn't answer is not waited for.
+    fn disk_behind(&self, mounts: &[u8], folder: &Path) -> Option<String> {
+        let ask = || in_time(folder.to_owned(), |folder| folder.canonicalize().ok()).flatten();
+        let real = self.real.borrow_mut().entry(folder.to_owned()).or_insert_with(ask).clone()?;
+        disk_of(mounts, &real).map(disk_name)
+    }
+
+    /// Whether all of `sources` lie on the disk `into` is on, as far as that can be told.
+    pub(super) fn on_one_disk(&self, mounts: &[u8], sources: &[PathBuf], into: &Path) -> bool {
+        let Some(there) = self.disk_behind(mounts, into) else { return false };
+        let same = |source: &PathBuf| {
+            let folder = source.parent().unwrap_or(source);
+            self.disk_behind(mounts, folder).as_ref() == Some(&there)
+        };
+        sources.iter().all(same)
+    }
+
+    /// The mark of a drag of `paths`, see [`MARK`].
+    fn mark_of(&self, mounts: &[u8], paths: &[PathBuf]) -> String {
+        let mut disks = Vec::new();
+        for path in paths {
+            let disk = self.disk_behind(mounts, path.parent().unwrap_or(path));
+            let unknown = disk.is_none();
+            disks.push(disk.unwrap_or_default());
+            // the nameless disk makes it a copy, whatever the rest lie on
+            if unknown {
+                break;
+            }
+        }
+        disks.sort_unstable();
+        disks.dedup();
+        format!("{MARK}{}", disks.join("_"))
+    }
+
+    /// The mark a window on this machine gives a drag of `paths`.
+    #[cfg(test)]
+    pub fn mark_here(&self, paths: &[PathBuf]) -> String {
+        self.mark_of(&self.mounts(), paths)
+    }
+
     pub fn is_trash(&self, path: &Path) -> bool {
         path.starts_with(self.env.ops.data.join("Trash")) || in_drive_trash(path)
     }
@@ -255,12 +280,13 @@ impl Files {
                 Some((_, folder)) => *folder,
                 None => self.listing().targets_all_folders(),
             },
-            mounts: std::fs::read("/proc/self/mountinfo").unwrap_or_default(),
+            mounts: self.mounts(),
             paths,
         };
         let (count, taken) = (carried.paths.len(), carried.paths.iter().cloned().collect());
         let files = carried.leaving();
-        let mark = carried.mark();
+        self.real.get_mut().clear();
+        let mark = self.mark_of(&carried.mounts, &carried.paths);
         let look = DragLook { coming: true, ..DragLook::default() };
         let said = label.clone();
         let data =
@@ -299,7 +325,7 @@ impl Files {
     /// What a drag inside the window would do on `into`. `None`: nothing.
     fn how(&self, carried: &Carried, drag: &Drag, into: &Path) -> Option<How> {
         let sources = carried.sources(into);
-        let by_disk = || match carried.on_disk_of(&sources, into) {
+        let by_disk = || match self.on_one_disk(&carried.mounts, &sources, into) {
             true => How::Move,
             false => How::Copy,
         };
@@ -335,8 +361,7 @@ impl Files {
             () if drag.shift() => How::Move,
             () => match self.settings.drag {
                 Rule::Disk => {
-                    let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
-                    let there = disk_of(&mounts, into).map(disk_name);
+                    let there = self.disk_behind(&self.mounts(), into);
                     match disks.split('_').all(|disk| there.as_deref() == Some(disk)) {
                         true => How::Move,
                         false => How::Copy,
@@ -368,6 +393,9 @@ impl Files {
             }
             None => self.gone(ui),
         }
+        if ui.drag().is_none() {
+            self.real.get_mut().clear();
+        }
     }
 
     fn would_say(&self, drag: &Drag) -> Option<String> {
@@ -391,6 +419,9 @@ impl Files {
 
     /// Another window's drag is over nothing here any more.
     pub fn gone(&mut self, ui: &mut Ui<Self>) {
+        if ui.drag().is_none() {
+            self.real.get_mut().clear();
+        }
         if let Some(timer) = self.looking.take() {
             ui.cancel(timer);
             self.says = self.taken_said();
@@ -526,6 +557,7 @@ impl Files {
             ui.cancel(timer);
         }
         self.undress_drag(ui);
+        self.real.get_mut().clear();
         self.status(ui);
     }
 

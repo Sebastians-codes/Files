@@ -44,6 +44,7 @@ impl Files {
         self.gone(ui);
         let Some(offer) = drag.offer() else { return };
         let how = self.offered_how(offer, drag, &into);
+        self.real.get_mut().clear();
         self.take_files(ui, offer.paths(), into, how, drag.at(), offer.is_pasted());
     }
 
