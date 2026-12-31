@@ -326,6 +326,7 @@ pub enum Msg {
     Disk(Id<UsageView>, UsageEvent),
     DiskOpen(PathBuf),
     DiskTrash(PathBuf),
+    DiskDelete(PathBuf),
     /// The list of the folder this is in, the cursor on it.
     ShowInList(PathBuf),
 }
@@ -1755,6 +1756,7 @@ impl App for Files {
             Msg::Disk(view, event) => self.disk_event(ui, view, event),
             Msg::DiskOpen(path) => self.disk_open(ui, path),
             Msg::DiskTrash(path) => self.disk_trash(ui, path),
+            Msg::DiskDelete(path) => self.disk_delete(ui, path),
             Msg::ShowInList(path) => self.reveal(ui, &path),
             Msg::Set(at, word) => self.set(ui, at, &word),
             Msg::EditSetting(at) => self.edit_setting(ui, at),
@@ -2424,6 +2426,18 @@ pub(super) mod tests {
         });
         // the cursor alone, as in the grid: nothing is picked yet
         assert!(app.listing().targets().is_empty());
+        // and yet it has a band of its own, which stands out from the way that leads to it
+        ui.frame(&mut app, &mut Vec::new());
+        let pane = ui.rect(app.panes.folder[0]);
+        let wide = pane.w / (pane.w / 20).clamp(2, 6);
+        let ground = |column: usize, row: i32| {
+            let x = pane.x + column as i32 * wide + 2;
+            ui.screen().get(x, pane.y + row).unwrap().bg
+        };
+        let empty = ground(parents, 5);
+        // "box" in the column of home
+        let way = ground(parents - 1, 0);
+        assert!(ground(parents, 0) != empty && ground(parents, 0) != way);
         key(&mut ui, &mut app, Key::Down);
         until(&mut ui, &mut app, |app| app.tab().walk.len() == parents);
         key(&mut ui, &mut app, Key::Left);
@@ -3798,6 +3812,114 @@ pub(super) mod tests {
         settle(&mut ui, &mut app);
         key(&mut ui, &mut app, Key::Home);
         assert_eq!(on(&mut ui, &mut app), Some(gone));
+    }
+
+    fn screen(ui: &Ui<Files>) -> String {
+        (0..30).map(|y| ui.screen().row_text(y) + "\n").collect()
+    }
+
+    fn right_click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
+        for kind in [MouseKind::Press, MouseKind::Release] {
+            let (px, py, button, shift, ctrl, alt) = (-1, -1, 2, false, false, false);
+            let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };
+            ui.dispatch_mouse(app, &event);
+        }
+        frames(ui, app);
+    }
+
+    fn delete_key(ui: &mut Ui<Files>, app: &mut Files) {
+        ui.dispatch_key(app, &KeyEvent { shift: true, ..KeyEvent::of(Key::Delete) });
+        frames(ui, app);
+    }
+
+    #[test]
+    fn a_right_click_on_a_tile_or_a_row_beside_offers_to_delete_for_good() {
+        let (mut ui, mut app, home) = counted("disk_menu");
+        app.settings.ask_trash = true;
+        // the tile and the row both name the folder; the path above the view does too
+        let at: Vec<(i32, i32)> = (4..28)
+            .flat_map(|y| {
+                let row = ui.screen().row_text(y);
+                let places: Vec<usize> = row.match_indices("box").map(|(n, _)| n).collect();
+                places.into_iter().map(move |n| (row[..n].chars().count() as i32, y))
+            })
+            .collect();
+        assert!(at.len() >= 2, "{}", screen(&ui));
+        for (x, y) in [at[0], *at.last().unwrap()] {
+            right_click(&mut ui, &mut app, x, y);
+            assert!(screen(&ui).contains("Delete for good"), "({x}, {y})\n{}", screen(&ui));
+            // the menu has taken the pointer, and the piece it is about stays marked
+            assert_eq!(on(&mut ui, &mut app), Some(home.join("box")));
+            key(&mut ui, &mut app, Key::Escape);
+            frames(&mut ui, &mut app);
+            assert!(!screen(&ui).contains("Delete for good"));
+            assert_eq!(on(&mut ui, &mut app), None);
+        }
+        // and through the question the menu leads to
+        for (item, question) in [(3, "to the trash?"), (4, "for good?")] {
+            right_click(&mut ui, &mut app, at[0].0, at[0].1);
+            for _ in 1..item {
+                key(&mut ui, &mut app, Key::Down);
+            }
+            key(&mut ui, &mut app, Key::Enter);
+            frames(&mut ui, &mut app);
+            assert!(screen(&ui).contains(question), "{}", screen(&ui));
+            assert_eq!(on(&mut ui, &mut app), Some(home.join("box")));
+            key(&mut ui, &mut app, Key::Escape);
+            frames(&mut ui, &mut app);
+            assert_eq!(on(&mut ui, &mut app), None);
+        }
+    }
+
+    #[test]
+    fn a_folder_is_deleted_from_disk_use_only_after_the_question() {
+        let (mut ui, mut app, home) = counted("disk_delete");
+        app.settings.ask_trash = false;
+        let drive = crate::desktop::drives::Volume {
+            device: "/dev/none".into(),
+            disk: "/dev/none".into(),
+            name: "made".into(),
+            fstype: "ext4".into(),
+            size: 0,
+            mounted: Some(home.clone()),
+            kind: crate::desktop::drives::DriveKind::Internal,
+            read_only: false,
+            locked: false,
+            lock: None,
+        };
+        app.drives.push((drive, None));
+        let gone = home.join("box");
+        key(&mut ui, &mut app, Key::Home);
+        assert_eq!(on(&mut ui, &mut app), Some(gone.clone()));
+        delete_key(&mut ui, &mut app);
+        let asked = screen(&ui);
+        assert!(asked.contains("Delete “box” for good?"), "{asked}");
+        assert!(asked.contains("in 2 files."), "{asked}");
+        assert!(asked.contains("This cannot be undone."), "{asked}");
+        // the first chip is the one a bare Enter takes, and it keeps
+        key(&mut ui, &mut app, Key::Enter);
+        frames(&mut ui, &mut app);
+        std::thread::sleep(Duration::from_millis(50));
+        assert!(!screen(&ui).contains("for good?") && gone.join("big").exists());
+        delete_key(&mut ui, &mut app);
+        key(&mut ui, &mut app, Key::Right);
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| !gone.exists() && app.drives[0].1.is_some());
+        settle(&mut ui, &mut app);
+        key(&mut ui, &mut app, Key::Home);
+        assert_eq!(on(&mut ui, &mut app), Some(home.join("note")));
+        assert!(app.tab().usage.is_some());
+        assert_eq!(app.tab().folder.path(), home);
+    }
+
+    #[test]
+    fn nothing_is_asked_about_deleting_what_is_gone_or_what_the_view_stands_in() {
+        let (mut ui, mut app, home) = counted("disk_guard");
+        app.disk_delete(&mut ui, home.join("none"));
+        app.disk_delete(&mut ui, home.clone());
+        frames(&mut ui, &mut app);
+        assert!(!screen(&ui).contains("for good?"), "{}", screen(&ui));
+        assert!(home.join("box/big").exists());
     }
 
     #[test]

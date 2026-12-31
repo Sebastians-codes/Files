@@ -293,8 +293,9 @@ pub fn paint(
         let Some(list) = &listing.shown else { break };
         let area = flow.rect(at, listing.offset);
         let area = Rect { w: area.w, h: step, ..area };
-        let lit = listing.is_selected(at);
         let cursor = listing.cursor_row() == Some(at);
+        // the cursor drives the next column: it has the band while nothing else is picked
+        let lit = listing.is_selected(at) || (cursor && !calm && listing.picked().is_empty());
         row(cx, canvas, area, list, at, (lit, calm, hover.0 == Some(at), cursor));
     }
     for (index, pillar) in seen.walk.iter().enumerate() {

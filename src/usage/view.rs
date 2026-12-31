@@ -6,7 +6,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Instant;
 
 use qxtui::core::canvas::Canvas;
-use qxtui::core::{App, Cx, Flags, Picture, View, Widget};
+use qxtui::core::{App, Cx, Flags, Picture, View, Widget, WidgetId};
 use qxtui::render::{Anchor, TextStyle, width};
 use qxtui::terminal::pictures::{Colors, Format, Still};
 use qxtui::terminal::{Key, KeyEvent, MouseEvent, MouseKind};
@@ -52,6 +52,10 @@ pub struct UsageView {
     follow: bool,
     /// The way from the middle to what the pointer is on.
     pointed: Option<Vec<u32>>,
+    /// The keys of the piece a menu or a question is about, marked whatever the pointer does.
+    held: Option<Vec<u64>>,
+    /// That menu or question: the mark goes once it has closed.
+    held_for: Option<WidgetId>,
     places: Places,
     /// Tiles also where rings could be drawn.
     blocks: bool,
@@ -127,7 +131,8 @@ impl UsageView {
         let middle = source(&[]).unwrap_or_default();
         let arcs = lay(&middle);
         let root = middle.name.clone();
-        let (way, version, left, chosen, pointed) = Default::default();
+        let (way, version, left, chosen, pointed, held) = Default::default();
+        let held_for = None;
         let follow = false;
         let (places, blocks, pictures, rings, wanted) = Default::default();
         let (rows, unfolded, slots, told) = Default::default();
@@ -143,6 +148,8 @@ impl UsageView {
             chosen,
             follow,
             pointed,
+            held,
+            held_for,
             places,
             blocks,
             over_switch: None,
@@ -320,6 +327,8 @@ impl UsageView {
             Some(found)
         };
         let chosen = self.chosen.as_ref().and_then(across);
+        let held = self.held.as_ref().and_then(|keys| self.path_of(keys));
+        let held = held.as_ref().and_then(across);
         let pointed = self.pointed.as_ref().and_then(across);
         let slots = self.slots.iter().filter_map(|(key, &slot)| {
             let was = self.middle.below.iter().find(|p| p.key == *key)?;
@@ -331,6 +340,7 @@ impl UsageView {
         self.wanted = None;
         self.show(middle, chosen);
         self.pointed = pointed;
+        self.held = held.map(|path| self.keys(&path));
         if self.chosen.as_deref() == Some(&[MORE]) && self.rows.last() != Some(&MORE) {
             self.chosen = None;
         }
@@ -485,10 +495,34 @@ impl UsageView {
         self.blocks = !self.blocks;
     }
 
+    /// Keeps the piece `keys` lead to from the root marked, as if the pointer stayed on it,
+    /// while the overlay `over` is open.
+    pub fn hold(&mut self, keys: Vec<u64>, over: WidgetId) {
+        (self.held, self.held_for) = (Some(keys), Some(over));
+    }
+
+    /// The way from the middle to the piece with these keys from the root, if it shows.
+    fn path_of(&self, keys: &[u64]) -> Option<Vec<u32>> {
+        let way = self.way();
+        let mut piece = &self.middle;
+        let below = keys.strip_prefix(way.as_slice())?.iter().map(|&key| {
+            let n = piece.below.iter().position(|p| p.key == key)?;
+            piece = &piece.below[n];
+            Some(n as u32)
+        });
+        below.collect::<Option<Vec<u32>>>().filter(|path| !path.is_empty())
+    }
+
+    /// The way to what counts as pointed at: the held piece, else what the pointer is on.
+    fn under(&self) -> Option<Vec<u32>> {
+        let held = self.held.as_ref().and_then(|keys| self.path_of(keys));
+        held.or_else(|| self.pointed.clone())
+    }
+
     /// The way to what stands out: what is pointed at, or the row the keys are on. Empty
     /// where nothing does.
     fn lit(&self) -> Vec<u32> {
-        let pointed = self.pointed.clone().filter(|p| !p.is_empty());
+        let pointed = self.under().filter(|p| !p.is_empty());
         pointed.or_else(|| self.chosen.clone()).unwrap_or_default()
     }
 
@@ -878,6 +912,10 @@ impl<A: App> Widget<A> for UsageView {
     fn prepare(&mut self, cx: &mut Cx<'_, A, UsageEvent>) {
         let full = cx.ui.pictures_can().colors == Colors::Full;
         let cell = cx.ui.cell_pixels();
+        // an overlay says nothing of closing, and closing it paints what was under it
+        if self.held_for.is_some_and(|over| !cx.ui.is_open(over)) {
+            (self.held, self.held_for) = (None, None);
+        }
         let rect = cx.ui.rect();
         self.pictures = full && cell.w > 0 && cell.h > 0;
         let rings = self.pictures && !self.blocks;
@@ -895,7 +933,7 @@ impl<A: App> Widget<A> for UsageView {
         let dial = Dial::fit(chart.w * cell.w, chart.h * cell.h);
         let lit = self.lit();
         // the size of what is pointed at, in figures of its own
-        let about = self.pointed.as_ref().filter(|p| !p.is_empty()).and_then(|p| self.about(p));
+        let about = self.under().filter(|p| !p.is_empty()).and_then(|p| self.about(&p));
         let ink = [strong.r(), strong.g(), strong.b()];
         let of = about.map(|a| (size_text(a.size), dial, cell, ink));
         if self.large.as_ref().map(|l| &l.of) != of.as_ref() {
@@ -968,14 +1006,15 @@ impl<A: App> Widget<A> for UsageView {
         }
         canvas.text_right(0, &sum, plain(dim), right);
 
-        let pointed_top = self.pointed.as_ref().and_then(|p| p.first()).copied();
+        let under = self.under();
+        let pointed_top = under.as_ref().and_then(|p| p.first()).copied();
         let lit = self.lit();
         let about = self.about(&lit);
         match &self.rings {
             Some(rings) if chart.w > 0 => {
                 let dial = rings.dial();
                 let cell = self.places.cell;
-                let told = about.as_ref().filter(|_| self.pointed.is_some());
+                let told = about.as_ref().filter(|_| under.is_some());
                 // five lines where the middle has room for them, else two as at rest
                 let all = told.filter(|_| dial.middle >= 2.5 * f64::from(cell.h));
                 let room = |row| middle::room(dial.middle, cell, row);
