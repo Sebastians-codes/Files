@@ -2999,8 +2999,15 @@ pub(super) mod tests {
             if esc_at == "home" {
                 say(&mut ui, &mut app, over(bx, by).as_bytes());
             }
-            assert!(ui.drag().is_some(), "{esc_at}");
+            // another files window says that it would move them
+            if esc_at == "over" {
+                say(&mut ui, &mut app, b"\x1b]72;t=e:x=1:y=2\x1b\\");
+            }
+            input.take_output();
             say(&mut ui, &mut app, b"\x1b[27u");
+            frames(&mut ui, &mut app);
+            let said = String::from_utf8_lossy(&input.take_output()).into_owned();
+            assert!(said.contains("t=E:y=-1"), "{esc_at}: {said:?}");
             say(&mut ui, &mut app, b"\x1b]72;t=e:x=4:y=1\x1b\\");
             frames(&mut ui, &mut app);
             assert!(ui.drag().is_none() && app.jobs.is_empty(), "{esc_at}");
