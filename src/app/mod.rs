@@ -2123,7 +2123,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         preview.sign = Some(gallery::sign);
         let large = ui.add(pane, preview);
         ui.on(large, |event| Some(Msg::Preview(event)));
-        ui.set_collapsed(large, true);
+        ui.detach(large);
         large
     });
     let panes = Panes { content, folder, holder, column, path, page_path, halves, side, large };
@@ -3918,7 +3918,7 @@ pub(super) mod tests {
         press(&mut ui, &mut app, '1', true);
         app.changed(&mut ui);
         frames(&mut ui, &mut app);
-        assert!(ui.style(app.panes.large[at]).unwrap().collapsed);
+        assert_eq!(ui.parent(app.panes.large[at]), None);
         assert_eq!(large(&mut ui, &app, at), None);
     }
 

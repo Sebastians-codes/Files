@@ -58,14 +58,21 @@ impl Files {
             {
                 style.height = Some(rows);
             }
-            ui.set_collapsed(large, now.is_none());
-            if now.is_none() && ui.focused() == Some(large.into()) {
-                ui.focus(self.pane());
+            // a child of the pane only while it shows: a widget with children has no hints,
+            // which the other views give
+            let pane = self.panes.folder[at];
+            let attached = ui.parent(large) == Some(pane.into());
+            if now.is_some() && !attached {
+                ui.attach(pane, large);
             }
+            let leaves = now.is_none() && attached;
             // every frame comes by here, and a widget that is handled is painted anew
             let Some(preview) = ui.get(large) else { continue };
             let stale = preview.path() != now.as_ref().map(|now| now.0.as_path());
             if !stale && !changed && preview.plays == used {
+                if leaves {
+                    self.put_away(ui, at);
+                }
                 continue;
             }
             ui.with(self, large, |preview, cx| {
@@ -84,7 +91,18 @@ impl Files {
                     }
                 }
             });
+            if leaves {
+                self.put_away(ui, at);
+            }
         }
+    }
+
+    fn put_away(&mut self, ui: &mut Ui<Self>, at: usize) {
+        let large = self.panes.large[at];
+        if ui.focused() == Some(large.into()) {
+            ui.focus(self.pane());
+        }
+        ui.detach(large);
     }
 
     /// A press on a gallery's large preview that is about the file and not what it shows.
