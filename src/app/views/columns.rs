@@ -235,6 +235,11 @@ pub struct Shows {
     pub leads: bool,
 }
 
+/// The cells of an entry's `area` that its sign and its name, `wide` columns, have.
+pub fn held(area: Rect, wide: i32) -> std::ops::Range<i32> {
+    area.x + 1..(area.x + 4 + wide).min(area.right() - 1)
+}
+
 /// One name in a column, with its sign before it.
 pub fn row(
     cx: &View<'_, Files>,

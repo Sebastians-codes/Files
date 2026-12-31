@@ -5,7 +5,7 @@
 use std::ops::Range;
 
 use qxtui::widgets::vscroll::Scroll;
-use qxtui::{Rect, Size};
+use qxtui::{Point, Rect, Size};
 
 #[derive(Clone, Copy)]
 struct Section {
@@ -234,6 +234,53 @@ impl Flow {
         (at < entries.end).then_some(at)
     }
 
+    /// The widget's cell that the first cell of all there is lies on, scrolled by `offset` lines.
+    pub fn origin(&self, offset: i32) -> Point {
+        let Shape { head, left, sideways, .. } = self.shape;
+        let gone = self.scrolled(offset);
+        match sideways {
+            Some(_) => Point::new(left - gone, head),
+            None => Point::new(left, head - gone),
+        }
+    }
+
+    /// The entries that `area` touches, line by line. It is counted from the first cell of all
+    /// there is, wherever that has been scrolled to.
+    pub fn touched(&self, area: Rect) -> Vec<Range<usize>> {
+        let Shape { pitch, gap, across, sideways, .. } = self.shape;
+        let ((along, long, air), (to, high, between)) = match sideways {
+            Some(_) => {
+                ((area.y..area.bottom(), pitch.h, gap.h), (area.x..area.right(), pitch.w, gap.w))
+            }
+            None => {
+                ((area.x..area.right(), pitch.w, gap.w), (area.y..area.bottom(), pitch.h, gap.h))
+            }
+        };
+        if along.end <= 0 || to.end <= 0 || along.is_empty() || to.is_empty() {
+            return Vec::new();
+        }
+        let from = along.start.max(0);
+        // one that begins in the air after an entry doesn't touch that
+        let first = from / long + i32::from(from % long >= long - air);
+        let last = ((along.end - 1) / long).min(across as i32 - 1);
+        if first > last {
+            return Vec::new();
+        }
+        let from = to.start.max(0);
+        let line = self.lines.line_at(from);
+        let passed = from - self.lines.top(line) >= high - between;
+        let end = (self.lines.line_at(to.end - 1) + 1).min(self.lines.count());
+        (line + usize::from(passed)..end)
+            .filter_map(|line| match self.lines.line(line) {
+                Line::Entries(entries) => {
+                    let end = (entries.start + last as usize + 1).min(entries.end);
+                    Some(entries.start + first as usize..end).filter(|found| !found.is_empty())
+                }
+                Line::Head(_) => None,
+            })
+            .collect()
+    }
+
     /// The scrolling, in lines.
     pub fn scroll(&self, offset: i32, height: i32) -> Scroll {
         let total = self.lines.count();
@@ -388,9 +435,46 @@ mod tests {
         assert_eq!((flow.reveal(0, 8, 100), flow.reveal(2, 4, 100)), (2, 1));
         let scroll = flow.scroll(0, 100);
         assert_eq!((scroll.visible, scroll.total), (2, 4));
+        assert_eq!(flow.touched(Rect::new(5, 1, 20, 2)), [1..3, 4..5, 6..8]);
+        assert_eq!(flow.touched(Rect::new(9, 0, 1, 9)), []);
         // to the sides: the same row of the next column, or the last there is
         assert_eq!([0, 2, 4].map(|at| flow.lines.beside(at, true)), [3, 4, 6]);
         assert_eq!([4, 6, 8].map(|at| flow.lines.beside(at, false)), [1, 4, 5]);
+    }
+
+    #[test]
+    fn an_area_touches_the_entries_whose_room_it_reaches() {
+        let flow = grid();
+        let touched = |x, y, w, h| flow.touched(Rect::new(x, y, w, h));
+        assert_eq!(touched(0, 0, 30, 14), [0..3, 3..5, 5..7]);
+        // the headings, the air beside and under a tile, the empty rest of a line, past the end
+        for (x, y, w, h) in [
+            (0, 0, 30, 1),
+            (9, 1, 1, 3),
+            (0, 4, 30, 1),
+            (20, 5, 9, 3),
+            (0, 14, 30, 9),
+            (30, 0, 9, 9),
+        ] {
+            assert_eq!(touched(x, y, w, h), [], "{x} {y} {w} {h}");
+        }
+        // a corner in the air on either side of the second tile of each line
+        assert_eq!(touched(9, 4, 2, 10), [4..5, 6..7]);
+        assert_eq!(touched(8, 3, 1, 1), [0..1]);
+        assert_eq!(touched(-9, -9, 10, 11), [0..1]);
+        assert_eq!(touched(-9, -9, 9, 9), []);
+        // each cell alone says what a click on it does, however far it is scrolled
+        for offset in 0..5 {
+            let from = flow.origin(offset);
+            for (x, y) in (0..34).flat_map(|x| (0..16).map(move |y| (x, y))) {
+                let at = flow.touched(Rect::new(x - from.x, y - from.y, 1, 1));
+                assert_eq!(
+                    at.first().map(|at| at.start),
+                    flow.at(x, y, offset),
+                    "{x} {y} {offset}"
+                );
+            }
+        }
     }
 
     #[test]

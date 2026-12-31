@@ -423,10 +423,25 @@ pub fn paint(
     }
 }
 
+/// Where a name of `wide` columns stands under a tile's picture, and how much of it.
+fn centred(tile: Rect, wide: i32) -> (i32, i32) {
+    let wide = wide.min(tile.w - 2);
+    (tile.x + 1 + (tile.w - 2 - wide) / 2, wide)
+}
+
+/// The cells of a tile's row `y` that its picture has, or its name of `wide` columns.
+pub fn held(size: GridSize, tile: Rect, wide: i32, y: i32) -> Range<i32> {
+    let art = art(size);
+    if y < tile.y + art.h {
+        return tile.x + 1..tile.x + 1 + art.w;
+    }
+    let (left, wide) = centred(tile, wide);
+    left..left + wide
+}
+
 /// Writes `said` centred under a tile's picture and says where it went.
 fn line(canvas: &mut Canvas<'_>, tile: Rect, y: i32, said: &str, style: TextStyle) -> (i32, i32) {
-    let wide = width::of_text(said).min(tile.w - 2);
-    let left = tile.x + 1 + (tile.w - 2 - wide) / 2;
+    let (left, wide) = centred(tile, width::of_text(said));
     canvas.text_fit(left, y, tile.w - 2, said, style);
     (left, wide)
 }
