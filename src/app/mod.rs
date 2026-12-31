@@ -57,7 +57,7 @@ use qxtui::anim::{Easing, Transition};
 use qxtui::core::canvas::Sign;
 use qxtui::core::keymap::{Chord, Keymap};
 use qxtui::core::theme::Theme;
-use qxtui::core::{App, ContextMenu, Id, MenuItem, Picture, Sender, Styled, Ui};
+use qxtui::core::{App, ContextMenu, Drag, DropEffect, Id, MenuItem, Picture, Sender, Styled, Ui};
 use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, KeyKind, MouseEvent, MouseKind, PosixTerminal};
 use qxtui::widgets::{
@@ -201,8 +201,11 @@ pub enum Msg {
     HalvesSized,
     /// A drag rested on this folder, in the half of this side.
     Rested(PathBuf, Option<bool>),
-    /// Files another program dropped on a tab, into its folder.
-    Dropped(Vec<PathBuf>, PathBuf, bool),
+    /// Files another window dropped on a tab: into its folder, what to do with them, where
+    /// to ask, and whether they were pasted.
+    Dropped(Vec<PathBuf>, PathBuf, carry::How, Point, bool),
+    /// Another window's drag may have moved.
+    Coming,
     /// What was dragged inside the window and dropped on a tab: into this folder, moved
     /// there or copied, or asked at this place which.
     Put(Vec<PathBuf>, PathBuf, carry::How, Point),
@@ -472,8 +475,15 @@ pub struct Files {
     written: (Settings, Folders),
     /// Where the drag over the window would be let go.
     spot: std::cell::RefCell<Option<carry::Spot>>,
+    /// Where the folders of the drag really lie, as far as they were asked.
+    real: std::cell::RefCell<std::collections::HashMap<PathBuf, Option<PathBuf>>>,
+    #[cfg(test)]
+    made_mounts: Option<Vec<u8>>,
     /// What letting go would do, for the bottom line.
     says: Option<String>,
+    /// The wait to look again for another window's drag, while the bottom line says what it
+    /// would do.
+    looking: Option<qxtui::anim::AnimId>,
     /// The folder a drag rests on, and the wait before it opens.
     rest: Option<((PathBuf, Option<bool>), qxtui::anim::AnimId)>,
     taken: taken::Taken,
@@ -1561,7 +1571,10 @@ impl App for Files {
             Msg::ToOther(moving) => self.send_across(ui, moving),
             Msg::HalvesSized => self.keep_halves_size(ui),
             Msg::Rested(path, side) => self.rested(ui, path, side),
-            Msg::Dropped(sources, into, pasted) => self.take_files(ui, sources, into, pasted),
+            Msg::Dropped(sources, into, how, at, pasted) => {
+                self.take_files(ui, sources, into, how, at, pasted);
+            }
+            Msg::Coming => self.coming_due(ui),
             Msg::Put(sources, into, how, at) => self.drop_carried(ui, sources, into, how, at),
             Msg::Rows(shown) => {
                 // two halves on one folder each have their own reading of it
@@ -2021,7 +2034,16 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
     let posts = ui.sender();
-    let tabs = tabs.takes_on_tabs(Files::over_tab, move |app: &mut Files, drag, tab, _| {
+    let looks = ui.sender();
+    let over = move |app: &Files, drag: &Drag, tab| {
+        let effect = app.over_tab(drag, tab);
+        // the strip is told nothing it could say this with
+        if effect != DropEffect::None && drag.offer().is_some() {
+            looks.post(Msg::Coming);
+        }
+        effect
+    };
+    let tabs = tabs.takes_on_tabs(over, move |app: &mut Files, drag, tab, _| {
         if let Some(msg) = app.tab_drop(drag, tab) {
             posts.post(msg);
         }
@@ -2172,7 +2194,11 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         cache,
         viewing: None,
         spot: Default::default(),
+        real: Default::default(),
+        #[cfg(test)]
+        made_mounts: None,
         says: None,
+        looking: None,
         rest: None,
         taken: Default::default(),
         #[cfg(test)]
@@ -2782,6 +2808,207 @@ pub(super) mod tests {
         let trashed = home.parent().unwrap().join("data/Trash/files/d");
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && trashed.exists());
         assert!(!from.join("d").exists());
+    }
+
+    /// The kinds of a drag another files window marked with `mark`.
+    fn marked(mark: &str) -> String {
+        format!(
+            "text/uri-list application/x-drag-mark.copy.{mark} application/x-drag-mark.move.{mark}"
+        )
+    }
+
+    /// Tells the window of another window's drag: `what` is `m` as it comes over the row
+    /// that shows `text`, `M` as it is let go there.
+    fn window_drag(
+        ui: &mut Ui<Files>,
+        app: &mut Files,
+        input: &HeadlessHandle,
+        (what, text): (char, &str),
+        mark: &str,
+    ) {
+        let (x, y) = cell_of(ui, app, text);
+        let said = format!("\x1b]72;t={what}:x={x}:y={y}:o=1;{}\x1b\\", marked(mark));
+        input.input(said.as_bytes());
+        ui.turn(app);
+    }
+
+    /// Another files window's `path` comes over the row that shows `text`, with the keys of
+    /// the mouse report's `held` down, and is let go.
+    fn window_drop(
+        ui: &mut Ui<Files>,
+        app: &mut Files,
+        input: &HeadlessHandle,
+        (text, held): (&str, u8),
+        (path, mark): (&Path, &str),
+    ) {
+        window_drag(ui, app, input, ('m', text), mark);
+        if held != 0 {
+            let (x, y) = cell_of(ui, app, text);
+            input.input(format!("\x1b[<{};{};{}M", 32 + held, x + 1, y + 1).as_bytes());
+            ui.turn(app);
+        }
+        window_drag(ui, app, input, ('M', text), mark);
+        let list = base64(format!("file://{}\r\n", path.display()).as_bytes());
+        for said in [format!("t=r:x=1:m=1;{list}"), "t=r:x=1:m=0".to_owned()] {
+            input.input(format!("\x1b]72;{said}\x1b\\").as_bytes());
+            ui.turn(app);
+        }
+    }
+
+    /// How many files lie in `folder`.
+    fn files_in(folder: &Path) -> usize {
+        let entries = std::fs::read_dir(folder).into_iter().flatten().flatten();
+        entries.filter(|entry| !entry.path().is_dir()).count()
+    }
+
+    #[test]
+    fn another_files_window_s_drag_moves_on_a_disk_and_copies_across() {
+        const SHIFT: u8 = 4;
+        const CTRL: u8 = 16;
+        // what is held, whether the files lie on this disk, what the setting is, and whether
+        // the file has left its folder afterwards
+        let cases = [
+            (0, true, settings::Drag::Disk, true),
+            (0, false, settings::Drag::Disk, false),
+            (CTRL, true, settings::Drag::Disk, false),
+            (SHIFT, false, settings::Drag::Disk, true),
+            (0, false, settings::Drag::Move, true),
+            (0, true, settings::Drag::Copy, false),
+        ];
+        for (n, (held, same, rule, moved)) in cases.into_iter().enumerate() {
+            let test = format!("app-window-drop-{n}");
+            let (mut ui, mut app, home, from, input) = dropping(&test);
+            app.settings.drag = rule;
+            let path = from.join("c");
+            let mark = match same {
+                true => app.mark_here(std::slice::from_ref(&path)),
+                false => "files.9-9".to_owned(),
+            };
+            let into = home.join("box");
+            window_drop(&mut ui, &mut app, &input, ("box", held), (&path, &mark));
+            until(&mut ui, &mut app, |app| app.jobs.is_empty() && into.join("c").exists());
+            assert_eq!((files_in(&from), files_in(&into)), (2 - usize::from(moved), 1), "{n}");
+        }
+    }
+
+    #[test]
+    fn another_window_s_drag_says_what_it_will_do_and_the_trash_and_its_own_folder_hold() {
+        let (mut ui, mut app, home, from, input) = dropping("app-window-says");
+        let here = app.mark_here(&[from.join("c")]);
+        for (mark, says) in
+            [(here.as_str(), "Move files to box"), ("files.9-9", "Copy files to box")]
+        {
+            window_drag(&mut ui, &mut app, &input, ('m', "box"), mark);
+            cell_of(&mut ui, &mut app, says);
+            input.input(b"\x1b]72;t=m:x=-1:y=-1\x1b\\");
+            ui.turn(&mut app);
+            assert!(app.says.is_none(), "{mark}");
+        }
+        // the trash moves from another disk too
+        window_drop(&mut ui, &mut app, &input, ("Trash", 0), (&from.join("c"), "files.9-9"));
+        let trashed = home.parent().unwrap().join("data/Trash/files/c");
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && trashed.exists());
+        assert_eq!(files_in(&from), 1);
+
+        // into the folder it lies in already
+        std::fs::write(home.join("own"), "own").unwrap();
+        let before = files_in(&home);
+        let mark = app.mark_here(&[home.join("own")]);
+        window_drop(&mut ui, &mut app, &input, ("note", 0), (&home.join("own"), &mark));
+        ui.turn(&mut app);
+        assert!(app.jobs.is_empty() && app.says.is_none());
+        assert_eq!(files_in(&home), before);
+    }
+
+    #[test]
+    fn a_link_to_another_disk_is_that_disk_whichever_side_it_is_on() {
+        let (mut ui, mut app, home, from, input) = dropping("app-window-link");
+        let far = home.parent().unwrap().join("far");
+        std::fs::create_dir_all(&far).unwrap();
+        std::fs::write(far.join("x"), "x").unwrap();
+        let link = home.join("link");
+        std::os::unix::fs::symlink(&far, &link).unwrap();
+        std::os::unix::fs::symlink(home.join("gone"), home.join("dead")).unwrap();
+        let here = far.canonicalize().unwrap();
+        let mounts = format!("1 0 8:1 / / rw\n2 1 8:2 / {} rw\n", here.display()).into_bytes();
+        app.made_mounts = Some(mounts.clone());
+        until(&mut ui, &mut app, |app| app.listing().len() == 4);
+
+        let near = from.join("c");
+        let through = link.join("x");
+        let cases = [
+            (&near, home.join("box"), true),
+            (&near, link.clone(), false),
+            (&through, home.join("box"), false),
+            (&through, far.clone(), true),
+            // what can't be told is copied
+            (&near, home.join("dead"), false),
+            (&home.join("dead/x"), home.join("dead"), false),
+        ];
+        for (n, (source, into, one)) in cases.into_iter().enumerate() {
+            let sources = std::slice::from_ref(source);
+            assert_eq!(app.on_one_disk(&mounts, sources, &into), one, "{n}");
+        }
+        assert_eq!(app.mark_here(std::slice::from_ref(&through)), "files.8-2");
+        assert_eq!(app.mark_here(&[home.join("dead/x")]), "files.");
+
+        let mark = app.mark_here(std::slice::from_ref(&near));
+        for (row, says) in [("box", "Move files to box"), ("link", "Copy files to link")] {
+            window_drag(&mut ui, &mut app, &input, ('m', row), &mark);
+            cell_of(&mut ui, &mut app, says);
+            input.input(b"\x1b]72;t=m:x=-1:y=-1\x1b\\");
+            ui.turn(&mut app);
+        }
+        // the link leads elsewhere by the next drag
+        std::fs::remove_file(&link).unwrap();
+        std::os::unix::fs::symlink(home.join("box"), &link).unwrap();
+        cell_of(&mut ui, &mut app, "link");
+        window_drag(&mut ui, &mut app, &input, ('m', "link"), &mark);
+        cell_of(&mut ui, &mut app, "Move files to link");
+    }
+
+    #[test]
+    fn a_drag_out_and_back_is_one_drag_and_esc_calls_it_off_wherever_it_is() {
+        let (mut ui, mut app, home, _, input) = dropping("app-window-esc");
+        let count = |app_home: &Path| (files_in(app_home), files_in(&app_home.join("box")));
+        let before = count(&home);
+        let say = |ui: &mut Ui<Files>, app: &mut Files, said: &[u8]| {
+            input.input(said);
+            ui.turn(app);
+        };
+        let over = |x: usize, y: usize| {
+            format!("\x1b]72;t=m:x={x}:y={y}:o=1;{}\x1b\\", marked("files.9-9"))
+        };
+        for esc_at in ["away", "over", "home"] {
+            let (x, y) = cell_of(&mut ui, &mut app, "note");
+            let (bx, by) = cell_of(&mut ui, &mut app, "box");
+            say(&mut ui, &mut app, format!("\x1b[<0;{};{}M", x + 1, y + 1).as_bytes());
+            say(&mut ui, &mut app, format!("\x1b[<32;{};{}M", bx + 1, by + 1).as_bytes());
+            say(&mut ui, &mut app, b"\x1b]72;t=o:x=2:y=1:X=20:Y=20\x1b\\");
+            say(&mut ui, &mut app, b"\x1b]72;t=E;OK\x1b\\");
+            say(&mut ui, &mut app, b"\x1b]72;t=e:x=2:o=1\x1b\\");
+            // out and in three times
+            for _ in 0..3 {
+                say(&mut ui, &mut app, over(bx, by).as_bytes());
+                say(&mut ui, &mut app, b"\x1b]72;t=m:x=-1:y=-1\x1b\\");
+            }
+            if esc_at == "home" {
+                say(&mut ui, &mut app, over(bx, by).as_bytes());
+            }
+            // another files window says that it would move them
+            if esc_at == "over" {
+                say(&mut ui, &mut app, b"\x1b]72;t=e:x=1:y=2\x1b\\");
+            }
+            input.take_output();
+            say(&mut ui, &mut app, b"\x1b[27u");
+            frames(&mut ui, &mut app);
+            let said = String::from_utf8_lossy(&input.take_output()).into_owned();
+            assert!(said.contains("t=E:y=-1"), "{esc_at}: {said:?}");
+            say(&mut ui, &mut app, b"\x1b]72;t=e:x=4:y=1\x1b\\");
+            frames(&mut ui, &mut app);
+            assert!(ui.drag().is_none() && app.jobs.is_empty(), "{esc_at}");
+            assert_eq!(count(&home), before, "{esc_at}");
+        }
     }
 
     #[test]
