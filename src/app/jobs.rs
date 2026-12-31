@@ -378,7 +378,7 @@ impl Files {
             }
             return;
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         if paths.is_empty() {
             return;
         }
@@ -386,7 +386,8 @@ impl Files {
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
-        ui.toast(format!("{} {what}: paste with Ctrl+V", if cut { "Cut" } else { "Copied" }));
+        let done = if cut { "Cut" } else { "Copied" };
+        ui.toast(format!("{done} {what}{}", self.paste_with(ui)));
         self.held = paths.into_iter().collect();
         self.held_inside = None;
         self.cut = cut;
@@ -426,7 +427,7 @@ impl Files {
         if self.tab().shelf.is_some() {
             return self.shelf_delete(ui);
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         self.trash_these(ui, paths, self.settings.ask_trash);
     }
 
@@ -465,7 +466,7 @@ impl Files {
         if self.tab().shelf.is_some() {
             return self.shelf_delete(ui);
         }
-        let paths = self.listing().targets();
+        let paths = self.listing().targets_whole();
         self.ask_delete(ui, paths, Vec::new());
     }
 

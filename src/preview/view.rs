@@ -10,6 +10,7 @@ use std::time::{Duration, SystemTime};
 use qxtui::anim::AnimId;
 use qxtui::color::Color;
 use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::keymap::Keymap;
 use qxtui::core::theme::ThemeRole;
 use qxtui::core::{App, Cancel, Cx, Flags, Graphics, Picture, View, Widget, WidgetId};
 use qxtui::render::{TextStyle, width};
@@ -119,6 +120,12 @@ struct Ahead {
     limit: AnimId,
 }
 
+/// The places of an app's [`Keymap`] for the keys here: of any file, of pictures and of what
+/// plays, of documents and books.
+pub const IN_VIEW: u32 = 1 << 8;
+pub const IN_MEDIA: u32 = 1 << 9;
+pub const IN_PAPER: u32 = 1 << 10;
+
 /// Shows one file, whatever it is. The app names the file; everything else happens in here.
 pub struct Preview {
     /// Whether the first row says the file's name and what it is.
@@ -140,6 +147,9 @@ pub struct Preview {
     pub whole: bool,
     /// Whether there are other files to go to.
     pub many: bool,
+    /// The app's keys, where the user may change those here: the commands of [`IN_VIEW`] and
+    /// its like stand for them by their usual keys.
+    pub keys: Option<Arc<Keymap>>,
     types: Types,
     thumbs: Thumbs,
     players: &'static [Player],
@@ -294,6 +304,7 @@ impl Preview {
             viewer: false,
             whole: false,
             many: false,
+            keys: None,
             types,
             thumbs,
             players: PLAYERS,
@@ -1267,6 +1278,17 @@ struct Areas {
     foot: Option<i32>,
 }
 
+impl Preview {
+    /// The key as the code here knows it, whichever the user presses for it.
+    fn meant(&self, key: &KeyEvent) -> KeyEvent {
+        let Some(keys) = &self.keys else { return *key };
+        let media = matches!(self.content, Content::Media(_));
+        let paper = self.reading.is_some();
+        let place = IN_VIEW | if media { IN_MEDIA } else { 0 } | if paper { IN_PAPER } else { 0 };
+        keys.translate(place, key)
+    }
+}
+
 impl<A: App> Widget<A> for Preview
 where
     A::Msg: Send,
@@ -1309,9 +1331,11 @@ where
 
     fn key(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, key: &KeyEvent) -> bool {
         self.wake(cx);
+        // what is typed into the search stays as it is
         if self.find.is_some() && self.find_key(cx, key) {
             return true;
         }
+        let key = &self.meant(key);
         if self.reading_key(cx, key) {
             return true;
         }

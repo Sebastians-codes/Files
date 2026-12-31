@@ -13,6 +13,7 @@ use qxtui::Point;
 use qxtui::core::{ContextMenu, MenuItem, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
+use super::commands::Do;
 use super::inside;
 use super::jobs::shown;
 use super::sidebar::Role;
@@ -77,6 +78,7 @@ pub enum Act {
     Loaded(u64, Loaded),
     Open(PathBuf),
     OpenTab(PathBuf),
+    OpenWindow(PathBuf),
     PutBack,
     AskEmpty,
     Purge(qxtui::core::Id<Modal<Files>>, Vec<Trashed>),
@@ -109,6 +111,15 @@ fn act(act: Act) -> Msg {
 
 fn item(label: &str, msg: Act) -> MenuItem<Msg> {
     MenuItem::new(label, act(msg))
+}
+
+/// The ways to open the folder at `path`, for a menu.
+pub(super) fn open_here(path: &Path) -> Vec<MenuItem<Msg>> {
+    vec![
+        item("Open", Act::Open(path.to_owned())),
+        item("Open in new tab", Act::OpenTab(path.to_owned())),
+        item("Open in new window", Act::OpenWindow(path.to_owned())),
+    ]
 }
 
 fn hit(path: PathBuf, said: String) -> Option<Hit> {
@@ -365,36 +376,37 @@ impl Files {
     /// The menu of a row on a shelf, or of the blank beside them.
     pub(super) fn shelf_menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
         let Some(shelf) = &self.tab().shelf else { return };
-        let hinted = |label: &str, key: &str, msg: Msg| {
+        let hint = self.key_hints(ui);
+        let hinted = |label: &str, what: Option<Do>, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
-            item.hint = (!key.is_empty()).then(|| key.to_owned());
+            item.hint = what.and_then(&hint);
             item
         };
         let mut items = Vec::new();
         match (shelf.kind, on_row) {
             (ShelfKind::Trash, true) => items.extend([
                 item("Put back", Act::PutBack),
-                hinted("Open", "Enter", Msg::Enter),
+                hinted("Open", Some(Do::Open), Msg::Enter),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Delete for good", "Del", Msg::Trash),
-                hinted("Properties…", "I", Msg::AskProperties(None)),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Delete for good", Some(Do::Trash), Msg::Trash),
+                hinted("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
             ]),
             (ShelfKind::Recent, true) => items.extend([
-                hinted("Open", "Enter", Msg::Enter),
-                hinted("Open with…", "", Msg::OpenWith(false)),
-                hinted("Open its folder", "L", Msg::Reveal),
+                hinted("Open", Some(Do::Open), Msg::Enter),
+                hinted("Open with…", None, Msg::OpenWith(false)),
+                hinted("Open its folder", Some(Do::Reveal), Msg::Reveal),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Copy path", "yp", Msg::CopyPath),
-                hinted("Remove from this list", "Del", Msg::Trash),
-                hinted("Properties…", "I", Msg::AskProperties(None)),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Copy path", Some(Do::CopyPath), Msg::CopyPath),
+                hinted("Remove from this list", Some(Do::Trash), Msg::Trash),
+                hinted("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
             ]),
             (ShelfKind::Archive, true) => items.extend([
-                hinted("Open", "Enter", Msg::Enter),
+                hinted("Open", Some(Do::Open), Msg::Enter),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Copy path", "yp", Msg::CopyPath),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Copy path", Some(Do::CopyPath), Msg::CopyPath),
             ]),
             (ShelfKind::Archive, false) => {}
             (ShelfKind::Trash, false) => {
@@ -409,9 +421,12 @@ impl Files {
             }
         }
         if !on_row {
+            let shown = self.tab().folder.path().to_owned();
             items.extend([
-                hinted("Back", "b", Msg::Back),
-                hinted("Settings…", ",", Msg::OpenSettings),
+                hinted("New window", Some(Do::NewWindow), Msg::NewWindow(vec![shown])),
+                hinted("Back", Some(Do::Back), Msg::Back),
+                hinted("Commands…", Some(Do::Commands), Msg::Commands(false)),
+                hinted("Settings…", Some(Do::Settings), Msg::OpenSettings),
             ]);
         }
         ui.open(ContextMenu::new(items, at));
@@ -419,12 +434,7 @@ impl Files {
 
     /// What a right click on a place offers.
     pub(super) fn place_menu(&self, path: &Path, role: &Role) -> Vec<MenuItem<Msg>> {
-        let open = || {
-            vec![
-                item("Open", Act::Open(path.to_owned())),
-                item("Open in new tab", Act::OpenTab(path.to_owned())),
-            ]
-        };
+        let open = || open_here(path);
         let mut items = Vec::new();
         match role {
             Role::Folder => items = open(),
@@ -490,6 +500,7 @@ impl Files {
             Act::Loaded(serial, loaded) => self.loaded(ui, serial, loaded),
             Act::Open(path) => self.open(ui, path),
             Act::OpenTab(path) => self.new_tab(ui, path),
+            Act::OpenWindow(path) => self.new_windows(ui, vec![path]),
             Act::PutBack => {
                 let items = self.chosen_trash();
                 if !items.is_empty() {

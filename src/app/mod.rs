@@ -6,6 +6,7 @@ mod before;
 #[cfg(test)]
 mod blinks;
 mod carry;
+mod commands;
 mod disk;
 mod drop;
 #[cfg(test)]
@@ -41,6 +42,7 @@ mod taken;
 mod thumbs;
 mod tree;
 mod views;
+mod windows;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
@@ -53,6 +55,7 @@ use std::time::{Duration, SystemTime};
 use qxtui::Color;
 use qxtui::anim::{Easing, Transition};
 use qxtui::core::canvas::Sign;
+use qxtui::core::keymap::{Chord, Keymap};
 use qxtui::core::theme::Theme;
 use qxtui::core::{App, ContextMenu, Id, MenuItem, Picture, Sender, Styled, Ui};
 use qxtui::terminal::pictures::{Format, Still};
@@ -69,6 +72,7 @@ use crate::read::{Category, Entry, Folder, Look, Shown, Sort, State, Unfolded, W
 use crate::settings::{self, FolderView, Folders, Settings, Tabs, View as ViewKind};
 use crate::usage::{UsageEvent, UsageView};
 use before::Before;
+use commands::Do;
 use jobs::Job;
 use model::Listing;
 use pathbar::PathBar;
@@ -208,6 +212,8 @@ pub enum Msg {
     Walked(Shown),
     Enter,
     OpenInTab,
+    NewWindow(Vec<PathBuf>),
+    NewWindows(Id<Modal<Files>>, Vec<PathBuf>),
     Back,
     Cut,
     Copy,
@@ -285,6 +291,14 @@ pub enum Msg {
     Late,
     Say(String),
     OpenSettings,
+    /// The list of commands, or with `true` of the keys to change.
+    Commands(bool),
+    /// A line of that list.
+    CommandPicked(usize),
+    /// Ctrl and a letter on a line of it.
+    CommandKey(char, usize),
+    /// A button of the window that waits for a new key.
+    KeyChip(usize),
     /// Shows the column in the list, or no longer.
     Column(Column),
     /// The choice of what to group by, opened here.
@@ -350,6 +364,9 @@ pub struct Env {
     pub settings: PathBuf,
     /// Where the session keeps what runs, network folders among it: `$XDG_RUNTIME_DIR`.
     pub runtime: PathBuf,
+    /// This program, for another window of it. Read at the start: once an update has replaced
+    /// the file, Linux names the running one "(deleted)".
+    pub program: PathBuf,
 }
 
 impl Env {
@@ -392,7 +409,11 @@ pub struct Files {
     /// The tabs as last written down.
     kept_tabs: Tabs,
     /// The first `g` of `gg`, the first `y` of `yy` and so on.
-    pending: Option<char>,
+    pending: Option<Chord>,
+    /// The commands with their keys.
+    keymap: Arc<Keymap>,
+    command_list: Option<commands::List>,
+    capture: Option<commands::Capture>,
     jobs: Vec<Job>,
     last_job: u64,
     history: ops::History,
@@ -1051,17 +1072,18 @@ impl Files {
 
     /// The views of the folder in use.
     fn view_menu(&mut self, ui: &mut Ui<Self>, at: Point) {
+        let hint = self.key_hints(ui);
         let views = [
-            (ViewKind::Details, "Details", "Ctrl+1"),
-            (ViewKind::Compact, "Compact", ""),
-            (ViewKind::Grid, "Grid", "Ctrl+2"),
-            (ViewKind::Columns, "Columns", ""),
-            (ViewKind::Gallery, "Gallery", ""),
-            (ViewKind::Tree, "Tree", ""),
+            (ViewKind::Details, "Details", Do::ListView),
+            (ViewKind::Compact, "Compact", Do::CompactView),
+            (ViewKind::Grid, "Grid", Do::GridView),
+            (ViewKind::Columns, "Columns", Do::ColumnsView),
+            (ViewKind::Gallery, "Gallery", Do::GalleryView),
+            (ViewKind::Tree, "Tree", Do::TreeView),
         ];
-        let items = views.map(|(view, said, key)| {
+        let items = views.map(|(view, said, what)| {
             let mut item = MenuItem::new(said, Msg::ShowAs(view));
-            item.hint = (!key.is_empty()).then(|| key.to_owned());
+            item.hint = hint(what);
             if self.tab().view.view == view {
                 item.label = format!("✓ {said}");
             }
@@ -1085,92 +1107,108 @@ impl Files {
     }
 
     fn menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool, program: Option<open::Program>) {
-        let item = |label: &str, key: &str, msg: Msg| {
-            let mut item = MenuItem::new(label, msg);
-            item.hint = (!key.is_empty()).then(|| key.to_owned());
-            item
-        };
-        let paste = {
-            let mut item = item("Paste", "Ctrl+V", Msg::Paste);
-            item.enabled = !self.held.is_empty();
-            item
-        };
         if self.tab().shelf.is_some() {
             return self.shelf_menu(ui, at, on_row);
         }
+        let hint = self.key_hints(ui);
+        let item = |label: &str, what: Option<Do>, msg: Msg| {
+            let mut item = MenuItem::new(label, msg);
+            item.hint = what.and_then(&hint);
+            item
+        };
+        let paste = {
+            let mut item = item("Paste", Some(Do::Paste), Msg::Paste);
+            item.enabled = !self.held.is_empty();
+            item
+        };
         let items = match on_row {
             true => {
                 let mut items = vec![
-                    item("Open", "Enter", Msg::Enter),
-                    item("Open with…", "", Msg::OpenWith(false)),
-                    item("Always open with…", "", Msg::OpenWith(true)),
-                    item("Open in new tab", "", Msg::OpenInTab),
+                    item("Open", Some(Do::Open), Msg::Enter),
+                    item("Open with…", None, Msg::OpenWith(false)),
+                    item("Always open with…", None, Msg::OpenWith(true)),
+                    item("Open in new tab", None, Msg::OpenInTab),
+                    {
+                        // each row gets a window, also one that lies in another of them
+                        let folders = self.listing().targets_are_folders();
+                        let targets = if folders { self.listing().targets() } else { Vec::new() };
+                        let msg = Msg::NewWindow(targets);
+                        let mut window = item("Open in new window", None, msg);
+                        window.enabled = folders;
+                        window
+                    },
                     MenuItem::separator(),
-                    item("Cut", "Ctrl+X", Msg::Cut),
-                    item("Copy", "Ctrl+C", Msg::Copy),
+                    item("Cut", Some(Do::Cut), Msg::Cut),
+                    item("Copy", Some(Do::Copy), Msg::Copy),
                     paste,
-                    item("Copy path", "yp", Msg::CopyPath),
+                    item("Copy path", Some(Do::CopyPath), Msg::CopyPath),
                     MenuItem::separator(),
-                    item("Rename", "F2", Msg::Rename),
-                    item("Compress…", "", Msg::AskCompress),
-                    item("Permissions…", "", Msg::Permissions),
-                    item("Properties…", "I", Msg::AskProperties(None)),
-                    item("Move to trash", "Del", Msg::Trash),
-                    item("Delete for good", "Shift+Del", Msg::DeleteAsk),
+                    item("Rename", Some(Do::Rename), Msg::Rename),
+                    item("Compress…", None, Msg::AskCompress),
+                    item("Permissions…", None, Msg::Permissions),
+                    item("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
+                    item("Move to trash", Some(Do::Trash), Msg::Trash),
+                    item("Delete for good", Some(Do::Delete), Msg::DeleteAsk),
                 ];
                 if let Some((path, true)) = self.here() {
-                    items.insert(4, item("Open beside", "", Msg::Beside(path.clone())));
-                    items.insert(5, item("Disk use", "", Msg::ShowUsage(path.clone())));
+                    items.insert(5, item("Open beside", None, Msg::Beside(path.clone())));
+                    items.insert(6, item("Disk use", None, Msg::ShowUsage(path.clone())));
                     let mark = Msg::Side(places::Act::Mark(path));
-                    items.insert(6, item("Add to the sidebar", "", mark));
+                    items.insert(7, item("Add to the sidebar", None, mark));
                 }
                 if self.tab().other.is_some() {
                     let at = items.iter().position(|item| item.label == "Rename").unwrap_or(0);
                     for (said, key, msg) in halves::to_other_items().into_iter().rev() {
-                        items.insert(at, item(said, key, msg));
+                        items.insert(at, item(said, Some(key), msg));
                     }
                 }
                 if self.tab().find.is_some() {
-                    items.insert(1, item("Open its folder", "L", Msg::Reveal));
+                    items.insert(1, item("Open its folder", Some(Do::Reveal), Msg::Reveal));
                     items.retain(|item| item.label != "Paste");
                 }
                 if !self.archives().is_empty() {
-                    items.insert(1, item("Unpack here", "", Msg::Extract));
+                    items.insert(1, item("Unpack here", None, Msg::Extract));
                 }
                 if let Some(program) = program {
                     let label = format!("Open in {}", program.name);
-                    items.insert(1, item(&label, "", Msg::OpenIn(program)));
+                    items.insert(1, item(&label, None, Msg::OpenIn(program)));
                 }
                 items
             }
             false => vec![
-                item("New folder", "A", Msg::NewFolder),
-                item("New file", "a", Msg::NewFile),
+                item("New folder", Some(Do::NewFolder), Msg::NewFolder),
+                item("New file", Some(Do::NewFile), Msg::NewFile),
                 paste,
                 MenuItem::separator(),
-                item("Search below…", "s", Msg::Search),
-                item("View…", "w", Msg::ViewMenu(at)),
-                item("Group by…", "", Msg::GroupMenu(at)),
+                item(
+                    "New window",
+                    Some(Do::NewWindow),
+                    Msg::NewWindow(vec![self.tab().folder.path().to_owned()]),
+                ),
+                item("Search below…", Some(Do::Search), Msg::Search),
+                item("View…", Some(Do::Views), Msg::ViewMenu(at)),
+                item("Group by…", None, Msg::GroupMenu(at)),
                 {
-                    let mut two = item("Two folders side by side", "F3", Msg::Two);
+                    let mut two = item("Two folders side by side", Some(Do::TwoFolders), Msg::Two);
                     if self.tab().other.is_some() {
                         two.label = "✓ Two folders side by side".to_owned();
                     }
                     two
                 },
-                item("Disk use", "", Msg::ShowUsage(self.tab().folder.path().to_owned())),
+                item("Disk use", None, Msg::ShowUsage(self.tab().folder.path().to_owned())),
                 item(
                     "Properties…",
-                    "",
+                    None,
                     Msg::AskProperties(Some(self.tab().folder.path().to_owned())),
                 ),
                 item(
                     "Add this folder to the sidebar",
-                    "Ctrl+D",
+                    Some(Do::MarkFolder),
                     Msg::Side(places::Act::Mark(self.tab().folder.path().to_owned())),
                 ),
-                item("Back", "b", Msg::Back),
-                item("Settings…", ",", Msg::OpenSettings),
+                item("Back", Some(Do::Back), Msg::Back),
+                item("Commands…", Some(Do::Commands), Msg::Commands(false)),
+                item("Settings…", Some(Do::Settings), Msg::OpenSettings),
             ],
         };
         ui.open(ContextMenu::new(items, at));
@@ -1473,10 +1511,9 @@ impl Files {
 
     /// The keys of QxFiles, with the arrows and the usual chords beside them.
     fn key(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
-        let ch = if key.key == Key::Char { key.ch } else { '\0' };
-        let pending = self.pending.take();
         // the arrow down leaves the words for what they found
         if key.key == Key::Down && ui.focused() == Some(self.bar.field.raw()) {
+            self.pending = None;
             ui.focus(self.pane());
             let at = self.listing().cursor;
             if at < self.listing().len() {
@@ -1484,155 +1521,7 @@ impl Files {
             }
             return true;
         }
-        let page = 20;
-        let grid = self.is_grid();
-        let aside =
-            matches!(self.tab().view.view, ViewKind::Grid | ViewKind::Gallery | ViewKind::Compact);
-        let tree = self.tab().is_tree() && self.tab().find.is_none();
-        if key.key == Key::F3 {
-            self.toggle_two(ui);
-            return true;
-        }
-        if self.tab().usage.is_some() {
-            return self.disk_key(ui, key);
-        }
-        if key.is_ctrl('d') && self.tab().shelf.is_none() {
-            let folder = self.tab().folder.path().to_owned();
-            self.mark(ui, &folder);
-            return true;
-        }
-        if key.ctrl && matches!(ch, '1' | '2') {
-            self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
-        } else if key.key == Key::Space && self.settings.space == settings::Space::Mark {
-            self.moving().mark();
-        } else if key.key == Key::Space {
-            if let Some((path, folder)) = self.here() {
-                if !self.in_archive() {
-                    self.view_file(ui, path);
-                } else if !folder {
-                    self.open_member(ui, path, false);
-                }
-            }
-        } else if key.is_ctrl('t') {
-            let path = self.tab().folder.path().to_owned();
-            self.new_tab(ui, path);
-        } else if key.is_ctrl('w') {
-            self.close_tab(ui, self.current);
-        } else if key.is_ctrl('a') {
-            self.listing_mut().pick_all();
-        } else if key.is_ctrl('c') {
-            self.hold(ui, false);
-        } else if key.is_ctrl('x') {
-            self.hold(ui, true);
-        } else if key.is_ctrl('v') {
-            self.paste(ui);
-        } else if key.is_ctrl('z') {
-            self.undo(ui, false);
-        } else if key.is_ctrl('y') {
-            self.undo(ui, true);
-        } else if key.is_ctrl('h') {
-            self.toggle_hidden(ui);
-        } else if key.is_ctrl('l') {
-            self.ask_path(ui);
-        } else if key.is_ctrl('f') {
-            self.ask_filter(ui);
-        } else if key.ctrl && key.shift && matches!(ch, 'n' | 'N') {
-            self.make(ui, true);
-        } else if key.is_ctrl('d') || key.key == Key::PageDown {
-            self.moving().step(page, key.shift);
-        } else if key.is_ctrl('u') || key.key == Key::PageUp {
-            self.moving().step(-page, key.shift);
-        } else if key.alt && key.key == Key::Left {
-            self.back(ui);
-        } else if key.alt && key.key == Key::Right {
-            self.forward(ui);
-        } else if key.alt && key.key == Key::Up {
-            self.up(ui);
-        } else {
-            match key.key {
-                Key::Up => self.step_line(false, key.shift),
-                Key::Down => self.step_line(true, key.shift),
-                Key::Left if aside => self.step_aside(false, key.shift),
-                Key::Right if aside => self.step_aside(true, key.shift),
-                Key::Left if tree => self.step_through(false, key.shift),
-                Key::Right if tree => self.step_through(true, key.shift),
-                Key::Home => self.moving().step(isize::MIN, key.shift),
-                Key::End => self.moving().step(isize::MAX, key.shift),
-                Key::Backspace if self.settings.backspace == settings::Backspace::Back => {
-                    self.back(ui);
-                }
-                Key::Left | Key::Backspace => self.up(ui),
-                Key::Enter if key.alt => self.open_properties(ui, None),
-                Key::Enter if self.settings.enter == settings::Enter::Rename => self.rename(ui),
-                Key::Right | Key::Enter => self.enter(ui),
-                Key::Delete if key.shift => self.delete(ui),
-                Key::Delete => self.trash(ui),
-                Key::F2 => self.rename(ui),
-                Key::F5 => self.read_again(ui),
-                Key::Escape => self.escape(ui),
-                Key::Tab => self.turn_tab(ui, 1),
-                Key::BackTab => self.turn_tab(ui, self.tabs.len() - 1),
-                Key::Char if !key.ctrl && !key.alt => match ch {
-                    'j' => self.step_line(true, false),
-                    'k' => self.step_line(false, false),
-                    'v' => self.toggle_grid(),
-                    // plain keys: Ctrl with them is the terminal's own size
-                    '+' | '=' if grid => self.resize_grid(1),
-                    '-' if grid => self.resize_grid(-1),
-                    'i' => self.toggle_side(ui),
-                    // Alt+Enter does this too, but hyq keeps that one for itself
-                    'I' => self.open_properties(ui, None),
-                    'g' if pending == Some('g') => self.moving().step(isize::MIN, false),
-                    'y' if pending == Some('y') => self.hold(ui, false),
-                    'd' if pending == Some('d') => self.hold(ui, true),
-                    'p' if pending == Some('y') => self.copy_path(ui),
-                    'p' if pending == Some('p') => self.paste(ui),
-                    'w' if pending == Some('c') => self.rename(ui),
-                    // Ctrl with the higher digits is Escape and the like to a terminal
-                    'w' => {
-                        let pane = ui.rect(self.panes.folder[usize::from(self.sides().right)]);
-                        self.view_menu(ui, Point::new(pane.x + 2, pane.y + 1));
-                    }
-                    'g' | 'y' | 'd' | 'p' | 'c' => self.pending = Some(ch),
-                    'G' => self.moving().step(isize::MAX, false),
-                    'h' | '-' => self.up(ui),
-                    'l' | 'o' | 'O' => self.enter(ui),
-                    'm' => self.moving().mark(),
-                    'V' => self.listing_mut().toggle_visual(),
-                    'r' => self.rename(ui),
-                    'a' => self.make(ui, false),
-                    // Ctrl+Shift+N is some terminals' own
-                    'A' => self.make(ui, true),
-                    'D' => self.trash(ui),
-                    'X' => self.delete(ui),
-                    'u' => self.undo(ui, false),
-                    'R' => self.read_again(ui),
-                    '.' => self.toggle_hidden(ui),
-                    '>' => self.resize_preview(ui, 2),
-                    '<' => self.resize_preview(ui, -2),
-                    '/' | 'f' => self.ask_filter(ui),
-                    's' => self.open_find(ui, Within::Names),
-                    'S' => self.open_find(ui, Within::Contents),
-                    'L' => self.reveal_in_folder(ui),
-                    't' => self.terminal_here(ui),
-                    ',' => self.open_settings(ui),
-                    'b' => self.back(ui),
-                    // Alt and the arrows are hyq's own
-                    'B' => self.forward(ui),
-                    '~' => {
-                        let home = self.home().to_owned();
-                        self.open(ui, home);
-                    }
-                    'q' => self.quit(ui),
-                    'C' => self.send_across(ui, false),
-                    'M' => self.send_across(ui, true),
-                    ':' => self.ask_path(ui),
-                    _ => return false,
-                },
-                _ => return false,
-            }
-        }
-        true
+        self.command_key(ui, key)
     }
 
     fn turn_tab(&mut self, ui: &mut Ui<Self>, by: usize) {
@@ -1703,6 +1592,11 @@ impl App for Files {
                 if let Some((path, true)) = self.here() {
                     self.open_folder(ui, path, true);
                 }
+            }
+            Msg::NewWindow(folders) => self.new_windows(ui, folders),
+            Msg::NewWindows(asked, folders) => {
+                ui.close(asked);
+                self.start_windows(ui, &folders);
             }
             Msg::Back => self.back(ui),
             Msg::Cut => self.hold(ui, true),
@@ -1779,6 +1673,10 @@ impl App for Files {
             Msg::Went(path, found) => self.went(ui, path, found),
             Msg::Say(said) => ui.toast(said),
             Msg::OpenSettings => self.open_settings(ui),
+            Msg::Commands(changing) => self.open_commands(ui, changing),
+            Msg::CommandPicked(item) => self.command_picked(ui, item),
+            Msg::CommandKey(ch, row) => self.command_list_key(ui, ch, row),
+            Msg::KeyChip(chip) => self.key_chip(ui, chip),
             Msg::GroupMenu(at) => self.group_menu(ui, at),
             Msg::ViewMenu(at) => self.view_menu(ui, at),
             Msg::ShowAs(view) => self.set_view(view),
@@ -1900,6 +1798,9 @@ impl App for Files {
     }
 
     fn key_preview(&mut self, ui: &mut Ui<Self>, key: &KeyEvent) -> bool {
+        if self.capture_key(ui, key) {
+            return true;
+        }
         // a held Escape would run through the whole history; and the modifier keys, which come
         // with the asking for repeats, mean nothing alone
         if matches!(key.key, Key::Shift | Key::Ctrl | Key::Alt)
@@ -2234,6 +2135,9 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         asked: false,
         kept_tabs,
         pending: None,
+        keymap: Arc::default(),
+        command_list: None,
+        capture: None,
         jobs: Vec::new(),
         last_job: 0,
         history: ops::History::default(),
@@ -2280,6 +2184,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
     files.focus_folder(ui);
     files.titles(ui);
     files.status(ui);
+    files.read_keys(ui);
     let (desktop, ops, sender) = (files.env.desktop.clone(), files.env.ops.clone(), ui.sender());
     std::thread::spawn(move || {
         let marks = bookmarks::load(&desktop).unwrap_or_default();
@@ -2356,6 +2261,13 @@ fn keep(config: &Path, before: &Kept, now: &Kept) -> io::Result<()> {
             (option.set)(&mut settings, &new);
         }
     }
+    let (new, old) = (&now.0.bound, &before.0.bound);
+    for name in old.keys().filter(|name| !new.contains_key(*name)) {
+        settings.bound.remove(name);
+    }
+    for (name, keys) in new.iter().filter(|(name, keys)| old.get(*name) != Some(*keys)) {
+        settings.bound.insert(name.clone(), keys.clone());
+    }
     settings.save(config)?;
     let mut folders = Folders::load(config);
     folders.take(&before.1, &now.1);
@@ -2389,7 +2301,8 @@ pub fn run(start: Start) -> io::Result<()> {
         .map_or_else(|| desktop.home.join(".cache"), PathBuf::from);
     let settings = desktop.config_home.join("files");
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(PathBuf::new, PathBuf::from);
-    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings, runtime };
+    let program = std::env::current_exe()?;
+    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings, runtime, program };
     let begin = match start.folder {
         Some(folder) => Begin::Asked(folder),
         None => start::begin(&env, std::env::current_dir().ok()),
@@ -2452,6 +2365,7 @@ pub(super) mod tests {
             cache: at.join("cache"),
             settings: at.join("config/files"),
             runtime: at.join("run"),
+            program: at.join("files"),
         }
     }
 
@@ -4185,7 +4099,7 @@ pub(super) mod tests {
         (0..30).map(|y| ui.screen().row_text(y) + "\n").collect()
     }
 
-    fn right_click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
+    pub(super) fn right_click(ui: &mut Ui<Files>, app: &mut Files, x: i32, y: i32) {
         for kind in [MouseKind::Press, MouseKind::Release] {
             let (px, py, button, shift, ctrl, alt) = (-1, -1, 2, false, false, false);
             let event = MouseEvent { x, y, button, kind, px, py, shift, ctrl, alt };

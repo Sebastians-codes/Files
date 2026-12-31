@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "qxtui"
 version = "0.1.0"
-source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#24154a2faf1f4e3916275cdf1285c41620742bcf"
+source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#53bca76a910bf9d074a448b2c0427b3437bcbabf"
 dependencies = [
  "libc",
  "rustix",

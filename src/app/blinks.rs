@@ -96,6 +96,7 @@ impl Film {
             cache: at.join("cache"),
             settings: at.join("config/files"),
             runtime: at.join("run"),
+            program: at.join("files"),
         };
         let mut ui = Ui::new(SCREEN.w, SCREEN.h);
         let app = build(&mut ui, env, home.clone());

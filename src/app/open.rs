@@ -4,6 +4,7 @@
 use std::cell::Cell;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::mpsc;
 use std::time::Duration;
 use std::time::SystemTime;
@@ -213,6 +214,7 @@ impl Files {
             preview.set_volume(volume, heard);
             side.clear(cx);
         });
+        preview.keys = Some(Arc::clone(&self.keymap));
         let hands_on = way.paths.get(way.at).filter(|_| way.hands_on).cloned();
         let mut viewer = Viewer::new(preview, way.paths, way.at);
         viewer.has_strip = way.has_strip;

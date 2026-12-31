@@ -5,7 +5,7 @@ use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use qxtui::render::width;
@@ -159,27 +159,60 @@ impl Listing {
         lone.map(|entry| (0, entry)).into_iter().chain(picked)
     }
 
-    /// The bytes of the files among [`Listing::targets`].
+    /// Of the rows an action takes, those that one takes which moves, copies or removes them whole:
+    /// what a search found in a folder that is taken itself goes along with it.
+    fn taken_whole(&self) -> impl Iterator<Item = (usize, Entry<'_>)> {
+        let found = |entry: &Entry<'_>| {
+            let shown = self.shown.as_ref()?;
+            let path = &*shown.hit(entry)?.path;
+            // a search follows no link below its folder; whether there is one on the way to a
+            // file of another list, such as the recent ones, is not known
+            path.starts_with(shown.path()).then_some(path)
+        };
+        let folders = self.taken().filter(|(_, entry)| entry.is_folder() && !entry.link);
+        let folders: HashSet<&Path> = folders.filter_map(|(_, entry)| found(&entry)).collect();
+        self.taken().filter(move |(_, entry)| {
+            let mut above = found(entry).into_iter().flat_map(|path| path.ancestors().skip(1));
+            !above.any(|folder| folders.contains(folder))
+        })
+    }
+
+    /// The bytes of the files among [`Listing::targets_whole`].
     pub fn taken_bytes(&self) -> u64 {
-        let files = self.taken().filter(|(_, entry)| !entry.is_folder());
+        let files = self.taken_whole().filter(|(_, entry)| !entry.is_folder());
         files.filter_map(|(_, entry)| entry.facts.map(|facts| facts.size)).sum()
     }
 
-    /// Whether there is a folder among [`Listing::targets`].
+    /// Whether there is a folder among [`Listing::targets_whole`].
     pub fn targets_hold_folder(&self) -> bool {
-        self.taken().any(|(_, entry)| entry.is_folder())
+        self.taken_whole().any(|(_, entry)| entry.is_folder())
     }
 
-    /// Whether an action would take folders and nothing else.
+    /// Whether [`Listing::targets_whole`] are folders and nothing else.
     pub fn targets_all_folders(&self) -> bool {
-        self.targets_hold_folder() && self.taken().all(|(_, entry)| entry.is_folder())
+        self.targets_hold_folder() && self.taken_whole().all(|(_, entry)| entry.is_folder())
+    }
+
+    /// Whether [`Listing::targets`] are folders and nothing else.
+    pub fn targets_are_folders(&self) -> bool {
+        let mut taken = self.taken().peekable();
+        taken.peek().is_some() && taken.all(|(_, entry)| entry.is_folder())
     }
 
     /// What an action takes, in the order shown, but first what is reached through a link: once
     /// that has gone there is no way to it.
     pub fn targets(&self) -> Vec<PathBuf> {
+        self.paths_of(self.taken().collect())
+    }
+
+    /// The same for an action that moves, copies or removes what it takes, folders with all that
+    /// is in them.
+    pub fn targets_whole(&self) -> Vec<PathBuf> {
+        self.paths_of(self.taken_whole().collect())
+    }
+
+    fn paths_of(&self, mut taken: Vec<(usize, Entry<'_>)>) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };
-        let mut taken: Vec<_> = self.taken().collect();
         taken.sort_by_key(|&(links, _)| Reverse(links));
         taken.iter().map(|(_, entry)| shown.path_of(entry)).collect()
     }
