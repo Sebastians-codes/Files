@@ -1,85 +1,47 @@
-use std::fmt::Write;
-
 use qxtui::core::theme::Theme;
 use qxtui::terminal::HeadlessTerminal;
 
 use super::*;
 use crate::preview::Edge;
 use crate::preview::tones::Tones;
+use crate::testing::pdf;
 
-/// A PDF of `pages`, each with its lines in a large type, and chapters with the pages they
-/// begin on.
-pub(super) fn pdf(pages: &[&[&str]], chapters: &[(&str, usize)], extra: &str) -> String {
-    let (first, marks) = (4, 4 + 2 * pages.len());
-    let kids: String = (0..pages.len()).map(|at| format!("{} 0 R ", first + 2 * at)).collect();
-    let mut objects = vec![
-        format!("<</Type/Catalog/Pages 2 0 R/Outlines {marks} 0 R>>"),
-        format!("<</Type/Pages/Kids[{kids}]/Count {}>>", pages.len()),
-        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_owned(),
-    ];
-    for (at, lines) in pages.iter().enumerate() {
-        let own = first + 2 * at + 1;
-        objects.push(format!(
-            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents {own} 0 R\
-             /Resources<</Font<</F 3 0 R>>>>>>"
-        ));
-        let mut text = "BT /F 24 Tf 30 TL 30 340 Td".to_owned();
-        for line in *lines {
-            write!(text, " ({line}) Tj T*").unwrap();
-        }
-        text.push_str(" ET");
-        objects.push(format!("<</Length {}>>stream\n{text}\nendstream", text.len()));
-    }
-    let count = chapters.len();
-    objects.push(format!("<</First {} 0 R/Last {} 0 R/Count {count}>>", marks + 1, marks + count));
-    for (at, (title, page)) in chapters.iter().enumerate() {
-        let next = if at + 1 < count { format!("/Next {} 0 R", marks + at + 2) } else { "".into() };
-        let page = first + 2 * page;
-        objects.push(format!("<</Title({title})/Parent {marks} 0 R/Dest[{page} 0 R/Fit]{next}>>"));
-    }
-    let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
-    for (at, object) in objects.iter().enumerate() {
-        writeln!(places, "{:010} 00000 n ", out.len()).unwrap();
-        writeln!(out, "{} 0 obj\n{object}\nendobj", at + 1).unwrap();
-    }
-    let (from, size) = (out.len(), objects.len() + 1);
-    write!(out, "xref\n0 {size}\n0000000000 65535 f \n{places}").unwrap();
-    write!(out, "trailer<</Size {size}/Root 1 0 R{extra}>>\nstartxref\n{from}\n%%EOF\n").unwrap();
-    out
-}
-
-const BOOK: &[&[&str]] =
+pub(super) const BOOK: &[&[&str]] =
     &[&["The first page"], &["Bees and", "beans here"], &["A bee"], &["Nothing"], &["The end"]];
-const CHAPTERS: &[(&str, usize)] = &[("Start", 0), ("On bees", 1), ("Last words", 4)];
+pub(super) const CHAPTERS: &[(&str, usize)] = &[("Start", 0), ("On bees", 1), ("Last words", 4)];
 
 impl Rig {
-    fn book(&self, name: &str) -> PathBuf {
+    pub(super) fn book(&self, name: &str) -> PathBuf {
         self.file(name, &pdf(BOOK, CHAPTERS, ""))
     }
 
     /// One in a terminal that keeps pictures.
     pub(super) fn with_pictures(name: &str) -> Self {
         let mut rig = Self::new(name);
-        let terminal = HeadlessTerminal::new(rig.ui.size()).unwrap();
-        rig.keeper = Some(Keeper::new(terminal.handle()));
-        rig.ui.connect(terminal).unwrap();
-        let begun = Instant::now();
-        while rig.ui.pictures_can().colors != Colors::Full || rig.ui.cell_pixels().w != 10 {
-            assert!(begun.elapsed() < Duration::from_secs(20), "it never said what it can");
-            thread::sleep(Duration::from_millis(2));
-            rig.frame();
-        }
+        rig.keep_pictures();
         rig
     }
 
-    fn pages(&self) -> &Pages {
+    pub(super) fn keep_pictures(&mut self) {
+        let terminal = HeadlessTerminal::new(self.ui.size()).unwrap();
+        self.keeper = Some(Keeper::new(terminal.handle()));
+        self.ui.connect(terminal).unwrap();
+        let begun = Instant::now();
+        while self.ui.pictures_can().colors != Colors::Full || self.ui.cell_pixels().w != 10 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "it never said what it can");
+            thread::sleep(Duration::from_millis(2));
+            self.frame();
+        }
+    }
+
+    pub(super) fn pages(&self) -> &Pages {
         match &self.widget().content {
             Content::Pages(pages) => pages,
             _ => panic!("no pages:\n{}", self.all()),
         }
     }
 
-    fn foot(&self) -> String {
+    pub(super) fn foot(&self) -> String {
         self.row(self.ui.size().h - 1)
     }
 }

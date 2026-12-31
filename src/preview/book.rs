@@ -1,11 +1,9 @@
 //! A book or a web page on the screen: text from top to bottom with its pictures, the list of
-//! contents beside it, links, search and selection, and the place it was left at.
+//! contents beside it, links, search and selection.
 
 use std::borrow::Cow;
 use std::collections::HashMap;
-use std::fs;
 use std::ops::Range;
-use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use qxtui::core::Picture;
@@ -30,8 +28,6 @@ use super::tones::Surface;
 const WIDEST: i32 = 80;
 /// The rows of the highest picture.
 const TALLEST: i32 = 32;
-/// Places remembered.
-const KEPT: usize = 200;
 
 /// A byte of a block's text.
 type Spot = (u32, u32);
@@ -69,59 +65,12 @@ pub struct Book {
     selection: Selection<Spot>,
     pressed: Option<Spot>,
     pictures: HashMap<Arc<str>, Shown>,
-    /// The file, and the list its place is kept in.
-    path: PathBuf,
-    shelf: PathBuf,
-}
-
-impl Drop for Book {
-    fn drop(&mut self) {
-        keep(&self.shelf, &self.path, self.place());
-    }
-}
-
-/// Where the file was left, as the list at `shelf` has it.
-pub fn kept(shelf: &Path, path: &Path) -> Option<Place> {
-    let said = fs::read_to_string(shelf).ok()?;
-    let path = path.to_str()?;
-    said.lines().find_map(|line| {
-        let (place, of) = line.split_once('\t')?;
-        let mut numbers = place.split(' ').map(str::parse::<u32>);
-        let mut next = || numbers.next()?.ok();
-        (of == path).then_some(Place { chapter: next()?, block: next()?, byte: next()? })
-    })
-}
-
-/// Writes where a file was left, the last one first; a list that can't be written is no loss.
-fn keep(shelf: &Path, path: &Path, place: Place) {
-    let Some(path) = path.to_str().filter(|path| !path.contains('\n')) else { return };
-    let said = fs::read_to_string(shelf).unwrap_or_default();
-    let others =
-        said.lines().filter(|line| line.split_once('\t').is_some_and(|(_, of)| of != path));
-    let mut new = String::new();
-    // one at the beginning needs no line
-    if place != Place::default() {
-        new = format!("{} {} {}\t{path}\n", place.chapter, place.block, place.byte);
-    } else if kept(shelf, Path::new(path)).is_none() {
-        return;
-    }
-    for line in others.take(KEPT - 1) {
-        new.push_str(line);
-        new.push('\n');
-    }
-    let fresh = shelf.with_extension("new");
-    if let Some(folder) = shelf.parent()
-        && fs::create_dir_all(folder).is_ok()
-        && fs::write(&fresh, new).is_ok()
-    {
-        _ = fs::rename(&fresh, shelf);
-    }
 }
 
 impl Book {
-    pub fn new(source: Arc<Source>, doc: Doc, path: &Path, shelf: PathBuf) -> Self {
+    /// `goal` is where to begin, if not at the beginning.
+    pub fn new(source: Arc<Source>, doc: Doc, goal: Option<Place>) -> Self {
         let contents = Contents::new(source.contents(&doc));
-        let goal = kept(&shelf, path);
         Self {
             source,
             doc,
@@ -139,8 +88,6 @@ impl Book {
             selection: Selection::default(),
             pressed: None,
             pictures: HashMap::new(),
-            path: path.to_owned(),
-            shelf,
         }
     }
 

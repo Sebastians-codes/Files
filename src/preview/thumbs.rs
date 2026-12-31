@@ -18,6 +18,7 @@ use qxtui::core::Cancel;
 use qxtui::terminal::pictures::Still;
 
 use super::kind::{Format, HEAD, Kind};
+use super::shelf::Shelf;
 use super::tool::{self, Failed, LOOK, Limits};
 use super::{header, media};
 
@@ -75,6 +76,7 @@ impl Thumb {
 pub struct Thumbs {
     folder: Arc<Path>,
     turns: Arc<Turns>,
+    shelf: Shelf,
 }
 
 impl Thumbs {
@@ -84,12 +86,13 @@ impl Thumbs {
         // where 16 threads can run, 12 pictures at a time fill a view of new photos in a third
         // of the time 4 take, and 16 are little faster
         let turns = Turns::new((cores * 3 / 4).max(2));
-        Self { folder: cache.join("thumbnails").into(), turns: Arc::new(turns) }
+        let shelf = Shelf::new(cache.join("files").join("reading"));
+        Self { folder: cache.join("thumbnails").into(), turns: Arc::new(turns), shelf }
     }
 
-    /// Where the places are kept that books and web pages were left at.
-    pub fn shelf(&self) -> PathBuf {
-        self.folder.with_file_name("files").join("reading")
+    /// Where what is read was left.
+    pub fn shelf(&self) -> &Shelf {
+        &self.shelf
     }
 
     /// How many pictures are made at a time at most, whoever asks.

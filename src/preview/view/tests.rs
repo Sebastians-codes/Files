@@ -16,6 +16,7 @@ use crate::testing::Keeper;
 use qxtui::core::keymap::{Keymap, parse_keys};
 
 mod book;
+mod left;
 mod paper;
 
 /// Takes the sound and lets nobody hear it.
@@ -58,6 +59,12 @@ impl Rig {
         let folder = tests.join(name);
         _ = fs::remove_dir_all(&folder);
         fs::create_dir_all(&folder).unwrap();
+        let thumbs = Thumbs::new(&folder.join("cache"));
+        Self::over(folder, thumbs)
+    }
+
+    /// One in real time over a folder that is there.
+    fn over(folder: PathBuf, thumbs: Thumbs) -> Self {
         let types: Types = Arc::new(|path| {
             let end = path.extension().and_then(|end| end.to_str()).unwrap_or_default();
             let types = [
@@ -75,7 +82,7 @@ impl Rig {
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
         });
         let mut ui = Ui::new(60, 14);
-        let mut widget = Preview::new(types, Thumbs::new(&folder.join("cache")));
+        let mut widget = Preview::new(types, thumbs);
         widget.players = DEAF;
         let preview = ui.root(widget);
         ui.on(preview, Some);
@@ -634,7 +641,7 @@ fn a_drag_selects_text_of_every_kind_and_it_can_be_seen() {
     let code = rig.file("code.rs", &format!("// {words}\n"));
     let prose = rig.file("notes.md", "# Head\n\n- One [two](https://a.org) three.\n");
     let page = rig.file("page.html", &format!("<h1>Head</h1><ul><li>{words}</ul>"));
-    let paper = rig.file("paper.pdf", &paper::pdf(&[&[words]], &[], ""));
+    let paper = rig.file("paper.pdf", &crate::testing::pdf(&[&[words]], &[], ""));
     let book = book::put(
         &rig,
         "book.epub",

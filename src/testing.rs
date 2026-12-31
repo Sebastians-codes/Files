@@ -1,6 +1,7 @@
 //! What tests of several parts need.
 
 use std::collections::HashSet;
+use std::fmt::Write;
 
 use qxtui::core::Picture;
 use qxtui::render::cell::Cell;
@@ -83,4 +84,45 @@ pub fn pictured(cell: &Cell) -> Option<u32> {
 pub fn number(picture: &Picture) -> u32 {
     let said = format!("{:?}", picture.id());
     said.chars().filter(char::is_ascii_digit).collect::<String>().parse().unwrap()
+}
+
+/// A PDF of `pages`, each with its lines in a large type, and chapters with the pages they
+/// begin on.
+pub fn pdf(pages: &[&[&str]], chapters: &[(&str, usize)], extra: &str) -> String {
+    let (first, marks) = (4, 4 + 2 * pages.len());
+    let kids: String = (0..pages.len()).map(|at| format!("{} 0 R ", first + 2 * at)).collect();
+    let mut objects = vec![
+        format!("<</Type/Catalog/Pages 2 0 R/Outlines {marks} 0 R>>"),
+        format!("<</Type/Pages/Kids[{kids}]/Count {}>>", pages.len()),
+        "<</Type/Font/Subtype/Type1/BaseFont/Helvetica>>".to_owned(),
+    ];
+    for (at, lines) in pages.iter().enumerate() {
+        let own = first + 2 * at + 1;
+        objects.push(format!(
+            "<</Type/Page/Parent 2 0 R/MediaBox[0 0 300 400]/Contents {own} 0 R\
+             /Resources<</Font<</F 3 0 R>>>>>>"
+        ));
+        let mut text = "BT /F 24 Tf 30 TL 30 340 Td".to_owned();
+        for line in *lines {
+            write!(text, " ({line}) Tj T*").unwrap();
+        }
+        text.push_str(" ET");
+        objects.push(format!("<</Length {}>>stream\n{text}\nendstream", text.len()));
+    }
+    let count = chapters.len();
+    objects.push(format!("<</First {} 0 R/Last {} 0 R/Count {count}>>", marks + 1, marks + count));
+    for (at, (title, page)) in chapters.iter().enumerate() {
+        let next = if at + 1 < count { format!("/Next {} 0 R", marks + at + 2) } else { "".into() };
+        let page = first + 2 * page;
+        objects.push(format!("<</Title({title})/Parent {marks} 0 R/Dest[{page} 0 R/Fit]{next}>>"));
+    }
+    let (mut out, mut places) = ("%PDF-1.4\n".to_owned(), String::new());
+    for (at, object) in objects.iter().enumerate() {
+        writeln!(places, "{:010} 00000 n ", out.len()).unwrap();
+        writeln!(out, "{} 0 obj\n{object}\nendobj", at + 1).unwrap();
+    }
+    let (from, size) = (out.len(), objects.len() + 1);
+    write!(out, "xref\n0 {size}\n0000000000 65535 f \n{places}").unwrap();
+    write!(out, "trailer<</Size {size}/Root 1 0 R{extra}>>\nstartxref\n{from}\n%%EOF\n").unwrap();
+    out
 }
