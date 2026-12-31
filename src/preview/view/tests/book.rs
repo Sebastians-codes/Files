@@ -78,6 +78,11 @@ fn a_book_is_read_searched_and_copied_and_reopens_where_it_was_left() {
     let Content::Book(read) = &rig.widget().content else { panic!("a book") };
     let text = read.selected_text().unwrap().into_owned();
     assert!(text.contains("It was a quiet day.") && text.contains("needle lies here"), "{text}");
+    // Escape lets go of the selection first, and leaves the book open
+    rig.press(KeyEvent::of(Key::Escape));
+    let Content::Book(read) = &rig.widget().content else { panic!("a book") };
+    assert_eq!(read.selected_text(), None);
+    assert!(!rig.shell.said.contains(&PreviewEvent::Close));
     rig.write("/needle");
     rig.pass(Duration::from_secs(1));
     rig.settle();

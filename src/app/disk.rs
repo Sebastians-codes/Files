@@ -15,7 +15,7 @@ use super::{Files, Msg, Spot, format};
 use crate::ops::{self, Op, Step};
 use crate::read::{Count, Within};
 use crate::settings::View as ViewKind;
-use crate::usage::{Saved, Scan, Source, UsageEvent, UsageView};
+use crate::usage::{Piece, Saved, Scan, Source, UsageEvent, UsageView};
 
 /// Past this many, the oldest count that no tab shows is let go.
 const KEPT: usize = 4;
@@ -48,6 +48,29 @@ impl Shown {
             Self::Old(saved) => saved.path(keys),
             Self::Live(scan) => scan.path(keys),
         }
+    }
+
+    /// The keys from the root to what is at `path`, a folder or a file, and its piece.
+    fn find(&self, path: &Path) -> Option<(Vec<u64>, Piece)> {
+        let keys =
+            |path: &Path| Some(self.way(path)?.into_iter().map(|(key, _)| key).collect::<Vec<_>>());
+        let source = self.source();
+        if let Some(keys) = keys(path) {
+            let piece = source(&keys)?;
+            return Some((keys, piece));
+        }
+        // a way leads to folders only: a file is one of its folder's pieces
+        let mut keys = keys(path.parent()?)?;
+        let name = path.file_name()?.to_string_lossy();
+        for piece in source(&keys)?.below.into_iter().filter(|piece| piece.name == name) {
+            keys.push(piece.key);
+            // two names on the disk can be written the same
+            if self.path(&keys).as_deref() == Some(path) {
+                return Some((keys, piece));
+            }
+            keys.pop();
+        }
+        None
     }
 
     fn source(&self) -> Source {
@@ -122,6 +145,16 @@ impl Files {
     pub(super) fn leave_usage(&mut self, ui: &mut Ui<Self>) {
         let path = self.tab().folder.path().to_owned();
         self.go_to(ui, Spot { path, usage: false });
+    }
+
+    /// Escape's way out of disk use: a step backwards, which adds nothing to go back to.
+    fn close_usage(&mut self, ui: &mut Ui<Self>) {
+        let now = self.spot();
+        let list = Spot { path: now.path.clone(), usage: false };
+        let tab = &mut self.tabs[self.current];
+        tab.back.pop_if(|spot| *spot == list);
+        tab.forward.push(now);
+        self.show(ui, list);
     }
 
     /// The list of the folder `path` is in, with the cursor on it.
@@ -361,8 +394,7 @@ impl Files {
     /// Keeps the piece of `path` marked in the picture and the list while `over` is open.
     fn disk_hold(&mut self, ui: &mut Ui<Self>, path: &Path, over: WidgetId) {
         let Some(usage) = &self.tab().usage else { return };
-        let Some(way) = usage.shown.way(path) else { return };
-        let keys = way.into_iter().map(|(key, _)| key).collect();
+        let Some((keys, _)) = usage.shown.find(path) else { return };
         if let Some(view) = ui.get_mut(usage.view) {
             view.hold(keys, over);
         }
@@ -386,7 +418,7 @@ impl Files {
             self.leave_usage(ui);
             self.set_view(if ch == '2' { ViewKind::Grid } else { ViewKind::Details });
         } else if key.key == Key::Escape {
-            self.leave_usage(ui);
+            self.close_usage(ui);
         } else if key.is_ctrl('t') {
             let path = self.tab().folder.path().to_owned();
             self.new_tab(ui, path);
@@ -493,14 +525,12 @@ impl Files {
     /// What the count says `path` holds, for a question.
     fn told_of(&self, path: &Path) -> Vec<String> {
         let Some(usage) = &self.tab().usage else { return Vec::new() };
-        let way = usage.shown.way(path);
-        let keys: Option<Vec<u64>> = way.map(|way| way.into_iter().map(|(key, _)| key).collect());
-        let Some(piece) = keys.and_then(|keys| (usage.shown.source())(&keys)) else {
-            return Vec::new();
-        };
+        let Some((_, piece)) = usage.shown.find(path) else { return Vec::new() };
         let size = format::size(piece.size);
         let counting = self.counts.kept.iter().find(|c| c.id == usage.count);
-        let unfinished = counting.is_some_and(|c| !c.count.look().progress().is_done());
+        // a file is counted whole at once
+        let unfinished =
+            piece.folder && counting.is_some_and(|c| !c.count.look().progress().is_done());
         let mut held = match (piece.folder, piece.files) {
             (false, _) => size,
             (true, 1) => format!("{size} in 1 file"),

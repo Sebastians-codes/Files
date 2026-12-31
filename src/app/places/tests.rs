@@ -233,6 +233,18 @@ fn bookmarks_are_added_named_ordered_and_removed() {
     sees(&mut ui, &mut app, "tools");
     act(&mut ui, &mut app, Act::MarkNamed(line("tools"), "Bench".to_owned()));
 
+    // and so is the prompt emptied
+    click(&mut ui, &mut app, "Bench", 2);
+    click(&mut ui, &mut app, "Rename…", 0);
+    sees(&mut ui, &mut app, "Name in the sidebar");
+    for _ in 0.."Bench".len() {
+        ui.dispatch_key(&mut app, &KeyEvent::of(Key::Backspace));
+    }
+    ui.dispatch_key(&mut app, &KeyEvent::of(Key::Enter));
+    ui.frame(&mut app, &mut Vec::new());
+    assert_eq!(kept(), format!("{}\n{}\n", line("tools"), line("box")));
+    act(&mut ui, &mut app, Act::MarkNamed(line("tools"), "Bench".to_owned()));
+
     click(&mut ui, &mut app, "Bench", 2);
     click(&mut ui, &mut app, "Remove from the sidebar", 0);
     assert_eq!(kept(), format!("{}\n", line("box")));
