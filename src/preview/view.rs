@@ -31,6 +31,7 @@ use super::pages::{self, Pages, Print, Zoom};
 use super::pdf;
 use super::play::{Note, PLAYERS, Player, Run, Screen, Source};
 use super::prose::Prose;
+use super::shelf::{Mark, Stand};
 use super::stage::{LOUDER, Pointed, Setting, Stage, clock};
 use super::text::Text;
 use super::thumbs::{Edge, Thumb, Thumbs};
@@ -176,6 +177,8 @@ pub struct Preview {
     part: u64,
     find: Option<Find>,
     reading: Option<Reading>,
+    /// Where one was in what is read, when it was painted last.
+    stands: Option<Mark>,
     foot: Foot,
     /// How large the next paper is shown.
     zoom: Zoom,
@@ -245,8 +248,8 @@ struct Near {
 /// What takes longest of it.
 enum Ready {
     Media(Box<Opened>),
-    /// The first page of a paper.
-    Page(Print, Vec<u8>),
+    /// The page a paper begins with.
+    Page(usize, Print, Vec<u8>),
 }
 
 enum Said {
@@ -293,6 +296,12 @@ enum Answer {
     Opened(Result<Opened, Failed>),
 }
 
+impl Drop for Preview {
+    fn drop(&mut self) {
+        self.leave_mark();
+    }
+}
+
 impl Preview {
     pub fn new(types: Types, thumbs: Thumbs) -> Self {
         Self {
@@ -323,6 +332,7 @@ impl Preview {
             part: 0,
             find: None,
             reading: None,
+            stands: None,
             foot: Foot::default(),
             zoom: Zoom::Fit,
             job: Cancel::default(),
@@ -398,9 +408,9 @@ impl Preview {
             self.wait(cx);
             match (ready, &mut self.content) {
                 (Some(Ready::Media(opened)), _) => self.open_up(cx, *opened),
-                (Some(Ready::Page(print, pixels)), Content::Pages(pages)) => {
-                    pages.begun(0, print, Cancel::default());
-                    self.bring_page(cx, 0, print, pixels);
+                (Some(Ready::Page(page, print, pixels)), Content::Pages(pages)) => {
+                    pages.begun(page, print, Cancel::default());
+                    self.bring_page(cx, page, print, pixels);
                 }
                 _ => {}
             }
@@ -491,7 +501,7 @@ impl Preview {
         let room = self.room(&mut cx.ui, rect);
         let sheet = self.paper_areas(Size::new(rect.w, rect.h), 0).content;
         let is_full = cx.ui.pictures_can().colors == Colors::Full;
-        let (zoom, whole) = (self.next_zoom(), rect.w);
+        let (zoom, whole, viewer) = (self.next_zoom(), rect.w, self.viewer);
         self.prepared = Some(path.clone());
         self.preparing = cx.ui.spawn(move |cancel| {
             let near = load::look(&path, &types, &thumbs, cancel).ok().map(|looked| {
@@ -504,11 +514,16 @@ impl Preview {
                     Body::Paper { paper, contents, .. } if is_full && sheet.h > 0 => {
                         let list = contents.as_ref().map_or(0, |list| list.columns(whole));
                         let area = Rect { w: sheet.w - list, ..sheet };
-                        let first =
+                        let left = match thumbs.shelf().known(&path) {
+                            Some(Mark::Paper(stand)) => stand.within(paper.pages.len()),
+                            _ => Stand::default(),
+                        };
+                        let zoom = left.zooms[usize::from(viewer)].unwrap_or(zoom);
+                        let places =
                             pages::lay_out(&paper.pages, zoom, pages::room(area), room.set.cell);
-                        let print = first[0].print;
-                        let page = pdf::page(&path, paper, 0, print, cancel);
-                        page.ok().map(|pixels| Ready::Page(print, pixels))
+                        let print = places[left.page].print;
+                        let page = pdf::page(&path, paper, left.page, print, cancel);
+                        page.ok().map(|pixels| Ready::Page(left.page, print, pixels))
                     }
                     _ => None,
                 };
@@ -562,6 +577,7 @@ impl Preview {
     where
         A::Msg: Send,
     {
+        self.leave_mark();
         self.job.cancel();
         self.turn += 1;
         (self.busy, self.stale) = (false, false);
@@ -778,26 +794,37 @@ impl Preview {
         }
     }
 
-    /// Puts what a look at the file found on the screen.
+    /// Puts what a look at the file found on the screen, from where it was left.
     fn place<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked)
     where
         A::Msg: Send,
     {
+        self.leave_mark();
+        self.put(cx, looked);
+        self.stands = self.mark();
+    }
+
+    fn put<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, looked: Looked)
+    where
+        A::Msg: Send,
+    {
+        let mark = self.thumbs.shelf().known(&looked.facts.path);
         let facts = self.facts.replace(looked.facts);
         let mut small = None;
         let content = match looked.body {
             Body::Paper { paper, contents, unread, small } => {
                 let left = self.leave_behind(cx, facts);
-                self.place_paper(cx, paper, contents, unread, small);
+                let stand =
+                    if let Some(Mark::Paper(stand)) = mark { stand } else { Stand::default() };
+                self.place_paper(cx, paper, contents, unread, small, stand);
                 self.left = left;
                 return self.told(cx);
             }
             Body::Nothing(why) => Content::Words(why.to_owned()),
             Body::Prose(document) => Content::Prose(Prose::new(document)),
             Body::Book { source, doc, code } => {
-                let path =
-                    self.facts.as_ref().map_or_else(PathBuf::new, |facts| facts.path.clone());
-                let book = Book::new(source, doc, &path, self.thumbs.shelf());
+                let goal = if let Some(Mark::Book(place)) = mark { Some(place) } else { None };
+                let book = Book::new(source, doc, goal);
                 self.set_content(cx, Content::Book(Box::new(book)));
                 self.aside = code.map(|(text, language)| Content::Code(Code::new(text, language)));
                 self.read_whole(cx);
@@ -1015,6 +1042,33 @@ impl Preview {
             Content::Media(_) if !self.hurried => self.decode(cx),
             _ => {}
         }
+    }
+
+    // ---- where it was left -----------------------------------------------------------------
+
+    /// Where one is in what is read.
+    fn mark(&self) -> Option<Mark> {
+        if self.reading.is_some() {
+            return self.stand().map(Mark::Paper);
+        }
+        let both = [Some(&self.content), self.aside.as_ref()];
+        both.into_iter().flatten().find_map(|content| match content {
+            Content::Book(book) => Some(Mark::Book(book.place())),
+            _ => None,
+        })
+    }
+
+    /// Remembers where somebody went since it was painted last. What only moved with its room, or
+    /// because the file was written anew, is where nobody went: in a second window it would
+    /// replace the place one reads at in the first.
+    fn leave_mark(&mut self) {
+        let mark = self.mark();
+        if let (Some(mark), Some(facts)) = (mark, &self.facts)
+            && self.stands != Some(mark)
+        {
+            self.thumbs.shelf().tell(&facts.path, mark);
+        }
+        self.stands = mark;
     }
 
     // ---- finding ---------------------------------------------------------------------------
@@ -1307,9 +1361,11 @@ where
     }
 
     fn prepare(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        self.leave_mark();
         self.turn_pages(cx);
         self.dress(cx);
         self.illustrate(cx);
+        self.stands = self.mark();
     }
 
     fn paint(&mut self, cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
@@ -1602,7 +1658,22 @@ where
 
     fn received(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, what: Box<dyn Any + Send>) {
         let Ok(said) = what.downcast::<Said>() else { return };
-        let answer = match *said {
+        self.leave_mark();
+        // what was found is gone to because somebody looked for it
+        let is_found = matches!(*said, Said::Found(..));
+        self.hear(cx, *said);
+        if !is_found {
+            self.stands = self.mark();
+        }
+    }
+}
+
+impl Preview {
+    fn hear<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, said: Said)
+    where
+        A::Msg: Send,
+    {
+        let answer = match said {
             Said::Job(turn, answer) if turn == self.turn => answer,
             Said::Job(..) => return,
             Said::Found(turn, found) => {

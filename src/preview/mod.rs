@@ -30,6 +30,7 @@ mod pdf;
 pub mod play;
 mod prose;
 pub mod scroll;
+mod shelf;
 mod signs;
 mod stage;
 mod strip;

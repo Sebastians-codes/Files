@@ -125,7 +125,7 @@ fn read_or_empty(path: &Path) -> io::Result<Vec<u8>> {
 /// folder that is locked: no lock file is left among the user's settings. Where the
 /// file system can't lock a folder opened for reading, as NFS can't, the change is
 /// made without.
-fn lock(path: &Path) -> io::Result<std::fs::File> {
+pub(crate) fn lock(path: &Path) -> io::Result<std::fs::File> {
     let folder = path.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;
     hold(std::fs::File::open(folder)?)
@@ -145,7 +145,7 @@ fn replace(path: &Path, bytes: &[u8]) -> io::Result<()> {
 }
 
 /// [`replace`], a file that was not there made with `mode`.
-fn replace_with(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
+pub(crate) fn replace_with(path: &Path, bytes: &[u8], mode: u32) -> io::Result<()> {
     let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
     let folder = target.parent().unwrap_or(Path::new("."));
     std::fs::create_dir_all(folder)?;

@@ -357,6 +357,7 @@ mod tests {
 
     use super::super::tests::{key, press, until, window};
     use super::*;
+    use crate::testing::pdf;
 
     /// One dot.
     const DOT: &[u8] = b"\x89PNG\r\n\x1a\n\0\0\0\rIHDR\0\0\0\x01\0\0\0\x01\x08\x06\0\0\0\x1f\x15\
@@ -469,6 +470,28 @@ mod tests {
         key(&mut ui, &mut app, Key::Escape);
         until(&mut ui, &mut app, |app| app.open.is_none());
         assert_eq!(here(&app), "a.png");
+    }
+
+    #[test]
+    fn what_is_read_goes_on_in_the_viewer_and_beside_the_list_where_it_was_left() {
+        let paper = pdf(&[&["One bee"], &["Two bees"], &["Three bees"]], &[("One", 0)], "");
+        let files: [(&str, &[u8]); 1] = [("a.pdf", paper.as_bytes())];
+        let (mut ui, mut app, _) = among("open-left", &files, "a.pdf");
+        press(&mut ui, &mut app, 'i', false);
+        says(&mut ui, &mut app, "1 / 3");
+        let side = app.previewer();
+        ui.send_key(&mut app, side, &KeyEvent::of_char('3'));
+        says(&mut ui, &mut app, "3_ / 3");
+
+        key(&mut ui, &mut app, Key::Enter);
+        until(&mut ui, &mut app, |app| app.open.is_some());
+        says(&mut ui, &mut app, "3 / 3");
+        press(&mut ui, &mut app, '2', false);
+        says(&mut ui, &mut app, "2_ / 3");
+        key(&mut ui, &mut app, Key::Escape);
+        key(&mut ui, &mut app, Key::Escape);
+        until(&mut ui, &mut app, |app| app.open.is_none());
+        says(&mut ui, &mut app, "2 / 3");
     }
 
     #[test]

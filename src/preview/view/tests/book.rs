@@ -39,7 +39,7 @@ fn book(chapters: &[(&str, String)], more: &[(&str, &[u8])]) -> Vec<u8> {
     zipped(&files)
 }
 
-fn small() -> Vec<u8> {
+pub(super) fn small() -> Vec<u8> {
     let long: String =
         (1..=60).map(|i| format!("<p>Paragraph {i} of the second chapter.</p>")).collect();
     let first = r#"<p>It was a <em>quiet</em> day. <a href="c1.xhtml">Read on</a></p>
@@ -50,7 +50,7 @@ fn small() -> Vec<u8> {
     book(&[("One", first), ("Two", second)], &[])
 }
 
-fn put(rig: &Rig, name: &str, bytes: &[u8]) -> PathBuf {
+pub(super) fn put(rig: &Rig, name: &str, bytes: &[u8]) -> PathBuf {
     let path = rig.folder.join(name);
     fs::write(&path, bytes).unwrap();
     path
