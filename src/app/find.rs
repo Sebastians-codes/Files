@@ -477,3 +477,6 @@ impl Files {
         Some(said)
     }
 }
+
+#[cfg(test)]
+mod tests;

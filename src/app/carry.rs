@@ -190,7 +190,7 @@ impl Files {
         }
         let paths = match &press.beside {
             Some((path, _)) => vec![path.clone()],
-            None => self.listing().targets(),
+            None => self.listing().targets_whole(),
         };
         let folders = match &press.beside {
             Some((_, folder)) => *folder,

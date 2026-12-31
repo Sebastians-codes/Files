@@ -159,7 +159,7 @@ impl Files {
         if self.only_looked_into(ui) {
             return;
         }
-        let sources = self.listing().targets();
+        let sources = self.listing().targets_whole();
         let folder = match sources.first().and_then(|first| first.parent()) {
             Some(folder) if self.tab().find.is_some() => folder.to_owned(),
             _ => self.place(),
