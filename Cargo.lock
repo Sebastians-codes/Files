@@ -58,7 +58,7 @@ dependencies = [
 [[package]]
 name = "qxdrag"
 version = "0.1.0"
-source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#5f3a26ccb7833218b3ace8e45ebe309663a47cb6"
+source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#58dba0537fa0f03f3dd29b6984030c6307094fd1"
 dependencies = [
  "rustix",
 ]
@@ -66,7 +66,7 @@ dependencies = [
 [[package]]
 name = "qxtui"
 version = "0.1.0"
-source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#5f3a26ccb7833218b3ace8e45ebe309663a47cb6"
+source = "git+file:///home/pmp/source/projects/QxTuiRust?branch=main#58dba0537fa0f03f3dd29b6984030c6307094fd1"
 dependencies = [
  "libc",
  "qxdrag",
