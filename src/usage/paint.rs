@@ -80,6 +80,11 @@ impl Dial {
         self.middle + self.ring * f64::from(LEVELS)
     }
 
+    /// The radius within which nothing is ever painted, whatever glides or stands out.
+    pub fn open(&self) -> f64 {
+        (self.middle - 1.0).max(0.0)
+    }
+
     /// The ring and turn of a point of the picture; None in the middle and beyond the rings.
     pub fn at(&self, x: f64, y: f64) -> Option<(u32, f64)> {
         let (dx, dy) = (x - f64::from(self.width) / 2.0, y - f64::from(self.height) / 2.0);
@@ -423,7 +428,7 @@ impl<'a> Layer<'a> {
         let Self { dial, window, .. } = *self;
         let mut pixel = [0; 4];
         let outer = dial.outer() + dial.room * dial.scale;
-        let open = (dial.middle - 1.0).max(0.0);
+        let open = dial.open();
         let square = dx * dx + dy * dy;
         if square >= outer * outer || square < open * open {
             return pixel;
@@ -474,7 +479,7 @@ fn edges_of(flat: &[&Slice], raised: &[&Slice], dial: Dial, window: Window) -> V
     let (cx, cy) = (f64::from(dial.width) / 2.0, f64::from(dial.height) / 2.0);
     let all = [-1e9, -1e9, 1e9, 1e9];
     let outer = dial.outer() + dial.room * dial.scale;
-    let mut radii = vec![outer, (dial.middle - 1.0).max(0.0), dial.middle];
+    let mut radii = vec![outer, dial.open(), dial.middle];
     let rings = window.down.floor() as i32..=window.down.ceil() as i32 + LEVELS as i32;
     radii.extend(rings.map(|k| dial.middle + (f64::from(k) - window.down) * dial.ring));
     // where the turn begins again

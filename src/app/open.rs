@@ -438,7 +438,7 @@ mod tests {
         assert_eq!((way_of(&ui, &app).len(), here(&app).as_str()), (2, "c.png"));
         // the sign that closes it
         ui.frame(&mut app, &mut Vec::new());
-        let sign = (90..100).rev().find(|&x| ui.screen().row_text(2).chars().nth(x) == Some('×'));
+        let sign = (90..100).rev().find(|&x| ui.screen().row_text(2).chars().nth(x) == Some('x'));
         click(&mut ui, &mut app, (sign.unwrap() as i32, 2), 0);
         until(&mut ui, &mut app, |app| app.open.is_none());
 

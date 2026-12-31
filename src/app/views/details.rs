@@ -5,14 +5,14 @@ use std::path::Path;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use qxtui::core::View;
-use qxtui::core::canvas::{Canvas, Part, PartState};
+use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
 use qxtui::render::{Style, TextStyle, width};
 use qxtui::{Color, Rect, Size};
 
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::model::Listing;
-use super::super::paint::{calm_colors, ink, row_colors, target_colors};
+use super::super::paint::{self, calm_colors, ink, row_colors, target_colors};
 use super::super::place_look;
 use super::{Files, Flow, Shape, Spacing, Under, pale};
 use crate::desktop::places::PlaceKind;
@@ -200,18 +200,20 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
     for (x, wide, column, title) in std::iter::once((3, 0, Sort::Name, "Name")).chain(after) {
         let sorted = listing.look.sort == column;
         let style = ink(if sorted { theme.text } else { theme.dim }, theme.panel_bg);
-        let arrow = match (sorted, listing.look.descending) {
-            (false, _) => "",
-            (true, false) => " ▴",
-            (true, true) => " ▾",
+        let arrow = match listing.look.descending {
+            false => (Sign::ChevronUp, "▴"),
+            true => (Sign::ChevronDown, "▾"),
         };
-        let said = format!("{title}{arrow}");
+        let wrote = width::of_text(title);
         // the sizes stand at the right of their column, and so does its head
         let x = match column {
-            Sort::Size => x + wide - said.chars().count() as i32,
+            Sort::Size => x + wide - wrote - if sorted { 2 } else { 0 },
             _ => x,
         };
-        canvas.text(x, 0, &said, style);
+        canvas.text(x, 0, title, style);
+        if sorted {
+            paint::sign(canvas, Rect::new(x + wrote + 1, 0, 1, 1), arrow, style);
+        }
     }
     if spacing.rows != Rows::Tight {
         canvas.hline(1, 1, canvas.width() - 2, theme.border, '─');
@@ -305,7 +307,8 @@ fn row(
     let room = c.name_end - x - if entry.link { 2 } else { 0 };
     let wrote = canvas.text_fit(x, y, room, name, strong);
     if entry.link {
-        canvas.text(x + wrote + 1, y, "↗", ink(theme.dim, ground));
+        let at = Rect::new(x + wrote + 1, y, 1, 1);
+        paint::sign(canvas, at, (Sign::ArrowUpRight, "↗"), ink(theme.dim, ground));
     }
     if let Some((hit, root)) = found {
         let marked = ink(theme.accent, ground);
