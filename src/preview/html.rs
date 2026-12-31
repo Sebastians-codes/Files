@@ -6,7 +6,7 @@ use std::sync::Arc;
 use qxtui::core::Cancel;
 use qxtui::render::width;
 use qxtui::text::markdown::Attr;
-use qxtui::text::syntax::{Highlighter, TokenKind, for_name};
+use qxtui::text::syntax::{Highlighter, TokenKind, for_written, guess};
 
 use super::flow::{Block, Kind, Look, Picture, Table};
 use super::markup::unescape;
@@ -1013,7 +1013,12 @@ fn ends_block(name: &str) -> bool {
 }
 
 fn colours(code: &str, language: Option<&str>) -> Vec<Look> {
-    let Some(language) = language.and_then(for_name) else { return Vec::new() };
+    // books seldom name one, so an unnamed block is guessed at, chapter by chapter as it is read
+    let found = match language {
+        Some(written) => for_written(written),
+        None => guess(code),
+    };
+    let Some(language) = found else { return Vec::new() };
     let mut highlighter = Highlighter::new(Some(language));
     let (mut looks, mut from) = (Vec::new(), 0);
     let mut add = |end: usize, token| {
@@ -1104,5 +1109,22 @@ mod tests {
         let around = Around { link: &|_| None, picture: &|_| None, cancel: &cancel };
         let page = read("<pre>a\tb<b>cd</b>\te<br>\tf\n12345\tg</pre>", around);
         assert_eq!(page.blocks[0].text, "a   bcd e\n    f\n12345   g");
+    }
+
+    #[test]
+    fn code_is_coloured_by_its_name_or_by_what_it_is() {
+        let cancel = Cancel::default();
+        let around = Around { link: &|_| None, picture: &|_| None, cancel: &cancel };
+        let code = "fn main() {\n    let x = 1;\n}";
+        for (class, text, coloured) in [
+            ("", code, true),
+            ("programlisting", code, true),
+            ("language-shell-session", "$ export A=1", true),
+            ("language-text", code, false),
+            ("", "Roses are red,\nViolets are blue.", false),
+        ] {
+            let page = read(&format!("<pre class=\"{class}\">{text}</pre>"), around);
+            assert_eq!(!page.blocks[0].looks.is_empty(), coloured, "{class} {text}");
+        }
     }
 }

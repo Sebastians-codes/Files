@@ -131,7 +131,9 @@ pub fn look(
             let text = Text::read(bytes);
             facts.content = said(&text, whole);
             if facts.kind == Kind::Markdown && whole {
-                Body::Prose(prose::read(text.all()))
+                let mut doc = prose::read(text.all());
+                doc.guess_code();
+                Body::Prose(doc)
             } else {
                 let name = path.file_name().unwrap_or_default();
                 let language = kind::language(name, text.line(0));
