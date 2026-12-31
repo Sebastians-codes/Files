@@ -6,6 +6,7 @@ use super::super::foot::{Button, Foot, Says};
 use super::super::pages::{Pages, Zoom};
 use super::super::pdf::{self, Paper, Words};
 use super::super::thumbs::Thumb;
+use super::super::tones::Surface;
 use super::*;
 
 /// Its words are read this long after its pages are shown, so that finding has them at once.
@@ -477,12 +478,13 @@ impl Preview {
         canvas: &mut Canvas<'_>,
         list: Option<Rect>,
         foot: Option<i32>,
+        surface: &Surface,
     ) {
         let page = self.page();
         let place = self.place_in_paper();
         let Some(reading) = &mut self.reading else { return };
         if let (Some(contents), Some(list)) = (&mut reading.contents, list) {
-            contents.paint(canvas, list, page);
+            contents.paint(canvas, list, page, surface);
         }
         if let Some(y) = foot {
             let zoom = match &self.content {
@@ -491,7 +493,7 @@ impl Preview {
             };
             let contents = reading.contents.is_some().then_some(list.is_some());
             let says = Says { contents, place: place.as_deref(), zoom: zoom.as_deref() };
-            self.foot.paint(canvas, y, &says);
+            self.foot.paint(canvas, y, &says, surface);
         }
     }
 
@@ -542,6 +544,9 @@ impl Preview {
         if event.kind != MouseKind::Motion {
             reading.typed = None;
         }
+        if self.foot.point((Some(at.y) == foot).then_some(at)) {
+            cx.ui.repaint();
+        }
         if reading.held {
             reading.held = event.kind != MouseKind::Release;
             return false;
@@ -588,9 +593,15 @@ impl Preview {
         }
     }
 
-    pub(super) fn pointer_left_list(&mut self) -> bool {
+    /// Takes the light from the list and the bar; whether that looks different.
+    pub(super) fn pointer_left_reading(&mut self) -> bool {
         let contents = self.reading.as_mut().and_then(|reading| reading.contents.as_mut());
-        contents.is_some_and(Contents::pointer_left)
+        contents.is_some_and(Contents::pointer_left) | self.foot.point(None)
+    }
+
+    /// Whether a button of the bar is at this point of the widget.
+    pub(super) fn is_button(&self, at: Point) -> bool {
+        self.reading.is_some() && self.foot.at(at).is_some()
     }
 
     pub(super) fn waited(&mut self) {

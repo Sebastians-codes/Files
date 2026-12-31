@@ -33,6 +33,7 @@ use super::prose::Prose;
 use super::stage::{LOUDER, Pointed, Setting, Stage, clock};
 use super::text::Text;
 use super::thumbs::{Edge, Thumb, Thumbs};
+use super::tones::Surface;
 use super::tool::Failed;
 
 use media::{Opened, Room, open};
@@ -1140,6 +1141,7 @@ impl Preview {
             return;
         }
         let set = Setting { masks, ..self.setting(canvas.theme(), graphics.colors, graphics.cell) };
+        let surface = Surface { tones: set.tones, ground: bg, masks };
         match &mut self.content {
             Content::None => {}
             Content::Words(words) => {
@@ -1150,12 +1152,12 @@ impl Preview {
             Content::Prose(prose) => prose.paint(canvas, area, bg),
             Content::Book(book) => {
                 let cell = picture_cell(graphics.colors, graphics.cell);
-                book.paint(canvas, area, bg, cell);
+                book.paint(canvas, area, &surface, cell);
             }
             Content::Media(stage) => stage.paint(canvas, area, &set),
             Content::Pages(pages) => pages.paint(canvas, bg),
         }
-        self.paint_reading(canvas, list, foot.filter(|_| self.find.is_none()));
+        self.paint_reading(canvas, list, foot.filter(|_| self.find.is_none()), &surface);
         if let (Some(find), Some(y)) = (&mut self.find, foot) {
             let found = match &self.content {
                 Content::Code(code) => (!self.searching).then(|| code.matches()),
@@ -1374,9 +1376,13 @@ where
 
     // the buttons and lines of a video's or a sound's bar
     fn pointer_shape(&self, cx: &View<'_, A>, at: Point) -> Option<PointerShape> {
-        let Content::Media(stage) = &self.content else { return None };
         let rect = cx.rect();
-        stage.at(Point::new(at.x - rect.x, at.y - rect.y)).map(|_| PointerShape::Hand)
+        let at = Point::new(at.x - rect.x, at.y - rect.y);
+        let on_sign = match &self.content {
+            Content::Media(stage) => stage.at(at).is_some(),
+            _ => self.find.is_none() && self.is_button(at),
+        };
+        on_sign.then_some(PointerShape::Hand)
     }
 
     /// Two clicks are on the same thing on one sign, on one row of a text, and on one picture.
@@ -1407,7 +1413,7 @@ where
     }
 
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, _to: WidgetId) {
-        if self.pointer_left_list() {
+        if self.pointer_left_reading() {
             cx.ui.repaint();
         }
         if let Content::Book(book) = &mut self.content

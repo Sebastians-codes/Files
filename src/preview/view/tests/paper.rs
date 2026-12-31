@@ -1,9 +1,11 @@
 use std::fmt::Write;
 
+use qxtui::core::theme::Theme;
 use qxtui::terminal::HeadlessTerminal;
 
 use super::*;
 use crate::preview::Edge;
+use crate::preview::tones::Tones;
 
 /// A PDF of `pages`, each with its lines in a large type, and chapters with the pages they
 /// begin on.
@@ -424,4 +426,42 @@ fn a_paper_of_pictures_only_says_so_where_there_are_none() {
     rig.with(|preview, cx| preview.look_again(cx));
     rig.settle();
     assert!(rig.all().contains("The first page"), "{}", rig.all());
+}
+
+#[test]
+fn in_the_viewer_the_bar_and_the_chapters_stand_on_its_ground() {
+    let mut rig = Rig::with_pictures("paper-look");
+    rig.with(|preview, _| preview.viewer = true);
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.write("t");
+    let tones = Tones::of(&Theme::default());
+    let (wide, y) = (rig.ui.size().w, rig.ui.size().h - 1);
+    let ground = |rig: &Rig, x: i32, y: i32| rig.ui.screen().get(x, y).unwrap().bg;
+    let column = |rig: &Rig, y: i32, sign: char| {
+        rig.ui.screen().row_text(y).chars().position(|ch| ch == sign).expect("a sign") as i32
+    };
+
+    // one bar in the middle of its row, and nothing of another ground beside or on it
+    let bar: Vec<i32> = (0..wide).filter(|&x| ground(&rig, x, y) == tones.body).collect();
+    let (first, last) = (bar[0], bar[bar.len() - 1]);
+    assert_eq!(bar.len() as i32, last - first + 1, "{}", rig.foot());
+    assert!((first - (wide - 1 - last)).abs() <= 1, "{first} {last}");
+    for x in (0..wide).filter(|x| !bar.contains(x)) {
+        assert_eq!(ground(&rig, x, y), tones.stage, "column {x}");
+    }
+
+    // of the chapters only the one that is read lies on something
+    let row = |rig: &Rig, words: &str| (0..y).find(|&at| rig.row(at).contains(words)).unwrap();
+    assert_eq!(ground(&rig, 2, row(&rig, "Start")), tones.body);
+    assert_eq!(ground(&rig, 2, row(&rig, "Last words")), tones.stage);
+
+    // a sign lights under the pointer and goes out with it
+    let next = column(&rig, y, '›');
+    let ink = |rig: &Rig| rig.ui.screen().get(next, y).unwrap().fg;
+    rig.mouse(MouseKind::Motion, next, y);
+    assert_eq!(ink(&rig), tones.accent);
+    rig.mouse(MouseKind::Motion, next, 3);
+    assert_eq!(ink(&rig), tones.text);
 }
