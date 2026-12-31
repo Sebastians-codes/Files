@@ -115,7 +115,9 @@ fn draw<A: App>(
 {
     let loupe = Arc::new(loupe);
     let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
-    stage.coming = Some(Coming { picture, fit, loupe: Some(Arc::clone(&loupe)) });
+    let id = picture.id();
+    stage.coming =
+        Some(Coming { id, picture: Some(picture), fit, loupe: Some(Arc::clone(&loupe)) });
     stage.lay_coming(set);
     let (me, sender) = (cx.ui.me(), cx.ui.sender());
     // for as long as the picture is looked at in this room
@@ -274,7 +276,7 @@ impl Preview {
             return;
         };
         let is_first = stage.loupe.is_none();
-        self.drawn();
+        self.take_over();
         if is_first {
             self.go_over(cx);
             self.wake(cx);
@@ -285,10 +287,37 @@ impl Preview {
         cx.ui.repaint();
     }
 
-    /// The first frame of the picture is there.
-    pub(super) fn drawn(&mut self) {
+    /// The first frame of the video is on its way. What is on the screen stays until the
+    /// terminal has it: switching before that shows a blank.
+    fn send_off<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>)
+    where
+        A::Msg: Send,
+    {
+        let Content::Media(stage) = &mut self.content else { return };
+        let Some(coming) = &mut stage.coming else { return };
+        let Some(picture) = coming.picture.take() else { return };
+        let (cells, part) = (coming.fit.cells, self.part);
+        cx.ui.when_there(picture, cells, move |picture| Box::new(Said::Moving(part, picture)));
+    }
+
+    /// The terminal has it.
+    pub(super) fn moved<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, picture: Picture) {
+        let Content::Media(stage) = &mut self.content else { return };
+        // one that was waited for before another took its place comes too late
+        let Some(coming) = stage.coming.as_mut().filter(|coming| coming.id == picture.id()) else {
+            return;
+        };
+        coming.picture = Some(picture);
+        self.take_over();
+        self.go_over(cx);
+        self.wake(cx);
+    }
+
+    /// What was coming is what is on the screen from now on.
+    fn take_over(&mut self) {
         if let Content::Media(stage) = &mut self.content
-            && let Some(Coming { picture, fit, loupe }) = stage.coming.take()
+            && let Some(Coming { picture: Some(picture), fit, loupe, .. }) =
+                stage.coming.take_if(|coming| coming.picture.is_some())
         {
             if let Some(before) = std::mem::replace(&mut stage.loupe, loupe) {
                 before.stop();
@@ -373,7 +402,8 @@ impl Preview {
             (stage.look, stage.is_small) = (Some(look), false);
             if let Some(fit) = stage.framed(room.area, &room.set, Some(can.video)) {
                 let (picture, frames) = cx.ui.video(fit.pixels, Pixels::Rgba);
-                stage.coming = Some(Coming { picture, fit, loupe: None });
+                let id = picture.id();
+                stage.coming = Some(Coming { id, picture: Some(picture), fit, loupe: None });
                 let rate = rate.min(f64::from(can.rate.max(1)));
                 screen = Some(Screen { frames, rate });
             }
@@ -470,8 +500,7 @@ impl Preview {
         }
         match note {
             Ok(Note::Seen) => {
-                self.drawn();
-                self.go_over(cx);
+                self.send_off(cx);
             }
             Ok(Note::Changed) => {}
             Err(failed) => {

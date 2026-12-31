@@ -3,9 +3,9 @@
 use std::borrow::Cow;
 use std::sync::Arc;
 
-use qxtui::core::Picture;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::theme::ThemeRole;
+use qxtui::core::{Picture, PictureId};
 use qxtui::render::{Kind as ShapeKind, Shape, TextStyle};
 use qxtui::terminal::pictures::Colors;
 use qxtui::terminal::{MouseEvent, MouseKind};
@@ -74,7 +74,7 @@ pub struct Stage {
     pub is_small: bool,
     /// The number of the picture; one with a lower number comes too late.
     pub number: u64,
-    /// What shows it next, until its first frame is there.
+    /// What shows it next, until that is on the screen.
     pub coming: Option<Coming>,
     /// What plays, and its number.
     pub run: Option<(u64, Arc<Run>)>,
@@ -109,7 +109,10 @@ pub struct Stage {
 
 /// A picture in frames that somebody draws: a run, or a loupe.
 pub struct Coming {
-    pub picture: Picture,
+    /// Which picture it is, also while it is away to the terminal.
+    pub id: PictureId,
+    /// `None` once it was sent there to be waited for.
+    pub picture: Option<Picture>,
     pub fit: Fit,
     pub loupe: Option<Arc<Loupe>>,
 }
@@ -184,9 +187,12 @@ impl Stage {
         self.loupes().for_each(Loupe::stop);
     }
 
-    /// The picture is no longer wanted at the size that is on its way.
+    /// The picture is no longer wanted at the size that is on its way. A video on its way stays
+    /// on it: there is no other to come.
     pub fn stay(&mut self) {
-        if let Some(loupe) = self.coming.take().and_then(|coming| coming.loupe) {
+        if let Some(loupe) =
+            self.coming.take_if(|coming| coming.loupe.is_some()).and_then(|coming| coming.loupe)
+        {
             loupe.stop();
         }
     }

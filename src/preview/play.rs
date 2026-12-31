@@ -706,6 +706,10 @@ impl Run {
         let mut piece = [0; PIECE];
         let (mut gain, mut broken) = (0.0, 0);
         let mut when = leg.from;
+        // while the decoder starts: each takes a moment before the clock can run
+        if into.is_none() || self.state().hushed {
+            *into = Some(self.start_player(players)?);
+        }
         while fill(&mut out, &mut piece) {
             loop {
                 let at = match self.until(SOUND, leg.number, when - LEAD, || ()) {
