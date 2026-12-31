@@ -2,6 +2,7 @@
 
 use std::any::Any;
 use std::collections::HashSet;
+use std::time::{Duration, UNIX_EPOCH};
 
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{Graphics, Ui};
@@ -11,7 +12,7 @@ use qxtui::{Point, Rect, Size};
 use super::Files;
 use super::model::Take;
 use super::views::{self, Mode};
-use crate::preview::{Facts, Preview};
+use crate::preview::{Facts, Kind, Preview};
 use crate::settings::View as ViewKind;
 
 impl Files {
@@ -42,12 +43,14 @@ impl Files {
                 Some(Mode::Gallery(strip)) => strip.large(),
                 _ => None,
             };
-            let shows = rows.is_some() && self.open.is_none() && !self.in_archive();
+            let shows = rows.is_some() && self.open.is_none();
+            // a member of an archive is told of by its row, never read
+            let member = shows.then(|| self.member_facts()).flatten();
             let now = shows.then(|| self.here()).flatten().map(|(path, _)| (path, self.stamp()));
             let was = std::mem::replace(&mut self.larger[at], now.clone());
             let moved = was.as_ref().map(|was| &was.0) != now.as_ref().map(|now| &now.0);
             let changed = !moved && was != now;
-            let near = moved.then(|| self.beside_cursor());
+            let near = (moved && member.is_none()).then(|| self.beside_cursor());
             self.aside.set(false);
 
             let used = right == self.tabs[self.current].right;
@@ -80,6 +83,9 @@ impl Files {
                 preview.plays = used;
                 match now {
                     None => preview.clear(cx),
+                    Some(_) if let Some((facts, words)) = member => {
+                        preview.listed(cx, facts, words);
+                    }
                     Some((path, _)) => {
                         preview.show(cx, &path);
                         if changed {
@@ -95,6 +101,27 @@ impl Files {
                 self.put_away(ui, at);
             }
         }
+    }
+
+    /// What the row under the cursor says of a member of an archive, and what stands for its
+    /// content. None outside an archive.
+    fn member_facts(&self) -> Option<(Facts, &'static str)> {
+        let listing = self.listing();
+        let entry = listing.entry(listing.cursor_row().filter(|_| self.in_archive())?)?;
+        let about = entry.facts;
+        let modified = about.and_then(|about| u64::try_from(about.modified).ok());
+        let facts = Facts {
+            path: listing.shown.as_ref()?.path_of(&entry),
+            mime: if entry.is_folder() { "inode/directory".to_owned() } else { String::new() },
+            kind: Kind::Binary,
+            size: about.map_or(0, |about| about.size),
+            modified: modified
+                .filter(|&since| since > 0)
+                .map(|since| UNIX_EPOCH + Duration::from_nanos(since)),
+            content: Vec::new(),
+        };
+        let words = if entry.is_folder() { "A folder" } else { "No preview inside an archive" };
+        Some((facts, words))
     }
 
     fn put_away(&mut self, ui: &mut Ui<Self>, at: usize) {
