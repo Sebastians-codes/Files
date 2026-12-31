@@ -1,3 +1,5 @@
+use std::process::Command;
+
 use super::*;
 use qxtui::Rect;
 
@@ -8,6 +10,7 @@ fn thing(kind: Kind, ending: &str) -> Thing {
         ink: Color::rgb(200, 180, 150),
         ending: ending.to_owned(),
         known: None,
+        pictured: false,
         photos: Vec::new().into(),
     }
 }
@@ -72,4 +75,37 @@ fn the_pictures_grow_with_the_cells() {
     for (one, two) in [(one.w, two.w), (one.h, two.h), (held.x, twice.x), (held.y, twice.y)] {
         assert!((one * 2 - two).abs() <= 8, "{one} and {two}");
     }
+}
+
+#[test]
+fn a_missing_photo_is_made_and_one_that_cant_be_read_stays_a_page() {
+    let at = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("target/test-folders/prints");
+    _ = std::fs::remove_dir_all(&at);
+    std::fs::create_dir_all(&at).unwrap();
+    let mut ffmpeg = Command::new("ffmpeg");
+    ffmpeg.args(["-nostdin", "-v", "error", "-f", "lavfi", "-i", "color=red:s=40x30"]);
+    ffmpeg.args(["-frames:v", "1"]).arg(at.join("red.png"));
+    assert!(ffmpeg.status().unwrap().success());
+    std::fs::write(at.join("broken.png"), "no photo").unwrap();
+    let of = |name: &str, pictured| Thing {
+        path: at.join(name),
+        pictured,
+        ..thing(Kind::Picture, "PNG")
+    };
+    let (cancel, thumbs) = (Cancel::default(), Thumbs::new(&at.join("cache")));
+    let types: Types = Arc::new(|_| "image/png".to_owned());
+    let make = |things| {
+        let order = order(things, Size::new(12, 24));
+        let mut photos = order.photos(&thumbs, &cancel);
+        assert!(photos.iter().all(Option::is_none));
+        let mut told = 0;
+        order.make_photos(&mut photos, (&thumbs, &types), &cancel, |_| told += 1);
+        (photos, told)
+    };
+    let (photos, told) = make(vec![of("red.png", false)]);
+    assert!(photos[0].is_none() && told == 0, "the settings want none");
+    let (photos, told) = make(vec![of("broken.png", true), of("red.png", true)]);
+    assert!(photos[0].is_none() && told == 1);
+    let red = photos[1].as_ref().unwrap();
+    assert!(red.w > red.h && red.rgba[0] > 200 && red.rgba[1] < 60, "{:?}", &red.rgba[..4]);
 }
