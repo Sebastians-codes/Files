@@ -121,17 +121,22 @@ pub struct Spot {
 
 /// A press that may become a drag, or a click.
 pub struct Press {
-    /// The entry it is on.
+    /// The entry it is on, and the row that had it.
+    path: PathBuf,
     at: usize,
     from: (i32, i32),
     /// What was held back until it is clear that nothing is dragged: a press on what is
     /// picked must not unpick the rest, which is to be carried along.
     held_back: Option<Take>,
     opens: bool,
-    /// The entry it is on where that is in a column beside the folder in use, and whether it
-    /// is a folder.
-    beside: Option<(PathBuf, bool)>,
+    /// Where the entry is in a column beside the folder in use: whether it is a folder.
+    beside: Option<bool>,
+    /// What showed when the button went down.
+    on: Showing,
 }
+
+/// The tab, its folder and whether a search's results stand in its place.
+type Showing = (usize, PathBuf, bool);
 
 impl Press {
     /// The press changes nothing until it turns out to be a click.
@@ -141,6 +146,25 @@ impl Press {
 }
 
 impl Files {
+    /// A held press is about what showed then: once that is left, by a key or a side button,
+    /// nothing comes of it.
+    fn showing(&self) -> Showing {
+        let tab = self.tab();
+        (self.current, tab.folder.path().to_owned(), tab.find.is_some())
+    }
+
+    fn path_at(&self, row: usize) -> Option<PathBuf> {
+        let listing = self.listing();
+        Some(listing.shown.as_ref()?.path_of(&listing.entry(row)?))
+    }
+
+    /// The row that has the pressed entry now. The list may have changed under a held button:
+    /// left and come back to, or a file deleted by another program.
+    fn pressed_row(&self, press: &Press) -> Option<usize> {
+        let has = |row: &usize| self.path_at(*row).as_ref() == Some(&press.path);
+        Some(press.at).filter(has).or_else(|| (0..self.listing().len()).find(has))
+    }
+
     /// The mount table. The kernel answers it at once, where a question to a disk could
     /// hang.
     fn mounts(&self) -> Vec<u8> {
@@ -205,13 +229,15 @@ impl Files {
         let plain = !event.ctrl && !event.shift;
         let one = self.settings.clicks == crate::settings::Clicks::One;
         let held_back = picked.then_some(how);
-        Some(Press { at, from: (event.x, event.y), held_back, opens: plain && one, beside: None })
+        let (path, from, opens) = (self.path_at(at)?, (event.x, event.y), plain && one);
+        Some(Press { path, at, from, held_back, opens, beside: None, on: self.showing() })
     }
 
     /// A press on an entry of another column.
     pub fn may_carry_beside(&self, event: &MouseEvent, path: PathBuf, folder: bool) -> Press {
         let from = (event.x, event.y);
-        Press { at: 0, from, held_back: None, opens: false, beside: Some((path, folder)) }
+        let (beside, on) = (Some(folder), self.showing());
+        Press { path, at: 0, from, held_back: None, opens: false, beside, on }
     }
 
     /// Takes into use the folder `path` lies in, with the cursor on it.
@@ -252,14 +278,17 @@ impl Files {
         if (event.x, event.y) == press.from {
             return false;
         }
-        let paths = match &press.beside {
-            Some((path, _)) => vec![path.clone()],
+        // the press is used up
+        let here = press.beside.is_some()
+            || self.pressed_row(press).is_some_and(|row| self.listing().is_selected(row));
+        if press.on != self.showing() || !here {
+            return true;
+        }
+        let paths = match press.beside {
+            Some(_) => vec![press.path.clone()],
             None => self.listing().targets_whole(),
         };
-        let folders = match &press.beside {
-            Some((_, folder)) => *folder,
-            None => self.listing().targets_hold_folder(),
-        };
+        let folders = press.beside.unwrap_or_else(|| self.listing().targets_hold_folder());
         // what is taken out of the trash by hand would leave its record behind
         if paths.iter().any(|path| self.is_trash(path)) {
             return false;
@@ -276,10 +305,7 @@ impl Files {
         let carried = Carried {
             unpacked,
             folders,
-            all_folders: match &press.beside {
-                Some((_, folder)) => *folder,
-                None => self.listing().targets_all_folders(),
-            },
+            all_folders: press.beside.unwrap_or_else(|| self.listing().targets_all_folders()),
             mounts: self.mounts(),
             paths,
         };
@@ -306,17 +332,19 @@ impl Files {
 
     /// The press ended where it began, so it was a click.
     pub fn clicked(&mut self, ui: &mut Ui<Self>, press: Press, at: Option<usize>) {
-        if let Some((path, _)) = &press.beside {
-            self.go_beside(ui, path);
-            return self.changed(ui);
-        }
-        if at != Some(press.at) {
+        if press.on != self.showing() {
             return;
         }
-        if let Some(how) = press.held_back {
-            self.listing_mut().take(press.at, how);
+        if press.beside.is_some() {
+            self.go_beside(ui, &press.path);
+            return self.changed(ui);
         }
-        if press.opens {
+        let Some(row) = self.pressed_row(&press).filter(|&row| at == Some(row)) else { return };
+        if let Some(how) = press.held_back {
+            self.listing_mut().take(row, how);
+        }
+        // what opens is what the cursor is on
+        if press.opens && self.listing().cursor_row() == Some(row) {
             self.enter(ui);
         }
         self.changed(ui);

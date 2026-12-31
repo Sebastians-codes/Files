@@ -367,18 +367,11 @@ impl Pane {
         pillars.find(|(_, pillar)| lies(pillar))
     }
 
-    /// The mouse over a folder that was left: what is under it is about to change, so only going
-    /// back and forward counts.
+    /// The mouse over a folder that was left: what is under it is about to change, so nothing
+    /// done there counts.
     fn passing(&mut self, cx: &mut Cx<'_, Files, ()>, event: &MouseEvent) -> bool {
         cx.app.drop_band();
-        match (event.kind, event.button) {
-            (MouseKind::Release, _) => return self.grab.take().is_some(),
-            (MouseKind::Press, 8 | 9) => _ = rows::press(cx, event, None),
-            _ => return false,
-        }
-        cx.app.aside.set(false);
-        cx.app.changed(&mut cx.ui);
-        true
+        event.kind == MouseKind::Release && self.grab.take().is_some()
     }
 }
 
