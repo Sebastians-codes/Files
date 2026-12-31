@@ -9,7 +9,7 @@ publish = false
 libc = "0.2"
 miniz_oxide = "0.9.1"
 rustix = { version = "1", features = ["event", "fs", "process"] }
-qxtui = { git = "file:///home/pmp/source/projects/QxTuiRust", branch = "main" }
+qxtui = { git = "https://github.com/Sebastians-codes/QxTuiRust", branch = "main" }
 
 [lints.rust]
 unsafe_op_in_unsafe_fn = "deny"
