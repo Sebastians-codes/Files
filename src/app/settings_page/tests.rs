@@ -119,6 +119,13 @@ const PROBES: &[Probe] = &[
         key(&mut room.ui, &mut room.app, Key::Backspace);
         room.place()
     }),
+    // in the grid vi's "l" goes right, where files' own opens
+    probe("keys", GRID, |mut room| {
+        room.click("box");
+        let l = KeyEvent { ch: 'l', ..KeyEvent::of(Key::Char) };
+        room.ui.dispatch_key(&mut room.app, &l);
+        room.place()
+    }),
     probe("middle-click", LIST, |mut room| {
         let (x, y) = at(&mut room.ui, &mut room.app, "box");
         for kind in [MouseKind::Press, MouseKind::Release] {

@@ -13,6 +13,7 @@ use qxtui::Point;
 use qxtui::core::{ContextMenu, MenuItem, Ui};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
+use super::commands::Do;
 use super::inside;
 use super::jobs::shown;
 use super::sidebar::Role;
@@ -365,36 +366,37 @@ impl Files {
     /// The menu of a row on a shelf, or of the blank beside them.
     pub(super) fn shelf_menu(&mut self, ui: &mut Ui<Self>, at: Point, on_row: bool) {
         let Some(shelf) = &self.tab().shelf else { return };
-        let hinted = |label: &str, key: &str, msg: Msg| {
+        let hint = self.key_hints(ui);
+        let hinted = |label: &str, what: Option<Do>, msg: Msg| {
             let mut item = MenuItem::new(label, msg);
-            item.hint = (!key.is_empty()).then(|| key.to_owned());
+            item.hint = what.and_then(&hint);
             item
         };
         let mut items = Vec::new();
         match (shelf.kind, on_row) {
             (ShelfKind::Trash, true) => items.extend([
                 item("Put back", Act::PutBack),
-                hinted("Open", "Enter", Msg::Enter),
+                hinted("Open", Some(Do::Open), Msg::Enter),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Delete for good", "Del", Msg::Trash),
-                hinted("Properties…", "I", Msg::AskProperties(None)),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Delete for good", Some(Do::Trash), Msg::Trash),
+                hinted("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
             ]),
             (ShelfKind::Recent, true) => items.extend([
-                hinted("Open", "Enter", Msg::Enter),
-                hinted("Open with…", "", Msg::OpenWith(false)),
-                hinted("Open its folder", "L", Msg::Reveal),
+                hinted("Open", Some(Do::Open), Msg::Enter),
+                hinted("Open with…", None, Msg::OpenWith(false)),
+                hinted("Open its folder", Some(Do::Reveal), Msg::Reveal),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Copy path", "yp", Msg::CopyPath),
-                hinted("Remove from this list", "Del", Msg::Trash),
-                hinted("Properties…", "I", Msg::AskProperties(None)),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Copy path", Some(Do::CopyPath), Msg::CopyPath),
+                hinted("Remove from this list", Some(Do::Trash), Msg::Trash),
+                hinted("Properties…", Some(Do::Properties), Msg::AskProperties(None)),
             ]),
             (ShelfKind::Archive, true) => items.extend([
-                hinted("Open", "Enter", Msg::Enter),
+                hinted("Open", Some(Do::Open), Msg::Enter),
                 MenuItem::separator(),
-                hinted("Copy", "Ctrl+C", Msg::Copy),
-                hinted("Copy path", "yp", Msg::CopyPath),
+                hinted("Copy", Some(Do::Copy), Msg::Copy),
+                hinted("Copy path", Some(Do::CopyPath), Msg::CopyPath),
             ]),
             (ShelfKind::Archive, false) => {}
             (ShelfKind::Trash, false) => {
@@ -410,8 +412,9 @@ impl Files {
         }
         if !on_row {
             items.extend([
-                hinted("Back", "b", Msg::Back),
-                hinted("Settings…", ",", Msg::OpenSettings),
+                hinted("Back", Some(Do::Back), Msg::Back),
+                hinted("Commands…", Some(Do::Commands), Msg::Commands(false)),
+                hinted("Settings…", Some(Do::Settings), Msg::OpenSettings),
             ]);
         }
         ui.open(ContextMenu::new(items, at));

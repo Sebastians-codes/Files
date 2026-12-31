@@ -5,11 +5,14 @@ use qxtui::core::Ui;
 use qxtui::widgets::{Prompt, PromptEvent, Setting, SettingsSection, SettingsView};
 
 use super::views::Column;
-use super::{Files, Msg, format, path_rows, place_preview, start};
+use super::{Files, Msg, commands, format, path_rows, place_preview, start};
 use crate::settings::{OPTIONS, Preview, Settings, Start, Values};
 
 /// Options that do nothing yet: each comes back with what it does.
-const NOT_YET: &[&str] = &["git", "keys"];
+const NOT_YET: &[&str] = &["git"];
+
+/// The group that ends with the choice of keys, and so has each key after it.
+const KEYS: &str = "Behaviour";
 
 /// Choices of the others that do nothing yet.
 const NOT_YET_CHOICES: &[(&str, &str)] =
@@ -80,6 +83,9 @@ impl Files {
                 _ => sections.push((option.group, rows)),
             }
         }
+        if let Some((_, items)) = sections.iter_mut().find(|(group, _)| *group == KEYS) {
+            items.push(Setting::action("Every key", "Change…", || Msg::Commands(true)));
+        }
         let sections =
             sections.into_iter().map(|(title, items)| SettingsSection::new(title, items));
         self.page = Some(ui.open(SettingsView::new("Settings", sections.collect())));
@@ -101,6 +107,7 @@ impl Files {
             return;
         }
         self.start_in(ui, &before);
+        self.keymap = commands::keymap(&self.settings).0;
         let now = self.settings.clone();
         format::set_style(now.sizes, now.dates);
         self.hidden = now.hidden;

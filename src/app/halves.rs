@@ -8,6 +8,7 @@ use qxtui::Rect;
 use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::Split;
 
+use super::commands::Do;
 use super::places::ShelfKind;
 use super::views::{self, Mode, Pane};
 use super::{Files, LEAST_BESIDE, Msg, Spot, Tab};
@@ -281,9 +282,9 @@ impl Files {
 }
 
 /// What the row menu of a folder and the menu of a half of two add.
-pub(super) fn to_other_items() -> [(&'static str, &'static str, Msg); 2] {
+pub(super) fn to_other_items() -> [(&'static str, Do, Msg); 2] {
     [
-        ("Copy to the other side", "C", Msg::ToOther(false)),
-        ("Move to the other side", "M", Msg::ToOther(true)),
+        ("Copy to the other side", Do::CopyAcross, Msg::ToOther(false)),
+        ("Move to the other side", Do::MoveAcross, Msg::ToOther(true)),
     ]
 }
