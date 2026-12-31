@@ -15,7 +15,7 @@ use qxtui::render::{TextStyle, width};
 use qxtui::{Color, Point, Rect};
 
 use super::arcs::{GATHERED, Piece};
-use super::web::{Node, pack};
+use super::web::{Node, Packed, pack};
 
 /// What a drawing of so fine or so coarse dots can show.
 struct Grain {
@@ -37,13 +37,15 @@ struct Grain {
     rest: f32,
 }
 
+/// The most dots there are: a drawing holds three points for each.
+const MOST: usize = 10_000;
 /// Where the terminal draws at its pixels.
 const FINE: Grain = Grain {
-    most: 320,
-    fewest: 60,
-    cells: 14,
-    of_middle: 40,
-    of_folder: 10,
+    most: MOST,
+    fewest: MOST,
+    cells: 1,
+    of_middle: MOST,
+    of_folder: MOST,
     least: [1.2, 0.45, 1.5],
     gap: 1.6,
     radius: 9.0,
@@ -64,7 +66,7 @@ const COARSE: Grain = Grain {
 /// How many of the largest are named in braille, where zooming in shows little more.
 const NAMED: usize = 8;
 /// The most folders of the middle drawn by themselves, in either grain, so that both look alike.
-const TOP: usize = 10;
+const TOP: usize = 16;
 /// All of it is never shown nearer than this, however little there is.
 const NEAREST_WHOLE: f32 = 2.5;
 const MOST_ZOOM: f32 = 12.0;
@@ -288,6 +290,8 @@ struct Body {
     share: f32,
     radius: f32,
     at: [f32; 2],
+    /// Whether the line from its folder reaches it without crossing another.
+    lined: bool,
 }
 
 /// How wide the lines are.
@@ -379,7 +383,7 @@ impl Graph {
             // a new one comes out of the folder that holds it
             let by = bodies.get(usize::from(dot.parent)).map(|b: &Body| b.at);
             let at = was.get(&dot.id).copied().or(by).unwrap_or_default();
-            bodies.push(Body { share, radius, at });
+            bodies.push(Body { share, radius, at, lined: true });
         }
         self.bodies = bodies;
         (self.loose, self.shift) = (true, None);
@@ -393,11 +397,11 @@ impl Graph {
     /// The places the dots belong at in a chart of this size, and the camera that shows them
     /// all. Dots are sized for the screen, but the room names take does not shrink with them,
     /// so how small the dots must be for all to fit is found by trying.
-    fn places(&self) -> (Vec<[f32; 2]>, Vec<f32>, Camera) {
+    fn places(&self) -> (Packed, Vec<f32>, Camera) {
         let grain = self.grain();
         let [w, h] = self.room.map(|side| (side - 6.0).max(1.0));
         let mut scale = 1.0f32;
-        let mut found = (Vec::new(), Vec::new(), [0.0; 2], 1.0);
+        let mut found = None;
         let ways = ways(&self.dots);
         let pad = |shape| if shape == Shape::Folder { grain.gap * 0.8 } else { 0.0 };
         for _ in 0..10 {
@@ -427,11 +431,11 @@ impl Graph {
                     Node { parent: dot.parent, radius, clear, way, shut }
                 })
                 .collect();
-            let at = pack(&nodes, grain.gap * scale, w / h);
+            let packed = pack(&nodes, grain.gap * scale, w / h);
             let drawn: Vec<f32> =
                 self.dots.iter().zip(&nodes).map(|(d, n)| n.radius - pad(d.shape)).collect();
             let reach = |axis: usize, sign: f32| {
-                let all = at.iter().zip(&drawn).map(|(at, r)| sign * at[axis] + r);
+                let all = packed.at.iter().zip(&drawn).map(|(at, r)| sign * at[axis] + r);
                 all.fold(0.1, f32::max)
             };
             let [left, right, top, bottom] =
@@ -440,18 +444,19 @@ impl Graph {
             // never nearer than fits, so that nothing of it is cut off
             let radii = drawn;
             let middle = [(right - left) / 2.0, (bottom - top) / 2.0];
-            found = (at, radii, middle, fits.min(1.0));
+            found = Some((packed, radii, middle, fits.min(1.0)));
             scale = (scale * fits.sqrt()).clamp(0.3, NEAREST_WHOLE);
         }
-        let (at, radii, middle, zoom) = found;
-        (at, radii, Camera::with(middle, self.room.map(|side| side / 2.0), zoom))
+        let (packed, radii, middle, zoom) = found.expect("tried more than once");
+        (packed, radii, Camera::with(middle, self.room.map(|side| side / 2.0), zoom))
     }
 
     /// Puts every dot where it belongs at once.
     fn settle(&mut self) {
-        let (at, radii, camera) = self.places();
-        for ((body, at), radius) in self.bodies.iter_mut().zip(at).zip(radii) {
-            (body.at, body.radius) = (at, radius);
+        let (to, radii, camera) = self.places();
+        let found = to.at.into_iter().zip(to.lined).zip(radii);
+        for (body, ((at, lined), radius)) in self.bodies.iter_mut().zip(found) {
+            (body.at, body.radius, body.lined) = (at, radius, lined);
         }
         if !self.moved {
             self.camera = Some(camera);
@@ -500,8 +505,9 @@ impl Graph {
             let by = &bodies[parent];
             let [dx, dy] = [body.at[0] - by.at[0], body.at[1] - by.at[1]];
             let far = dx.hypot(dy).max(0.01);
-            let from = (rims[parent] / far).min(1.0);
+            let from = if body.lined { (rims[parent] / far).min(1.0) } else { 1.0 };
             let to = (1.0 - rims[n] / far).max(from);
+            let to = if body.lined { to } else { from };
             points.extend([from, to].map(|t| [by.at[0] + dx * t, by.at[1] + dy * t]));
         }
     }
@@ -813,9 +819,10 @@ impl Graph {
     ) {
         if self.loose && self.room[0] > 0.0 {
             self.loose = false;
-            let (to, radii, camera) = self.places();
-            for (body, radius) in self.bodies.iter_mut().zip(radii) {
-                body.radius = radius;
+            let (Packed { at: to, lined }, radii, camera) = self.places();
+            for (body, (radius, lined)) in self.bodies.iter_mut().zip(radii.into_iter().zip(lined))
+            {
+                (body.radius, body.lined) = (radius, lined);
             }
             let from = self.bodies.iter().map(|b| b.at).collect();
             let camera = self.camera.filter(|_| !self.moved).map(|now| [now, camera]);
@@ -1073,10 +1080,10 @@ mod tests {
     fn a_folder_draws_its_largest_and_the_rest_in_one_and_opens_more() {
         let middle = Piece::folder("r", vec![folder("f", 500)]);
         let mut opened = HashMap::new();
-        let dots = cut(&middle, &[], &opened, (&FINE, FINE.most));
-        assert_eq!(dots.len(), 1 + 1 + FINE.of_folder + 1);
+        let dots = cut(&middle, &[], &opened, (&COARSE, COARSE.most));
+        assert_eq!(dots.len(), 1 + 1 + COARSE.of_folder + 1);
         let rest = dots.last().unwrap();
-        assert_eq!((rest.shape, rest.smaller as usize), (Shape::Rest, 500 - FINE.of_folder));
+        assert_eq!((rest.shape, rest.smaller as usize), (Shape::Rest, 500 - COARSE.of_folder));
         assert_eq!(rest.path, [0, GATHERED]);
         assert_eq!(
             rest.size + dots[2..dots.len() - 1].iter().map(|d| d.size).sum::<u64>(),
@@ -1084,9 +1091,17 @@ mod tests {
         );
         opened.insert(dots[1].id, 1);
         assert_eq!(
-            cut(&middle, &[], &opened, (&FINE, FINE.most)).len(),
-            1 + 1 + FINE.of_folder * 4 + 1
+            cut(&middle, &[], &opened, (&COARSE, COARSE.most)).len(),
+            1 + 1 + COARSE.of_folder * 4 + 1
         );
+    }
+
+    #[test]
+    fn where_there_are_pixels_every_file_is_a_dot() {
+        let middle = Piece::folder("r", vec![folder("f", 3000), folder("g", 40)]);
+        let dots = cut(&middle, &[], &HashMap::new(), (&FINE, FINE.most));
+        assert_eq!(dots.len(), 1 + 2 + 3040);
+        assert!(dots.iter().all(|d| d.shape != Shape::Rest));
     }
 
     #[test]
@@ -1120,7 +1135,7 @@ mod tests {
             graph.room = [800.0, 500.0];
             (graph.row, graph.column) = (16.0, 8.0);
             graph.sync(&middle, &[], 1, 4000);
-            let (at, _, _) = graph.places();
+            let at = graph.places().0.at;
             let angle = |name: &str| {
                 let n = graph.dots.iter().position(|d| d.name == format!("{name}/")).unwrap();
                 (at[n][1] - at[0][1]).atan2(at[n][0] - at[0][0])

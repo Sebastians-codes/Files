@@ -63,8 +63,8 @@ pub enum Cut {
 }
 
 /// The pieces the graph is cut from at most, and in any folder below the middle.
-const WEB: usize = 4000;
-const EACH: usize = 200;
+const WEB: usize = 10_000;
+const EACH: usize = WEB;
 
 /// Grows `root` downwards, the largest folders first, until it has [`WEB`] pieces: the middle
 /// lists all of its own up to `middle`. `of` answers what lies in a folder, the largest

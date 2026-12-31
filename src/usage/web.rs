@@ -9,6 +9,10 @@ use std::f32::consts::{FRAC_PI_2, PI, TAU};
 const FAN: f32 = TAU * 0.36;
 /// How far one side is stretched, at most, to fill the room.
 const STRETCH: f32 = 1.5;
+/// More files than this in one folder lie packed in ring upon ring around it.
+const CROWD: usize = 16;
+/// How often the files of a folder are laid again for folders that had to turn.
+const TURNS: usize = 4;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Node {
@@ -30,9 +34,17 @@ struct Round {
     radius: f32,
 }
 
-/// The place of every dot, the first at the origin, with `gap` left between them. The whole is
-/// made about `aspect` times as wide as it is high.
-pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Vec<[f32; 2]> {
+/// The places, the first at the origin, and whether a line to each can be drawn: of the files
+/// packed around a folder only the innermost ring can be reached without crossing another.
+pub struct Packed {
+    pub at: Vec<[f32; 2]>,
+    pub lined: Vec<bool>,
+}
+
+/// The place of every dot, with `gap` left between them. The whole is made about `aspect` times
+/// as wide as it is high.
+pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Packed {
+    let mut lined = vec![true; nodes.len()];
     let mut below = vec![Vec::new(); nodes.len()];
     for (n, node) in nodes.iter().enumerate().skip(1) {
         below[usize::from(node.parent)].push(n);
@@ -47,43 +59,77 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Vec<[f32; 2]> {
             rounds[n] = Round { on: 0.0, radius: own };
             continue;
         }
+        let keep = (own + gap * 1.5).max(nodes[n].clear);
+        let shut = nodes[n].shut;
+        // many folders on one circle would make it huge: past the first, whose folders go the
+        // ways told, all of a crowd is packed alike, each as large as all that lies in it
+        if n != 0 && below[n].len() > CROWD {
+            disc(&rounds, &below[n], keep, gap, (&[PI], shut), &mut from, &mut lined);
+            let mut all = vec![([0.0; 2], own)];
+            all.extend(below[n].iter().map(|&c| {
+                let ([x, y], Round { on, radius }) = (from[c], rounds[c]);
+                let (sin, cos) = y.atan2(x).sin_cos();
+                // `from` is where its circle is, so far; its dot lies short of that
+                from[c] = [x - on * cos, y - on * sin];
+                ([x, y], radius)
+            }));
+            rounds[n] = around(&all);
+            continue;
+        }
         let (mut folders, leaves): (Vec<usize>, Vec<usize>) =
             below[n].iter().partition(|&&c| !below[c].is_empty() || nodes[c].way.is_some());
         folders.sort_by(|&a, &b| rounds[b].radius.total_cmp(&rounds[a].radius));
         let ways = slices(&folders, &rounds, n == 0, aspect);
-        let ways: Vec<(f32, f32)> =
+        let mut ways: Vec<(f32, f32)> =
             folders.iter().zip(ways).map(|(&f, way)| nodes[f].way.unwrap_or(way)).collect();
-        // the lines that leave this circle of files, which they keep clear of
-        let mut lines: Vec<f32> = ways.iter().map(|&(angle, _)| angle).collect();
-        if n != 0 {
-            lines.push(PI);
-        }
-        let keep = (own + gap * 1.5).max(nodes[n].clear);
-        let shut = nodes[n].shut;
-        let inner = circle(nodes, &leaves, keep, gap, (&lines, shut), &mut from);
-        let mut all: Vec<([f32; 2], f32)> =
-            leaves.iter().map(|&c| (from[c], nodes[c].radius)).collect();
-        all.push(([0.0; 2], own));
-        // the told ways are not moved, so each goes out only as far as the others make it
-        let mut placed: Vec<([f32; 2], f32)> = Vec::new();
-        for (&folder, &(angle, half)) in folders.iter().zip(&ways) {
-            let Round { on, radius } = rounds[folder];
-            let (sin, cos) = angle.sin_cos();
-            let far = if nodes[folder].way.is_none() {
-                (inner + radius + gap).max((radius + gap / 2.0) / half.sin())
+        let mut all: Vec<([f32; 2], f32)> = Vec::new();
+        // the files keep clear of the lines that leave their folder, so where a folder has to
+        // turn they are laid again
+        for _ in 0..TURNS {
+            let mut lines: Vec<f32> = ways.iter().map(|&(angle, _)| angle).collect();
+            if n != 0 {
+                lines.push(PI);
+            }
+            let inner = if leaves.len() > CROWD {
+                let held = (&lines[..], shut);
+                disc(&rounds, &leaves, keep, gap, held, &mut from, &mut lined)
             } else {
-                let mut far = inner + radius + gap;
-                while placed
-                    .iter()
-                    .any(|&other| meets(([far * cos, far * sin], radius), other, gap))
-                {
-                    far += (radius / 4.0).max(gap);
-                }
-                placed.push(([far * cos, far * sin], radius));
-                far
+                circle(nodes, &leaves, keep, gap, (&lines, shut), &mut from)
             };
-            from[folder] = [(far - on) * cos, (far - on) * sin];
-            all.push(([far * cos, far * sin], radius));
+            all = leaves.iter().map(|&c| (from[c], nodes[c].radius)).collect();
+            all.push(([0.0; 2], own));
+            // the told ways are not moved, so each goes out only as far as the others make it
+            let mut placed: Vec<([f32; 2], f32)> = Vec::new();
+            let mut turned = false;
+            for (&folder, way) in folders.iter().zip(&mut ways) {
+                let Round { on, radius } = rounds[folder];
+                let told = nodes[folder].way.is_some();
+                if told {
+                    let angle = past(way.0, &placed, gap);
+                    turned |= angle != way.0;
+                    way.0 = angle;
+                }
+                let (angle, half) = *way;
+                let (sin, cos) = angle.sin_cos();
+                let far = if told {
+                    let mut far = inner + radius + gap;
+                    while placed
+                        .iter()
+                        .any(|&other| meets(([far * cos, far * sin], radius), other, gap))
+                    {
+                        far += (radius / 4.0).max(gap);
+                    }
+                    placed.push(([far * cos, far * sin], radius));
+                    far
+                } else {
+                    (inner + radius + gap).max((radius + gap / 2.0) / half.sin())
+                };
+                from[folder] = [(far - on) * cos, (far - on) * sin];
+                all.push(([far * cos, far * sin], radius));
+            }
+            if !turned {
+                break;
+            }
         }
         rounds[n] = around(&all);
     }
@@ -97,6 +143,26 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Vec<[f32; 2]> {
         heading[n] = heading[parent] + y.atan2(x);
     }
     stretch(&mut at, aspect);
+    Packed { at, lined }
+}
+
+/// `angle`, or where the way there runs through one of the circles `placed`, the first way past
+/// all of them: however far out, what lies behind a circle stays behind it.
+fn past(angle: f32, placed: &[([f32; 2], f32)], gap: f32) -> f32 {
+    let mut at = angle;
+    let mut side = None;
+    // each turn leaves one more circle behind
+    for _ in 0..=placed.len() {
+        let through = placed.iter().find_map(|&([x, y], radius)| {
+            let far = x.hypot(y);
+            let half = ((radius + gap / 2.0) / far).min(1.0).asin();
+            let off = (at - y.atan2(x) + PI).rem_euclid(TAU) - PI;
+            (off.abs() < half).then_some((y.atan2(x), half, off))
+        });
+        let Some((middle, half, off)) = through else { return at };
+        let side = *side.get_or_insert(1.0f32.copysign(off));
+        at = middle + side * (half + 0.01);
+    }
     at
 }
 
@@ -173,26 +239,8 @@ fn circle(
     loop {
         let wide = |r: f32| 2.0 * ((r + gap / 2.0) / far).min(1.0).asin();
         let all: f32 = leaves.iter().map(|&l| wide(nodes[l].radius)).sum();
-        // the ways left free between the lines, as stretches from the first shut one on
         let line = wide(0.0) / 2.0 + gap / 2.0 / far;
-        let shut = lines.iter().map(|&l| (l, line)).chain(held);
-        let start = shut.clone().next().map_or(-FRAC_PI_2, |(at, half)| at - half);
-        let mut shut: Vec<(f32, f32)> = shut
-            .map(|(at, half)| {
-                let from = (at - half - start).rem_euclid(TAU);
-                (from, from + 2.0 * half)
-            })
-            .collect();
-        shut.sort_by(|a, b| a.0.total_cmp(&b.0));
-        // what reaches round past the start shuts the start as well
-        let mut up_to = shut.iter().map(|s| s.1 - TAU).fold(0.0f32, f32::max);
-        let mut free = Vec::new();
-        for (from, to) in shut.into_iter().chain([(TAU, TAU)]) {
-            if from > up_to {
-                free.push((up_to, from));
-            }
-            up_to = up_to.max(to);
-        }
+        let (start, free) = free(lines, held, line);
         let room: f32 = free.iter().map(|(a, b)| b - a).sum();
         if all <= room {
             let spare = (room - all) / leaves.len() as f32;
@@ -220,6 +268,70 @@ fn circle(
     }
 }
 
+/// The ways round a dot left free between the `lines`, each `line` wide to either side, and
+/// what else is held: stretches of angle counted on from the first given one.
+fn free(lines: &[f32], held: Option<(f32, f32)>, line: f32) -> (f32, Vec<(f32, f32)>) {
+    let shut = lines.iter().map(|&l| (l, line)).chain(held);
+    let start = shut.clone().next().map_or(-FRAC_PI_2, |(at, half)| at - half);
+    let mut shut: Vec<(f32, f32)> = shut
+        .map(|(at, half)| {
+            let from = (at - half - start).rem_euclid(TAU);
+            (from, from + 2.0 * half)
+        })
+        .collect();
+    shut.sort_by(|a, b| a.0.total_cmp(&b.0));
+    // what reaches round past the start shuts the start as well
+    let mut up_to = shut.iter().map(|s| s.1 - TAU).fold(0.0f32, f32::max);
+    let mut free = Vec::new();
+    for (from, to) in shut.into_iter().chain([(TAU, TAU)]) {
+        if from > up_to {
+            free.push((up_to, from));
+        }
+        up_to = up_to.max(to);
+    }
+    (start, free)
+}
+
+/// Packs the circles of `these` close around a dot, the largest innermost, ring upon ring,
+/// leaving the ways of the `lines` open all the way out, and returns how far out they reach.
+fn disc(
+    rounds: &[Round],
+    these: &[usize],
+    keep: f32,
+    gap: f32,
+    (lines, held): (&[f32], Option<(f32, f32)>),
+    from: &mut [[f32; 2]],
+    lined: &mut [bool],
+) -> f32 {
+    let mut order = these.to_vec();
+    order.sort_by(|&a, &b| rounds[b].radius.total_cmp(&rounds[a].radius));
+    let close = gap * 0.35;
+    let mut next = order.into_iter().peekable();
+    let (mut edge, mut ring) = (keep, 0);
+    while let Some(&largest) = next.peek() {
+        let large = rounds[largest].radius;
+        let far = edge + large;
+        let (start, free) = free(lines, held, ((gap * 0.6) / far).min(1.0).asin());
+        for (a, b) in free {
+            let mut used = a;
+            while let Some(&leaf) = next.peek() {
+                let wide = 2.0 * ((rounds[leaf].radius + close / 2.0) / far).min(1.0).asin();
+                if used + wide > b {
+                    break;
+                }
+                let angle = start + used + wide / 2.0;
+                from[leaf] = [far * angle.cos(), far * angle.sin()];
+                lined[leaf] = ring == 0;
+                used += wide;
+                next.next();
+            }
+        }
+        edge = far + large + close;
+        ring += 1;
+    }
+    edge
+}
+
 /// A circle around all of these, with its middle straight on from the dot.
 fn around(all: &[([f32; 2], f32)]) -> Round {
     let edge = |sign: f32| all.iter().map(|(at, r)| sign * at[0] + r).fold(f32::MIN, f32::max);
@@ -243,6 +355,13 @@ mod tests {
         for folder in 1..6 {
             nodes.extend((0..folder * 7).map(|n| node(folder, 0.5 + (n % 3) as f32)));
         }
+        nodes.extend((0..600).map(|n| node(3, 0.3 + (n % 7) as f32 / 10.0)));
+        // and a folder of many small ones
+        for n in 0..40 {
+            let folder = nodes.len() as u16;
+            nodes.push(node(4, 1.0));
+            nodes.extend((0..n % 5).map(|_| node(folder, 0.5)));
+        }
         // folders within folders, a chain and a crowd
         let deep = nodes.len() as u16;
         nodes.extend([2, deep, deep + 1, 2, 2].map(|parent| node(parent, 2.0)));
@@ -254,19 +373,24 @@ mod tests {
         for (n, node) in (0..6).zip(&mut told[1..]) {
             node.way = Some((n as f32 * TAU / 6.0, TAU / 12.0));
         }
+        // and told nearly alike, the small ones behind the large
+        let mut alike = nodes.clone();
+        for (n, node) in (0..6).zip(&mut alike[1..]) {
+            node.way = Some((n as f32 * 0.001, 0.001));
+        }
         for (nodes, aspect) in
-            [&nodes, &told].into_iter().flat_map(|n| [0.5, 1.0, 2.0].map(|a| (n, a)))
+            [&nodes, &told, &alike].into_iter().flat_map(|n| [0.5, 1.0, 2.0].map(|a| (n, a)))
         {
-            let at = pack(nodes, 1.0, aspect);
+            let Packed { at, lined } = pack(nodes, 1.0, aspect);
             assert_eq!(at[0], [0.0; 2]);
             for (a, one) in nodes.iter().enumerate() {
                 for (b, other) in nodes.iter().enumerate().skip(a + 1) {
                     let far = (at[a][0] - at[b][0]).hypot(at[a][1] - at[b][1]);
-                    assert!(far >= one.radius + other.radius + 0.9, "{a} {b} {far}");
+                    assert!(far >= one.radius + other.radius + 0.3, "{a} {b} {far}");
                 }
                 for (end, line) in nodes.iter().enumerate().skip(1) {
                     let start = usize::from(line.parent);
-                    if a == end || a == start {
+                    if a == end || a == start || !lined[end] {
                         continue;
                     }
                     let [p, q] = [at[start], at[end]];
