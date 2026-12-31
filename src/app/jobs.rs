@@ -238,6 +238,7 @@ impl Files {
         let mut touched = job.touched;
         touched.extend(disk::touched_in(summary.record.steps()));
         self.recount(&touched);
+        self.weigh_drives(ui);
         let made = job.into.map(|folder| {
             let names = put_in(&folder, summary.record.steps());
             (folder, names)
@@ -453,17 +454,19 @@ impl Files {
             return self.shelf_delete(ui);
         }
         let paths = self.listing().targets();
+        self.ask_delete(ui, paths, Vec::new());
+    }
+
+    /// The question before these are deleted for good, with what is `told` of them.
+    pub(super) fn ask_delete(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, told: Vec<String>) {
         let what = match paths.as_slice() {
             [] => return,
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
-        let modal = ui.open(
-            Modal::new(format!("Delete {what} for good?"))
-                .line("This cannot be undone.")
-                .chip("Keep")
-                .chip("Delete"),
-        );
+        let modal = Modal::new(format!("Delete {what} for good?"));
+        let modal = told.into_iter().fold(modal, Modal::line);
+        let modal = ui.open(modal.line("This cannot be undone.").chip("Keep").chip("Delete"));
         let mut paths = Some(paths);
         ui.on(modal, move |event| match event {
             ModalEvent::Chip(1) => paths.take().map(|paths| Msg::Delete(Some(modal), paths)),

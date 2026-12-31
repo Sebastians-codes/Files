@@ -640,18 +640,23 @@ impl Files {
         for volume in volumes {
             let known = before.iter().find(|(old, _)| old.mounted == volume.mounted);
             let usage = known.and_then(|(_, usage)| *usage);
-            // each on its own: one that does not answer must not hold the others
-            if let Some(at) = volume.mounted.clone() {
-                let sender = ui.sender();
-                std::thread::spawn(move || {
-                    if let Ok(usage) = drives::usage(&at) {
-                        sender.post(Msg::Usage(at, usage));
-                    }
-                });
-            }
             self.drives.push((volume, usage));
         }
+        self.weigh_drives(ui);
         self.arrange_places();
+    }
+
+    /// Asks each mounted drive how full it is.
+    pub(super) fn weigh_drives(&self, ui: &Ui<Self>) {
+        // each on its own: one that does not answer must not hold the others
+        for at in self.drives.iter().filter_map(|(volume, _)| volume.mounted.clone()) {
+            let sender = ui.sender();
+            std::thread::spawn(move || {
+                if let Ok(usage) = drives::usage(&at) {
+                    sender.post(Msg::Usage(at, usage));
+                }
+            });
+        }
     }
 
     /// Does `work` to a drive off the frame thread, says what came of it, and lists them again.

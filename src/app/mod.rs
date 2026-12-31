@@ -301,6 +301,7 @@ pub enum Msg {
     Disk(Id<UsageView>, UsageEvent),
     DiskOpen(PathBuf),
     DiskTrash(PathBuf),
+    DiskDelete(PathBuf),
     /// The list of the folder this is in, the cursor on it.
     ShowInList(PathBuf),
 }
@@ -1562,6 +1563,7 @@ impl App for Files {
             Msg::Disk(view, event) => self.disk_event(ui, view, event),
             Msg::DiskOpen(path) => self.disk_open(ui, path),
             Msg::DiskTrash(path) => self.disk_trash(ui, path),
+            Msg::DiskDelete(path) => self.disk_delete(ui, path),
             Msg::ShowInList(path) => self.reveal(ui, &path),
             Msg::Set(at, word) => self.set(ui, at, &word),
             Msg::EditSetting(at) => self.edit_setting(ui, at),
