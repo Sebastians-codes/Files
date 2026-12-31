@@ -5,6 +5,7 @@ use super::super::contents::{Chapter, Contents, Hit};
 use super::super::foot::{Button, Foot, Says};
 use super::super::pages::{Pages, Zoom};
 use super::super::pdf::{self, Paper, Words};
+use super::super::shelf::Stand;
 use super::super::thumbs::Thumb;
 use super::super::tones::Surface;
 use super::*;
@@ -23,8 +24,10 @@ pub(super) struct Reading {
     size: Option<Size>,
     /// The first line of each page, where the text is shown.
     lines: Vec<usize>,
-    /// The page to begin with once there is something of it to be shown.
-    begins: usize,
+    /// Where one was when it was opened, or shown the other way.
+    stand: Stand,
+    /// How large its pages were to begin with.
+    opened: Zoom,
     /// The number of a page as far as it was typed.
     typed: Option<usize>,
     /// Reads its text for a terminal without pictures.
@@ -58,6 +61,13 @@ impl Reading {
         }
     }
 
+    /// Its pages from where it stands, as large as `zoom` unless it has a size of its own.
+    fn pages(&mut self, zoom: Zoom, viewer: bool) -> Pages {
+        let Stand { page, share, zooms } = self.stand;
+        self.opened = zooms[usize::from(viewer)].unwrap_or(zoom);
+        Pages::new(Arc::clone(&self.paper), self.opened).begin_at(page, share)
+    }
+
     /// The columns the list of chapters takes of `whole`.
     pub fn columns(&self, whole: i32) -> i32 {
         self.contents.as_ref().map_or(0, |contents| contents.columns(whole))
@@ -87,25 +97,28 @@ impl Preview {
         contents: Option<Contents>,
         unread: bool,
         small: Option<Thumb>,
+        stand: Stand,
     ) {
-        let paper = Arc::new(paper);
-        let pages = Pages::new(Arc::clone(&paper), self.next_zoom());
-        self.set_content(cx, Content::Pages(pages));
-        self.reading = Some(Reading {
-            paper,
+        self.set_content(cx, Content::None);
+        let mut reading = Reading {
+            stand: stand.within(paper.pages.len()),
+            opened: self.zoom,
+            paper: Arc::new(paper),
             contents,
             unread,
             chapters: None,
             size: None,
             lines: Vec::new(),
-            begins: 0,
             typed: None,
             text: None,
             words: None,
             waiting: Some(cx.ui.after(READING, READ)),
             held: false,
-        });
-        if let Some(thumb) = small {
+        };
+        self.content = Content::Pages(reading.pages(self.zoom, self.viewer));
+        let is_first = reading.stand.page == 0;
+        self.reading = Some(reading);
+        if let Some(thumb) = small.filter(|_| is_first) {
             let rect = cx.ui.rect();
             let area = self.areas(Size::new(rect.w, rect.h)).content;
             let cells = match &self.content {
@@ -215,12 +228,11 @@ impl Preview {
         let Some(reading) = &self.reading else { return };
         let is_full = cx.ui.pictures_can().colors == Colors::Full;
         if is_full && !matches!(self.content, Content::Pages(_)) {
-            let paper = Arc::clone(&reading.paper);
-            self.turn_over(cx, Content::Pages(Pages::new(paper, self.zoom)));
+            self.turn_over(cx, true);
         } else if !is_full && reading.text.is_none() {
             // that of a paper written anew stays until its new words are there
             if !matches!(self.content, Content::Code(_)) {
-                self.turn_over(cx, Content::None);
+                self.turn_over(cx, false);
             }
             let text = self.read(cx, |path, cancel| {
                 let text = pdf::text(path, cancel);
@@ -275,17 +287,23 @@ impl Preview {
         }
     }
 
-    /// Shows the same paper another way, at the same page.
-    fn turn_over<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, content: Content) {
-        let (reading, page) = (self.reading.take(), self.page());
+    /// Shows the same paper another way, at the same place: its pages, or nothing until its text
+    /// is there.
+    fn turn_over<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, to_pages: bool) {
+        let Some(stand) = self.stand() else { return };
+        self.zoom = self.next_zoom();
+        let mut reading = self.reading.take();
         // the file before goes on standing in for it
         let (left, leaving) = (self.left.take(), self.leaving.take());
-        self.set_content(cx, content);
-        (self.reading, self.left, self.leaving) = (reading, left, leaving);
-        if let Some(reading) = &mut self.reading {
+        self.set_content(cx, Content::None);
+        if let Some(reading) = &mut reading {
             reading.leave_off();
+            reading.stand = stand;
+            if to_pages {
+                self.content = Content::Pages(reading.pages(self.zoom, self.viewer));
+            }
         }
-        self.go_to_page(page);
+        (self.reading, self.left, self.leaving) = (reading, left, leaving);
     }
 
     pub(super) fn was_read<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, read: Read)
@@ -371,7 +389,11 @@ impl Preview {
                 code.grow(text);
                 (page, top - old.get(page).map_or(0, |&first| first.min(top)), code)
             }
-            _ => (reading.begins, 0, Code::new(text, None)),
+            _ => {
+                let Stand { page, share, .. } = reading.stand;
+                let down = share * lines_of(&lines, page, text.len()) as f64;
+                (page, down.round() as usize, Code::new(text, None))
+            }
         };
         code.numbers = false;
         code.set_wrap(true);
@@ -416,9 +438,32 @@ impl Preview {
                     _ => page_of(&reading.lines, code.top()),
                 }
             }
-            (_, Some(reading)) => reading.begins,
+            (_, Some(reading)) => reading.stand.page,
             _ => 0,
         }
+    }
+
+    /// Where one is in the paper, for the next time it is opened.
+    pub(super) fn stand(&self) -> Option<Stand> {
+        let reading = self.reading.as_ref()?;
+        let mut stand = reading.stand;
+        match &self.content {
+            Content::Pages(pages) => {
+                (stand.page, stand.share) = pages.stands();
+                if pages.zoom() != reading.opened {
+                    stand.zooms[usize::from(self.viewer)] = Some(pages.zoom());
+                }
+            }
+            Content::Code(code) => {
+                let (lines, top) = (&reading.lines, code.top());
+                stand.page = page_of(lines, top);
+                let down = top - lines.get(stand.page).map_or(0, |&first| first.min(top));
+                let all = lines_of(lines, stand.page, code.text().len());
+                stand.share = (down as f64 / all as f64).min(1.0);
+            }
+            _ => {}
+        }
+        Some(stand)
     }
 
     pub(super) fn go_to_page(&mut self, page: usize) {
@@ -429,7 +474,10 @@ impl Preview {
                     code.go_to_line(line);
                 }
             }
-            (_, Some(reading)) => reading.begins = page.min(reading.paper.pages.len() - 1),
+            (_, Some(reading)) => {
+                let page = page.min(reading.paper.pages.len() - 1);
+                reading.stand = Stand { page, share: 0.0, ..reading.stand };
+            }
             _ => {}
         }
     }
@@ -585,10 +633,15 @@ impl Preview {
         true
     }
 
-    /// How large the next paper is shown: as this one was made, unless by a step of its own.
+    /// How large the next paper is shown: as this one was made, unless by a step of its own. The
+    /// size this one was opened with may be one of its own too.
     pub(super) fn next_zoom(&self) -> Zoom {
-        match &self.content {
-            Content::Pages(pages) if !matches!(pages.zoom(), Zoom::By(_)) => pages.zoom(),
+        match (&self.content, &self.reading) {
+            (Content::Pages(pages), Some(reading))
+                if pages.zoom() != reading.opened && !matches!(pages.zoom(), Zoom::By(_)) =>
+            {
+                pages.zoom()
+            }
             _ => self.zoom,
         }
     }
@@ -615,6 +668,12 @@ impl Preview {
         self.foot = Foot::default();
         self.reading.take().and_then(|mut reading| reading.waiting.take())
     }
+}
+
+/// How many lines a page has in a text of `all`, one at least.
+fn lines_of(lines: &[usize], page: usize, all: usize) -> usize {
+    let next = lines.get(page + 1).copied().unwrap_or(all);
+    next.saturating_sub(lines.get(page).copied().unwrap_or(0)).max(1)
 }
 
 /// The page a line is on, when each begins with one of `lines`.
