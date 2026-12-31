@@ -15,6 +15,7 @@ use qxtui::text::syntax::{Language, SyntaxLines, Token};
 use qxtui::{Color, Point, Rect};
 
 use super::scroll::Rows;
+use super::select::{Selection, picked, word_at};
 use super::text::{TAB, Text};
 
 /// How much of a text one thread wraps: with more of it, others help.
@@ -58,9 +59,7 @@ pub struct Code {
     area: Rect,
     /// The line to begin with once it is.
     begins: Option<usize>,
-    /// Where selecting began and where it is.
-    selection: Option<(Place, Place)>,
-    selecting: bool,
+    selection: Selection<Place>,
     matches: Vec<Match>,
     match_at: usize,
 }
@@ -79,8 +78,7 @@ impl Code {
             starts: Vec::new(),
             area: Rect::default(),
             begins: None,
-            selection: None,
-            selecting: false,
+            selection: Selection::default(),
             matches: Vec::new(),
             match_at: 0,
         }
@@ -90,7 +88,7 @@ impl Code {
     /// selected and found stays only when it is still where it was.
     pub fn grow(&mut self, text: Arc<Text>) {
         if !text.all().as_bytes().starts_with(self.text.all().as_bytes()) {
-            (self.selection, self.selecting) = (None, false);
+            self.selection.clear();
             self.matches.clear();
         }
         let language = self.syntax.language().cloned();
@@ -245,7 +243,7 @@ impl Code {
             Key::Left if slides && (arrows || key.shift) => self.slide(-8),
             Key::Right if slides && (arrows || key.shift) => self.slide(8),
             Key::Char if key.ch == 'w' && !key.ctrl && !key.alt => self.set_wrap(!self.wrap),
-            Key::Escape if self.selection.is_some() => self.selection = None,
+            Key::Escape if self.selection.clear() => {}
             _ => return self.rows.key(key, arrows),
         }
         true
@@ -256,7 +254,7 @@ impl Code {
     pub fn mouse(&mut self, event: &MouseEvent, origin: Point, cell: i32) -> bool {
         // the bar is a blank column away from the text
         let bar = origin.x + self.area.right() + 1;
-        if !self.selecting && self.rows.mouse(event, bar, origin.y + self.area.y, cell) {
+        if !self.selection.is_held() && self.rows.mouse(event, bar, origin.y + self.area.y, cell) {
             return true;
         }
         let at = Point::new(event.x - origin.x - self.area.x, event.y - origin.y - self.area.y);
@@ -264,24 +262,14 @@ impl Code {
             MouseKind::WheelLeft => self.slide(-4),
             MouseKind::WheelRight => self.slide(4),
             MouseKind::Press if event.button == 0 && at.y >= 0 && at.y < self.area.h => {
-                let place = self.place_at(at);
-                let from = self.selection.filter(|_| event.shift).map_or(place, |(from, _)| from);
-                self.selection = Some((from, place));
-                self.selecting = true;
+                self.selection.press(self.place_at(at), event.shift);
             }
-            MouseKind::Motion if self.selecting => {
-                self.rows.by(at.y.min(0) + (at.y - self.area.h + 1).max(0));
-                let to = self.place_at(Point::new(at.x, at.y.clamp(0, self.area.h - 1)));
-                if let Some((_, end)) = &mut self.selection {
-                    *end = to;
-                }
+            MouseKind::Motion if self.selection.is_held() => {
+                let y = self.rows.follow(at.y);
+                self.selection.drag(self.place_at(Point::new(at.x, y)));
             }
-            MouseKind::Release if self.selecting => {
-                self.selecting = false;
-                self.selection = self.selection.filter(|(from, to)| from != to);
-                // a click otherwise: one of two, maybe
-                return self.selection.is_some();
-            }
+            // a click otherwise: one of two, maybe
+            MouseKind::Release if self.selection.is_held() => return self.selection.release(),
             _ => return false,
         }
         true
@@ -290,15 +278,10 @@ impl Code {
     /// Selects the word at a point of the widget, as a double click does.
     pub fn select_word(&mut self, at: Point) {
         let place = self.place_at(Point::new(at.x - self.area.x, at.y - self.area.y));
-        let line = self.text.line(place.line);
-        let is_word = |c: char| c.is_alphanumeric() || c == '_';
-        let before = line[..place.byte].trim_end_matches(is_word).len();
-        let after = line.len() - line[place.byte..].trim_start_matches(is_word).len();
-        if before < after {
+        if let Some(word) = word_at(self.text.line(place.line), place.byte) {
             let at = |byte| Place { byte, ..place };
-            self.selection = Some((at(before), at(after)));
+            self.selection.set_word(at(word.start)..at(word.end));
         }
-        self.selecting = false;
     }
 
     /// The place nearest to a cell of the text's area.
@@ -328,19 +311,14 @@ impl Code {
     pub fn select_all(&mut self) -> bool {
         let Some(line) = self.text.len().checked_sub(1) else { return false };
         let end = Place { line, byte: self.text.line(line).len() };
-        self.selection = Some((Place::default(), end));
+        self.selection.set(Place::default()..end);
         true
-    }
-
-    fn selected(&self) -> Option<Range<Place>> {
-        let (from, to) = self.selection?;
-        (from != to).then(|| from.min(to)..from.max(to))
     }
 
     /// The bytes of a line that are selected; one more than it has when its end is too.
     fn selected_in(&self, line: usize) -> Range<usize> {
         let Some(all) =
-            self.selected().filter(|all| (all.start.line..=all.end.line).contains(&line))
+            self.selection.range().filter(|all| (all.start.line..=all.end.line).contains(&line))
         else {
             return 0..0;
         };
@@ -350,7 +328,7 @@ impl Code {
     }
 
     pub fn selected_text(&self) -> Option<Cow<'_, str>> {
-        let Range { start, end } = self.selected()?;
+        let Range { start, end } = self.selection.range()?;
         if start.line == end.line {
             return Some(self.text.line(start.line)[start.byte..end.byte].into());
         }
@@ -596,15 +574,10 @@ impl Row<'_> {
         let fg = kind.map_or(self.ink, |kind| theme.syntax_color(kind));
         let extra = kind.zip(theme.syntax.as_ref()).map_or(Style::NONE, |(k, s)| s.style(k));
         let plain = TextStyle { fg, bg: self.bg, bold: kind.is_some_and(|kind| kind.bold()) };
-        let mixes = self.bg.is_rgb() && theme.accent.is_rgb();
-        let filled = |by: Color| TextStyle { fg: canvas.ink_on(by), bg: by, ..plain };
-        let tinted = |by: Color, amount| TextStyle { bg: self.bg.mix(by, amount), ..plain };
         let style = match look {
-            Look { found: Some(true), .. } => marked(canvas, plain, true).0,
-            Look { selected: true, .. } if mixes => tinted(theme.accent, 0.3),
-            Look { selected: true, .. } => filled(theme.accent),
-            Look { found: Some(false), .. } => {
-                let (style, line) = marked(canvas, plain, false);
+            Look { selected: true, .. } => picked(canvas, plain),
+            Look { found: Some(current), .. } => {
+                let (style, line) = marked(canvas, plain, current);
                 return (style, extra.with(line));
             }
             Look { control: true, .. } => TextStyle { fg: theme.get(ThemeRole::Faint), ..plain },

@@ -278,7 +278,7 @@ impl Preview {
             }
         }
         let marked = match &mut self.content {
-            Content::Pages(pages) => pages.mark(),
+            Content::Pages(pages) => pages.mark(cx.ui.theme().accent),
             _ => Vec::new(),
         };
         for (page, number, still) in marked {

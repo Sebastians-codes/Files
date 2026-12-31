@@ -159,6 +159,23 @@ fn words_are_found_in_a_paper_and_copied_from_it() {
 }
 
 #[test]
+fn a_drag_over_a_page_copies_its_words() {
+    let mut rig = Rig::with_pictures("paper-drag");
+    let book = rig.book("book.pdf");
+    rig.show(&book);
+    rig.settle();
+    rig.mouse(MouseKind::Press, 2, 2);
+    // its words are read once somebody begins to select
+    rig.settle();
+    rig.mouse(MouseKind::Motion, 56, 9);
+    rig.settle();
+    rig.mouse(MouseKind::Release, 56, 9);
+    assert_eq!(rig.copied().as_deref(), Some("The first page"));
+    rig.press(KeyEvent::of(Key::Escape));
+    assert_eq!(rig.copied(), None);
+}
+
+#[test]
 fn a_terminal_without_pictures_shows_the_words() {
     let mut rig = Rig::new("paper-text");
     let book = rig.book("book.pdf");

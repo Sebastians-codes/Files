@@ -1,10 +1,13 @@
+use std::cell::RefCell;
 use std::fs;
 use std::process::Command;
+use std::rc::Rc;
 use std::thread;
 use std::time::Instant;
 
 use qxtui::anim::Clock;
 use qxtui::core::{Id, Ui};
+use qxtui::render::width;
 
 use super::*;
 use crate::preview::bar::Does;
@@ -73,6 +76,7 @@ impl Rig {
                 ("pdf", "application/pdf"),
                 ("gif", "image/gif"),
                 ("html", "text/html"),
+                ("epub", "application/epub+zip"),
             ];
             let known = types.iter().find(|(known, _)| *known == end);
             known.map_or("text/plain", |(_, mime)| mime).to_owned()
@@ -217,11 +221,50 @@ impl Rig {
     }
 
     fn mouse(&mut self, kind: MouseKind, x: i32, y: i32) {
+        self.send(&Self::event(kind, x, y));
+    }
+
+    fn event(kind: MouseKind, x: i32, y: i32) -> MouseEvent {
         let (px, py) = (-1, -1);
         let (shift, ctrl, alt) = (false, false, false);
-        let event = MouseEvent { x, y, button: 0, kind, px, py, shift, ctrl, alt };
-        self.ui.dispatch_mouse(&mut self.shell, &event);
+        MouseEvent { x, y, button: 0, kind, px, py, shift, ctrl, alt }
+    }
+
+    fn send(&mut self, event: &MouseEvent) {
+        self.ui.dispatch_mouse(&mut self.shell, event);
         self.frame();
+    }
+
+    /// The cell where words begin that are on the screen.
+    fn find(&self, words: &str) -> Option<(i32, i32)> {
+        (0..self.ui.size().h).find_map(|y| {
+            let row = self.ui.screen().row_text(y);
+            Some((width::of_text(&row[..row.find(words)?]), y))
+        })
+    }
+
+    /// A letter with Ctrl, the way it takes from the terminal.
+    fn ctrl(&mut self, ch: char) {
+        let key = KeyEvent { ctrl: true, ..KeyEvent::of_char(ch) };
+        self.ui.dispatch_key(&mut self.shell, &key);
+        self.frame();
+    }
+
+    /// What Ctrl+C copies.
+    fn copied(&mut self) -> Option<String> {
+        let copied = Rc::new(RefCell::new(None));
+        let into = copied.clone();
+        self.ui.set_clipboard(move |text| *into.borrow_mut() = Some(text.to_owned()), || None);
+        self.ctrl('c');
+        copied.take()
+    }
+
+    /// The letters on the ground of selected text.
+    fn filled(&self) -> String {
+        let (screen, size) = (self.ui.screen(), self.ui.size());
+        let cells = (0..size.h).flat_map(|y| (0..size.w).map(move |x| (x, y)));
+        let cells = cells.filter_map(|(x, y)| screen.get(x, y));
+        cells.filter(|cell| cell.bg == self.ui.theme().accent).map(|cell| cell.ch()).collect()
     }
 }
 
@@ -588,6 +631,57 @@ fn two_clicks_select_a_word_wherever_the_file_has_it() {
     rig.click(x, y);
     rig.click(x, y + 1);
     assert_eq!(selected(&rig), None);
+}
+
+#[test]
+fn a_drag_selects_text_of_every_kind_and_it_can_be_seen() {
+    let mut rig = Rig::new("view-drag");
+    let words = "One two three.";
+    let text = rig.file("notes.txt", words);
+    let code = rig.file("code.rs", &format!("// {words}\n"));
+    let prose = rig.file("notes.md", "# Head\n\n- One [two](https://a.org) three.\n");
+    let page = rig.file("page.html", &format!("<h1>Head</h1><ul><li>{words}</ul>"));
+    let paper = rig.file("paper.pdf", &crate::testing::pdf(&[&[words]], &[], ""));
+    let book = book::put(
+        &rig,
+        "book.epub",
+        &book::book(&[("Head", book::chapter("Head", &format!("<p>{words}</p>")))], &[]),
+    );
+    for (path, viewer) in [&text, &code, &prose, &page, &paper, &book]
+        .into_iter()
+        .flat_map(|path| [(path, false), (path, true)])
+    {
+        rig.with(|preview, _| preview.viewer = viewer);
+        rig.show(path);
+        rig.pass(SETTLE);
+        rig.settle();
+        let name = format!("{path:?}, large: {viewer}:\n{}", rig.all());
+        let (x, y) = rig.find("two").expect(&name);
+        rig.mouse(MouseKind::Press, x, y);
+        rig.mouse(MouseKind::Motion, x + 6, y);
+        assert_eq!(rig.filled(), "two th", "{name}");
+        rig.mouse(MouseKind::Release, x + 6, y);
+        assert_eq!(rig.copied().as_deref(), Some("two th"), "{name}");
+        // the same with a click and a shifted one, and backwards
+        rig.click(x + 6, y);
+        assert_eq!((rig.filled(), rig.copied()), (String::new(), None), "{name}");
+        let shift = |kind| MouseEvent { shift: true, ..Rig::event(kind, x - 4, y) };
+        rig.send(&shift(MouseKind::Press));
+        rig.send(&shift(MouseKind::Release));
+        assert_eq!(rig.copied().as_deref(), Some("One two th"), "{name}");
+        // Escape lets go of it, and closes nothing
+        rig.press(KeyEvent::of(Key::Escape));
+        assert_eq!((rig.filled(), rig.copied()), (String::new(), None), "{name}");
+        assert!(!rig.shell.said.contains(&PreviewEvent::Close), "{name}");
+        rig.pass(Duration::from_secs(2));
+        rig.click(x + 1, y);
+        rig.click(x + 1, y);
+        assert_eq!(rig.copied().as_deref(), Some("two"), "{name}");
+        rig.ctrl('a');
+        assert!(rig.copied().is_some_and(|all| all.contains(words)), "{name}");
+        rig.press(KeyEvent::of(Key::Escape));
+        rig.pass(Duration::from_secs(2));
+    }
 }
 
 #[test]

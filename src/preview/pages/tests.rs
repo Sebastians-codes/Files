@@ -4,6 +4,7 @@ use super::*;
 
 const CELL: Size = Size::new(10, 20);
 const A4: [f32; 2] = [600.0, 800.0];
+const ACCENT: Color = Color::rgb(0xb1, 0x8d, 0x8d);
 
 struct Nobody;
 
@@ -244,7 +245,7 @@ fn what_is_found_is_marked_in_the_page_and_the_marks_go_again() {
     pages.set_found(found);
     let first = pages.sheets[&0].picture.id();
     let mut mark = |pages: &mut Pages| {
-        let new = pages.mark();
+        let new = pages.mark(ACCENT);
         for (page, number, still) in &new {
             pages.marked(*page, *number, ui.picture(still.clone()));
         }
@@ -280,6 +281,16 @@ fn a_pen_leaves_the_letters_and_shows_on_dark_paper_too() {
     let mut pixels = [[20, 20, 20, 255]; 8].concat();
     tint(&mut pixels, size, &spot, 1.0, FOUND);
     assert!(pixels[4] > 100 && pixels[0] == 20);
+    // selected letters are dark on the accent, whatever they were on
+    let pen = Pen::picked(ACCENT);
+    for (paper, ink) in [(255, 0), (0, 255)] {
+        let mut pixels = [[paper, paper, paper, 255]; 8];
+        pixels[2] = [ink, ink, ink, 255];
+        let mut pixels = pixels.concat();
+        tint(&mut pixels, size, &spot, 1.0, pen);
+        assert_eq!(pixels[4..12], [0xb1, 0x8d, 0x8d, 255, 8, 8, 8, 255]);
+        assert_eq!(pixels[..4], [paper, paper, paper, 255]);
+    }
     // a place that isn't on the page
     let off = Spot { left: 50.0, top: 50.0, right: 60.0, bottom: 60.0 };
     tint(&mut pixels, size, &off, 1.0, FOUND);
@@ -311,6 +322,13 @@ fn words_are_selected_from_where_the_pointer_went_down() {
     assert_eq!(pages.selected_text(), None);
     pages.select_word(Point::new(22, row));
     assert_eq!(pages.selected_text().as_deref(), Some("two"));
+    // a click and one with shift the words between
+    send(&mut pages, MouseKind::Press, 22);
+    send(&mut pages, MouseKind::Release, 22);
+    let shifted = MouseEvent { shift: true, ..mouse(MouseKind::Press, 34, row) };
+    pages.mouse(&shifted, origin, CELL);
+    assert_eq!(pages.selected_text().as_deref(), Some("two three"));
+    send(&mut pages, MouseKind::Release, 34);
     assert!(pages.select_all());
     assert_eq!(pages.selected_text().as_deref(), Some("one two three"));
 }

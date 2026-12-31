@@ -64,6 +64,13 @@ impl Rows {
         self.go(row - self.room / 3)
     }
 
+    /// Moves them while the pointer drags past an edge of the room. `row` is where it is in
+    /// there; the nearest inside is returned.
+    pub fn follow(&mut self, row: i32) -> i32 {
+        self.by(row.min(0) + (row - self.room + 1).max(0));
+        row.clamp(0, (self.room - 1).max(0))
+    }
+
     /// Whether the key was one of its own. Without `arrows` those alone aren't; with Shift
     /// they always are.
     pub fn key(&mut self, key: &KeyEvent, arrows: bool) -> bool {
@@ -149,6 +156,17 @@ mod tests {
         assert_eq!(rows.first(), 5);
         rows.fit(30, 25);
         assert_eq!((rows.first(), rows.percent()), (0, None));
+    }
+
+    #[test]
+    fn they_follow_a_pointer_that_drags_past_an_edge() {
+        let mut rows = Rows::default();
+        rows.fit(10, 25);
+        assert_eq!((rows.follow(4), rows.first()), (4, 0));
+        assert_eq!((rows.follow(12), rows.first()), (9, 3));
+        assert_eq!((rows.follow(-2), rows.first()), (0, 1));
+        rows.fit(0, 0);
+        assert_eq!(rows.follow(3), 0);
     }
 
     #[test]
