@@ -8,6 +8,8 @@ mod blinks;
 mod carry;
 mod disk;
 mod drop;
+#[cfg(test)]
+mod escape_tests;
 mod find;
 mod folder_art;
 mod format;
