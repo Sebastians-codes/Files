@@ -1,5 +1,6 @@
 //! The file operations under way: started here, their questions asked, their news taken in.
 
+use std::cmp::Reverse;
 use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
@@ -409,7 +410,8 @@ impl Files {
             return;
         }
         let mut sources: Vec<PathBuf> = self.held.iter().cloned().collect();
-        sources.sort();
+        // what is in another of them before that, which may be a link and the only way to it
+        sources.sort_by_cached_key(|path| (Reverse(path.components().count()), path.clone()));
         let into = self.place();
         if self.cut {
             self.held.clear();

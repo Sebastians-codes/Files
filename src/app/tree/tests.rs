@@ -179,6 +179,62 @@ fn what_lies_in_a_chosen_folder_is_not_taken_twice() {
 }
 
 #[test]
+fn a_chosen_link_does_not_take_along_what_it_leads_to_which_goes_first() {
+    let (mut ui, mut app, home) = tree("tree-link");
+    let far = home.parent().unwrap().join("far");
+    for folder in [&far, &home.join("sink")] {
+        fs::create_dir(folder).unwrap();
+    }
+    for file in ["ant", "bee"] {
+        fs::write(far.join(file), "x").unwrap();
+    }
+    let way = home.join("box/way");
+    std::os::unix::fs::symlink(&far, &way).unwrap();
+    app.fold(0, true);
+    rows(&mut ui, &mut app, "box/ .deep .way .ant sink note other");
+    app.fold(2, true);
+    rows(&mut ui, &mut app, "box/ .deep .way/ ..ant ..bee .ant sink note other");
+    app.listing_mut().pick_all();
+    let all = ["box/way/ant", "box/way/bee", "box", "sink", "note", "other"];
+    assert_eq!(app.listing().targets(), all.map(|name| home.join(name)));
+
+    // the link and one file behind it, cut and pasted, and that undone
+    app.listing_mut().clear();
+    key(&mut ui, &mut app, Key::Home);
+    for _ in 0..2 {
+        key(&mut ui, &mut app, Key::Down);
+    }
+    for _ in 0..2 {
+        press(&mut ui, &mut app, 'm', false);
+    }
+    assert_eq!(app.listing().targets(), [way.join("ant"), way.clone()]);
+    app.hold(&mut ui, true);
+    app.open(&mut ui, home.join("sink"));
+    app.paste(&mut ui);
+    rows(&mut ui, &mut app, "way ant");
+    until(&mut ui, &mut app, |app| app.jobs.is_empty());
+    assert!(!far.join("ant").exists() && far.join("bee").exists());
+    assert!(home.join("sink/way").is_symlink() && !way.is_symlink());
+    app.undo(&mut ui, false);
+    until(&mut ui, &mut app, |app| app.jobs.is_empty() && far.join("ant").exists());
+    assert!(way.is_symlink());
+}
+
+#[test]
+fn a_group_counts_its_own_entries_and_not_what_is_unfolded_among_them() {
+    let (mut ui, mut app, home) = window_with("tree-heads", "view = tree\ngroup = kind\n");
+    fs::create_dir_all(home.join("box/deep/deeper")).unwrap();
+    rows(&mut ui, &mut app, "box note");
+    let head = at(&mut ui, &mut app, "Folders  1");
+    app.fold(0, true);
+    rows(&mut ui, &mut app, "box/ .deep note");
+    app.fold(1, true);
+    rows(&mut ui, &mut app, "box/ .deep/ ..deeper note");
+    assert_eq!(at(&mut ui, &mut app, "Folders  1"), head);
+    at(&mut ui, &mut app, "Other files  1");
+}
+
+#[test]
 fn a_drag_goes_into_the_unfolded_folder_it_is_over_and_out_of_it() {
     let (mut ui, mut app, home) = unfolded("tree-drag");
     // over a file among those of `box`: into that, whose own row says so

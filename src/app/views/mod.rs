@@ -127,7 +127,7 @@ fn headings(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, flow: &Flow, offset: 
         let x = flow.shape.left + 1;
         canvas.text(x, y, name, ink(theme.text, theme.panel_bg));
         canvas.style(x, y, wide, Style::BOLD);
-        let count = (end - start).to_string();
+        let count = shown.own_rows(*start..end).to_string();
         if wide + 2 + count.len() as i32 <= room.min(flow.shape.pitch.w - 3) {
             canvas.text(x + wide + 2, y, &count, ink(theme.dim, theme.panel_bg));
         }

@@ -1,6 +1,7 @@
 //! The folder a tab shows: the rows as read, the cursor and what is picked.
 
 use std::cell::Cell;
+use std::cmp::Reverse;
 use std::collections::HashSet;
 use std::ffi::OsString;
 use std::os::unix::ffi::OsStrExt;
@@ -138,45 +139,49 @@ impl Listing {
     }
 
     /// The rows an action takes: those shown as selected, but for what lies in a folder that is
-    /// taken itself and goes along with it.
-    fn taken(&self) -> impl Iterator<Item = Entry<'_>> {
+    /// taken itself and goes along with it. With each, how many links the way to it leads through.
+    fn taken(&self) -> impl Iterator<Item = (usize, Entry<'_>)> {
         let lone = self.lone_row().and_then(|at| self.entry(at));
         let picked = self.shown.iter().filter(|_| !self.picked.is_empty());
         let picked = picked.flat_map(move |shown| {
-            let mut within = None;
-            shown.iter().filter(move |entry| {
-                let depth = shown.depth_of(entry);
-                if within.is_some_and(|folder| depth > folder) {
-                    return false;
-                }
-                let taken = self.picked.contains(&entry.id);
-                within = (taken && entry.is_folder()).then_some(depth);
-                taken
+            // of each folder on the way to the row: whether what is in it goes along with it, and
+            // how many links there are up to it
+            let mut way: Vec<(bool, usize)> = Vec::new();
+            shown.iter().filter_map(move |entry| {
+                way.truncate(shown.depth_of(&entry));
+                let (along, links) = way.last().copied().unwrap_or_default();
+                let picked = self.picked.contains(&entry.id);
+                // a link is taken as a link, without what it leads to
+                way.push((!entry.link && (along || picked), links + usize::from(entry.link)));
+                (picked && !along).then_some((links, entry))
             })
         });
-        lone.into_iter().chain(picked)
+        lone.map(|entry| (0, entry)).into_iter().chain(picked)
     }
 
     /// The bytes of the files among [`Listing::targets`].
     pub fn taken_bytes(&self) -> u64 {
-        let files = self.taken().filter(|entry| !entry.is_folder());
-        files.filter_map(|entry| entry.facts.map(|facts| facts.size)).sum()
+        let files = self.taken().filter(|(_, entry)| !entry.is_folder());
+        files.filter_map(|(_, entry)| entry.facts.map(|facts| facts.size)).sum()
     }
 
     /// Whether there is a folder among [`Listing::targets`].
     pub fn targets_hold_folder(&self) -> bool {
-        self.taken().any(|entry| entry.is_folder())
+        self.taken().any(|(_, entry)| entry.is_folder())
     }
 
     /// Whether an action would take folders and nothing else.
     pub fn targets_all_folders(&self) -> bool {
-        self.targets_hold_folder() && self.taken().all(|entry| entry.is_folder())
+        self.targets_hold_folder() && self.taken().all(|(_, entry)| entry.is_folder())
     }
 
-    /// What an action takes, in the order shown.
+    /// What an action takes, in the order shown, but first what is reached through a link: once
+    /// that has gone there is no way to it.
     pub fn targets(&self) -> Vec<PathBuf> {
         let Some(shown) = &self.shown else { return Vec::new() };
-        self.taken().map(|entry| shown.path_of(&entry)).collect()
+        let mut taken: Vec<_> = self.taken().collect();
+        taken.sort_by_key(|&(links, _)| Reverse(links));
+        taken.iter().map(|(_, entry)| shown.path_of(entry)).collect()
     }
 
     /// When the user last moved the cursor or marked something.
