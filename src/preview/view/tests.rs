@@ -465,6 +465,9 @@ fn a_late_old_picture_leaves_the_one_that_is_coming() {
         let Content::Media(stage) = &mut preview.content else { panic!("no stage") };
         let fit = stage.fit.unwrap();
         stage.coming = Some(Coming { id, picture: None, fit, loupe: None });
+        // asked for another size twice, a video on its way stays on it
+        stage.stay();
+        assert!(stage.coming.is_some(), "the video was given up");
         preview.moved(cx, old);
         let Content::Media(stage) = &preview.content else { panic!("no stage") };
         assert!(stage.coming.is_some(), "the old one took it away");
