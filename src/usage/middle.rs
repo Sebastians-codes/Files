@@ -13,12 +13,48 @@ const FIGURES: f64 = -0.5;
 /// How much lower the last line stands: type sits high in its cell, so lines set evenly by
 /// their cells would have their ink above the centre.
 pub(super) const SETTLE: f64 = 1.0 / 12.0;
+/// The row of a line that has the middle to itself.
+pub(super) const ALONE: f64 = -0.5;
 
-/// The cells a line `row` rows from the centre has inside a circle of `radius` pixels.
+/// The row nearest to a height, as a free text takes it.
+fn nearest(at: f64) -> f64 {
+    (at + 0.5).floor()
+}
+
+/// The cells that `columns` of text `row` rows from the centre of `chart` are written in. The
+/// picture is left out there and nowhere else: a line that stands between two rows hangs over
+/// cells of the picture too, and shows through its open middle.
+pub(super) fn cells(chart: Rect, row: f64, columns: i32) -> Rect {
+    let middle = |from: i32, length: i32| f64::from(from) + f64::from(length) / 2.0;
+    let left = nearest(middle(chart.x, chart.w) - f64::from(columns) / 2.0);
+    let top = nearest(middle(chart.y, chart.h) + row);
+    Rect::new(left as i32, top as i32, columns, 1)
+}
+
+/// How many columns a line `row` rows from the centre may have, so that both it and the cells
+/// it is written in lie in the circle of `radius` pixels.
 pub(super) fn room(radius: f64, cell: Size, row: f64) -> i32 {
-    let edge = row.abs().max((row + 1.0).abs()) * f64::from(cell.h);
-    let half = (radius * radius - edge * edge).max(0.0).sqrt();
+    // the centre is half way down a row
+    let written = nearest(row + 0.5) - 0.5;
+    let far = |row: f64| row.abs().max((row + 1.0).abs());
+    let half = half_width(radius, far(row).max(far(written)) * f64::from(cell.h));
+    // the cells may lie half a one to the side
     ((2.0 * half / f64::from(cell.w)) as i32 - 1).max(0)
+}
+
+/// Whether `cells` lie in the circle of `radius` pixels around the centre of `chart`.
+pub(super) fn holds(radius: f64, cell: Size, chart: Rect, cells: Rect) -> bool {
+    let far = |centre: f64, from: i32, length: i32| {
+        (centre - f64::from(from)).max(f64::from(from + length) - centre)
+    };
+    let x = far(f64::from(chart.x) + f64::from(chart.w) / 2.0, cells.x, cells.w);
+    let y = far(f64::from(chart.y) + f64::from(chart.h) / 2.0, cells.y, cells.h);
+    (x * f64::from(cell.w)).hypot(y * f64::from(cell.h)) <= radius
+}
+
+/// Half the width of a circle, `away` from its centre.
+fn half_width(radius: f64, away: f64) -> f64 {
+    (radius * radius - away * away).max(0.0).sqrt()
 }
 
 /// The large figures, as a picture for the cells of `area`.
@@ -30,7 +66,7 @@ pub(super) struct Large {
 }
 
 /// `line` large, its ink centred on the middle two rows around `centre`, a point of the
-/// rings' picture. None where the circle of `radius` leaves it too little room.
+/// rings' picture. None where the circle of `radius` leaves its cells too little room.
 pub(super) fn large(
     line: &str,
     colour: [u8; 3],
@@ -39,17 +75,20 @@ pub(super) fn large(
     radius: f64,
 ) -> Option<Large> {
     let (cw, ch) = (f64::from(cell.w), f64::from(cell.h));
-    let most = f64::from(room(radius, cell, FIGURES - 0.5)) * cw;
-    let tall = ch * 1.36;
-    let tall = tall.min(tall * most / width_of(line, tall));
-    if tall < ch * 0.9 {
-        return None;
-    }
-    let half = width_of(line, tall) / 2.0 + 1.0;
-    let left = ((cx - half) / cw).floor() as i32;
-    let right = ((cx + half) / cw).ceil() as i32;
     let top = (cy / ch + FIGURES - 1.0 + 0.01).floor() as i32;
     let end = (cy / ch + FIGURES + 1.0 - 0.01).ceil() as i32;
+    let away = (cy - f64::from(top) * ch).max(f64::from(end) * ch - cy);
+    let most = half_width(radius, away);
+    // as tall as whole cells around it have room in the circle
+    let (tall, left, right) = (0..)
+        .map(|less| ch * 1.36 - f64::from(less))
+        .take_while(|&tall| tall >= ch * 0.9)
+        .find_map(|tall| {
+            let half = width_of(line, tall) / 2.0 + 1.0;
+            let (left, right) = (((cx - half) / cw).floor(), ((cx + half) / cw).ceil());
+            let fits = cx - left * cw <= most && right * cw - cx <= most;
+            fits.then_some((tall, left as i32, right as i32))
+        })?;
     let area = Rect::new(left, top, right - left, end - top);
     let size = Size::new(area.w * cell.w, area.h * cell.h);
     let at = (cx - f64::from(left * cell.w), cy + FIGURES * ch - f64::from(top * cell.h));
@@ -62,6 +101,9 @@ pub(super) fn fitted(name: &str, wide: i32) -> String {
     let columns = |c| qxtui::render::width::of(c);
     if name.chars().map(columns).sum::<i32>() <= wide {
         return name.to_owned();
+    }
+    if wide <= 0 {
+        return String::new();
     }
     let mut used = 1;
     let kept = name.chars().take_while(|&c| {

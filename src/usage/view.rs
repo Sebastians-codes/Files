@@ -793,6 +793,8 @@ fn inner(piece: &Piece, tile: Rect) -> Vec<(usize, Rect)> {
 
 /// The choice of picture in the title row.
 const PICTURES: [&str; 2] = ["rings", "blocks"];
+/// The columns of a count such as "1 234", the least the middle's five lines are shown with.
+const COUNT: i32 = 5;
 
 fn switch_at(size: Size) -> Rect {
     let wide = Strip::width(&PICTURES);
@@ -939,7 +941,7 @@ impl<A: App> Widget<A> for UsageView {
         if self.large.as_ref().map(|l| &l.of) != of.as_ref() {
             self.large = of.and_then(|of| {
                 let centre = (f64::from(dial.width) / 2.0, f64::from(dial.height) / 2.0);
-                let large = middle::large(&of.0, ink, centre, cell, dial.middle)?;
+                let large = middle::large(&of.0, ink, centre, cell, dial.open())?;
                 let still = Still::pixels(large.size, Format::Rgba, large.pixels);
                 Some(Large { of, area: large.area, picture: cx.ui.picture(still) })
             });
@@ -1015,48 +1017,46 @@ impl<A: App> Widget<A> for UsageView {
                 let dial = rings.dial();
                 let cell = self.places.cell;
                 let told = about.as_ref().filter(|_| under.is_some());
-                // five lines where the middle has room for them, else two as at rest
-                let all = told.filter(|_| dial.middle >= 2.5 * f64::from(cell.h));
-                let room = |row| middle::room(dial.middle, cell, row);
-                let line = |canvas: &mut Canvas<'_>, row: f64, words: &str, style| {
-                    let words = fitted(words, room(row));
-                    label(canvas, chart, row as f32, &words, room(row), style);
-                };
+                let room = |row| middle::room(dial.open(), cell, row);
+                // five lines where the lowest has room for a count, else two as at rest
+                let all = told.filter(|_| room(middle::FILES + middle::SETTLE) >= COUNT);
                 let large = self.large.as_ref().filter(|_| all.is_some());
                 let mut lines = Vec::new();
                 match all {
                     Some(a) => {
-                        lines.push((middle::NAME, a.name.clone(), strong(title)));
+                        let name = fitted(&a.name, room(middle::NAME));
+                        lines.push((middle::NAME, name, strong(title)));
                         if large.is_none() {
                             lines.push((middle::NAME + 1.0, size_text(a.size), strong(text)));
                         }
                         let share = share_text(a.size as f64 / total);
                         lines.push((middle::SHARE, share, plain(text)));
                         let row = middle::FILES + middle::SETTLE;
-                        let files = files_text(a.files);
-                        // a long count stays whole without its word
-                        let fits = columns(&files) <= room(row);
-                        let files = if fits { files } else { count_text(a.files) };
-                        lines.push((row, files, plain(dim)));
+                        // a long count stays whole without its word, and is never cut
+                        let files = [files_text(a.files), count_text(a.files)];
+                        let files = files.into_iter().find(|f| columns(f) <= room(row));
+                        lines.extend(files.map(|files| (row, files, plain(dim))));
                     }
                     None => {
                         let (name, bytes) =
                             told.map_or((&middle.name, middle.size), |a| (&a.name, a.size));
-                        lines.push((-1.0, name.clone(), plain(dim)));
-                        lines.push((middle::SETTLE, size_text(bytes), strong(text)));
+                        let bytes = size_text(bytes);
+                        let fits = |row| {
+                            let cells = middle::cells(chart, row, columns(&bytes));
+                            middle::holds(dial.open(), cell, chart, cells)
+                        };
+                        if fits(middle::SETTLE) {
+                            lines.push((-1.0, fitted(name, room(-1.0)), plain(dim)));
+                            lines.push((middle::SETTLE, bytes, strong(text)));
+                        } else if fits(middle::ALONE) {
+                            lines.push((middle::ALONE, bytes, strong(text)));
+                        }
                     }
                 }
                 // the picture is left out under each line, and under nothing more
-                let centre = |from: i32, length: i32| f64::from(from) + f64::from(length) / 2.0;
-                let (x, y) = (centre(chart.x, chart.w), centre(chart.y, chart.h));
                 let mut holes: Vec<Rect> = lines
                     .iter()
-                    .map(|(row, words, _)| {
-                        let half = f64::from(columns(&fitted(words, room(*row)))) / 2.0;
-                        let (left, top) = ((x - half).floor() as i32, (y + row).floor() as i32);
-                        let (right, end) = ((x + half).ceil(), (y + row + 1.0).ceil());
-                        Rect::new(left, top, right as i32 - left, end as i32 - top)
-                    })
+                    .map(|(row, words, _)| middle::cells(chart, *row, columns(words)))
                     .collect();
                 let figures = large.map(|large| {
                     let area = large.area;
@@ -1070,7 +1070,7 @@ impl<A: App> Widget<A> for UsageView {
                     canvas.picture(area, large.picture.id(), area, panel);
                 }
                 for (row, words, style) in &lines {
-                    line(canvas, *row, words, *style);
+                    label(canvas, chart, *row as f32, words, columns(words), *style);
                 }
             }
             _ => {
@@ -1356,7 +1356,11 @@ impl<A: App> Widget<A> for UsageView {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::HashSet;
+
     use super::*;
+    use crate::testing::{Keeper, number, pictured};
+    use qxtui::terminal::HeadlessTerminal;
 
     struct Nothing;
 
@@ -1398,6 +1402,69 @@ mod tests {
                 assert!(off(cells.y, 2, chart.y, chart.h) <= 0.5, "{name} {chart:?}");
             }
         }
+    }
+
+    /// The picture's cells are left out for the text, so a ring that reaches into one of those
+    /// has a corner cut out of it.
+    #[test]
+    fn nothing_the_middle_tells_cuts_a_corner_out_of_the_rings() {
+        let file = |name: &str, size, files| Piece { files, ..Piece::file(name, size) };
+        let tree = Piece::folder(
+            "写真 of the summer",
+            vec![
+                file("holiday", 1_023_000_000, 692),
+                file("a rather long name", 196_000_000, 1_234_567),
+                file("b", 17, 1),
+            ],
+        );
+        let start = Size::new(100, 30);
+        let terminal = HeadlessTerminal::new(start).unwrap();
+        let (handle, mut keeper) = (terminal.handle(), Keeper::new(terminal.handle()));
+        let mut ui = qxtui::core::Ui::new(start.w, start.h);
+        ui.connect(terminal).unwrap();
+        let id = ui.root(UsageView::of(tree));
+        let mut told = HashSet::new();
+        for (w, h) in [(12, 24), (8, 16), (9, 19), (11, 23), (10, 20)] {
+            handle.input(format!("\x1b[6;{h};{w}t").as_bytes());
+            let begun = std::time::Instant::now();
+            while !ui.get(id).is_some_and(|v| v.pictures && v.places.cell == Size::new(w, h)) {
+                assert!(begun.elapsed().as_secs() < 20, "it never said what it can");
+                std::thread::sleep(std::time::Duration::from_millis(1));
+                ui.get_mut(id);
+                ui.turn(&mut Nothing);
+                ui.drain();
+                keeper.hear();
+            }
+            for (columns, rows) in (12..58).step_by(2).flat_map(|rows| [(100, rows), (163, rows)]) {
+                ui.resize(columns, rows);
+                for pointed in [None, Some(vec![]), Some(vec![0]), Some(vec![1]), Some(vec![2])] {
+                    let which = format!("{w}x{h} px, {columns}x{rows} cells, {pointed:?}");
+                    ui.get_mut(id).unwrap().pointed = pointed;
+                    ui.turn(&mut Nothing);
+                    let view = ui.get(id).unwrap();
+                    let (chart, dial) = (view.places.chart, view.rings.as_ref().unwrap().dial());
+                    let video = number(&view.rings.as_ref().unwrap().video);
+                    let far = |at: i32, from: i32, length: i32, cell: i32| {
+                        let off = f64::from(at - from) - f64::from(length) / 2.0;
+                        off.abs().max((off + 1.0).abs()) * f64::from(cell)
+                    };
+                    for y in chart.y..chart.bottom() {
+                        for x in chart.x..chart.right() {
+                            let cell = ui.screen().get(x, y).unwrap();
+                            if pictured(&cell) == Some(video) {
+                                continue;
+                            }
+                            let off =
+                                far(x, chart.x, chart.w, w).hypot(far(y, chart.y, chart.h, h));
+                            assert!(off <= dial.open(), "{which}: {x} {y} is cut out of a ring");
+                            told.insert(cell.ch());
+                        }
+                    }
+                }
+            }
+        }
+        // and it did tell something: names, figures, counts
+        assert!("写真holiday692file1 234 567%MB".chars().all(|c| told.contains(&c)), "{told:?}");
     }
 
     #[test]
