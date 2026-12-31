@@ -3785,6 +3785,47 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_file_is_marked_and_its_size_said_in_the_question_about_it() {
+        use std::os::unix::fs::MetadataExt;
+        let (mut ui, mut app, home) = counted("disk_file");
+        let cache = app.cache.clone();
+        until(&mut ui, &mut app, |_| crate::usage::Saved::read(&cache, &home).is_some());
+        let file = home.join("box/big");
+        let size = format::size(file.metadata().unwrap().blocks() * 512);
+        key(&mut ui, &mut app, Key::Home);
+        key(&mut ui, &mut app, Key::Enter);
+        frames(&mut ui, &mut app);
+        let (x, y) = (4..28)
+            .find_map(|y| {
+                let row = ui.screen().row_text(y);
+                Some((row[..row.find("big")?].chars().count() as i32, y))
+            })
+            .unwrap();
+        right_click(&mut ui, &mut app, x, y);
+        assert_eq!(on(&mut ui, &mut app), Some(file.clone()), "{}", screen(&ui));
+        for _ in 1..4 {
+            key(&mut ui, &mut app, Key::Down);
+        }
+        key(&mut ui, &mut app, Key::Enter);
+        frames(&mut ui, &mut app);
+        let asked = screen(&ui);
+        assert!(asked.contains("Delete “big” for good?"), "{asked}");
+        assert!(asked.contains(&format!("Holds {size}.")), "{asked}");
+        assert_eq!(on(&mut ui, &mut app), Some(file.clone()));
+        key(&mut ui, &mut app, Key::Escape);
+        // and by the count of another day, before the new one has it
+        key(&mut ui, &mut app, Key::Escape);
+        app.counts.forget();
+        app.update(&mut ui, Msg::ShowUsage(home.clone()));
+        assert!(app.shows_old().is_some());
+        app.disk_delete(&mut ui, file.clone());
+        frames(&mut ui, &mut app);
+        let asked = screen(&ui);
+        assert!(asked.contains(&format!("Holds {size}, as counted")), "{asked}");
+        assert!(file.exists());
+    }
+
+    #[test]
     fn nothing_is_asked_about_deleting_what_is_gone_or_what_the_view_stands_in() {
         let (mut ui, mut app, home) = counted("disk_guard");
         app.disk_delete(&mut ui, home.join("none"));
