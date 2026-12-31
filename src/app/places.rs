@@ -521,7 +521,11 @@ impl Files {
                 self.edit_marks(ui, |marks| marks.retain(|mark| mark.uri != address));
             }
             Act::AskMarkName(address, name) => {
-                let prompt = ui.open(Prompt::new("Name in the sidebar", "name").text(&name));
+                // emptied, it takes the given name away: the folder's own stands there then
+                let own = uri::to_path(&address);
+                let own = own.as_deref().and_then(Path::file_name).unwrap_or_default();
+                let prompt = Prompt::new("Name in the sidebar", own.to_string_lossy());
+                let prompt = ui.open(prompt.text(&name).may_be_empty());
                 ui.on(prompt, move |event| match event {
                     PromptEvent::Submitted(name) => {
                         Some(act(Act::MarkNamed(address.clone(), name.clone())))
