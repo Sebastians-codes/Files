@@ -138,6 +138,7 @@ impl Preview {
             viewer: self.viewer,
             whole: self.whole,
             steps: self.many,
+            lit: self.lights.is_none(),
             volume: self.volume,
             muted: self.muted,
         }
@@ -271,6 +272,9 @@ impl Preview {
     /// The first frame of `loupe` is there: from now on that is what is on the screen.
     pub(super) fn seen<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>, loupe: &Arc<Loupe>) {
         let Content::Media(stage) = &self.content else { return };
+        if loupe.has_bar() && stage.loupe.as_ref().is_some_and(|of| Arc::ptr_eq(of, loupe)) {
+            return self.light_up(cx);
+        }
         let is_it = |of: &&Coming| of.loupe.as_ref().is_some_and(|of| Arc::ptr_eq(of, loupe));
         let Some(cells) = stage.coming.as_ref().filter(is_it).map(|coming| coming.fit.cells) else {
             return;
@@ -283,6 +287,9 @@ impl Preview {
         }
         if self.ahead.is_some_and(|ahead| ahead.cells == cells) {
             self.filled(cx);
+        }
+        if loupe.has_bar() {
+            self.light_up(cx);
         }
         cx.ui.repaint();
     }
@@ -311,6 +318,11 @@ impl Preview {
         self.take_over();
         self.go_over(cx);
         self.wake(cx);
+        if let Content::Media(stage) = &self.content
+            && stage.run().is_some_and(Run::has_bar)
+        {
+            self.light_up(cx);
+        }
     }
 
     /// What was coming is what is on the screen from now on.
@@ -502,6 +514,9 @@ impl Preview {
             Ok(Note::Seen) => {
                 self.send_off(cx);
             }
+            // until the video is on the screen its bar is not
+            Ok(Note::Bar) if stage.coming.is_some() => return,
+            Ok(Note::Bar) => return self.light_up(cx),
             Ok(Note::Changed) => {}
             Err(failed) => {
                 self.fail(cx, &failed);
@@ -678,10 +693,23 @@ impl Preview {
         for timer in [self.leaves.take(), self.fading.take()].into_iter().flatten() {
             cx.ui.cancel(timer);
         }
-        if matches!(self.content, Content::Media(_)) {
+        if let Content::Media(stage) = &self.content {
             self.leaves = Some(cx.ui.after(LEAVING, LEAVES));
+            if stage.is_dark() && self.lights.is_none() {
+                self.lights = Some(cx.ui.after(LIT, HOLDS));
+            }
         }
         self.set_light(cx, 1.0);
+    }
+
+    /// The bar's body is on the screen: what is written on it goes along, and so does all else
+    /// that lights up with it.
+    pub(super) fn light_up<A: App>(&mut self, cx: &mut Cx<'_, A, PreviewEvent>) {
+        if let Some(limit) = self.lights.take() {
+            cx.ui.cancel(limit);
+            cx.ui.emit(PreviewEvent::Light(1.0));
+            cx.ui.repaint();
+        }
     }
 
     /// It goes unless it is needed.
@@ -701,7 +729,9 @@ impl Preview {
         let Content::Media(stage) = &mut self.content else { return };
         if stage.light != light {
             stage.light = light;
-            cx.ui.emit(PreviewEvent::Light(light));
+            if self.lights.is_none() {
+                cx.ui.emit(PreviewEvent::Light(light));
+            }
             self.keep_time(cx);
             cx.ui.repaint();
         }
@@ -727,7 +757,10 @@ impl Preview {
         let Room { area, set, most } = room;
         stage.top = top;
         if let (Some(loupe), Some(fit)) = (&stage.loupe, stage.fit) {
-            loupe.lay(stage.laid(&stage.place(stage.stands(area), &set), &fit, &set));
+            // a bar that comes back while another room is on its way comes with that
+            if self.lights.is_none() || self.ahead.is_none() {
+                loupe.lay(stage.laid(&stage.place(stage.stands(area), &set), &fit, &set));
+            }
             // one after the other: a room that changes all the time would never see one
             let (room, next) = stage::closer(ahead.unwrap_or(area), &set, most);
             if stage.coming.is_none() && (loupe.room, fit) != (room, next) {

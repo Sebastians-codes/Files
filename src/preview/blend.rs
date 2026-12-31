@@ -137,6 +137,11 @@ pub struct Laid {
 }
 
 impl Laid {
+    /// Whether all of the bar's body is in it.
+    pub fn has_bar(&self) -> bool {
+        self.bar.is_some_and(|(_, alpha)| alpha >= 1.0)
+    }
+
     /// Paints it into a frame of the size it is for.
     pub fn paint(&self, frame: &mut Pixels<'_>) {
         if self.radius > 0.0 {

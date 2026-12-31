@@ -98,6 +98,8 @@ pub const PLAYERS: &[Player] = &[
 pub enum Note {
     /// The first frame is there.
     Seen,
+    /// The bar's body is back in its frames.
+    Bar,
     /// It came to its end, or its sound can't be heard.
     Changed,
 }
@@ -136,6 +138,8 @@ struct State {
     /// What is laid over its frames, and whether that is new.
     laid: Laid,
     relaid: bool,
+    /// Whether the frame on the screen has the bar's body.
+    has_bar: bool,
     /// Of 100.
     volume: i32,
     muted: bool,
@@ -165,7 +169,8 @@ struct Leg {
 
 /// The frame on the screen: as it was decoded, and with what is laid over it.
 #[derive(Default)]
-struct Plate {
+struct Plate<'a> {
+    notice: Option<&'a (dyn Fn(Note) + Sync)>,
     size: Size,
     /// Of the frames to come, and of all that are put from now on.
     asked: Size,
@@ -174,7 +179,7 @@ struct Plate {
     laid: Laid,
 }
 
-impl Plate {
+impl Plate<'_> {
     /// Takes the next frame, and gives the memory of this one for the one after.
     fn take(&mut self, next: &mut Vec<u8>, size: Size) {
         if self.size != size {
@@ -198,6 +203,11 @@ impl Plate {
         let is_put = frames.put(shown, stride);
         if is_put {
             self.laid = laid;
+            let has_bar = laid.of == self.size && laid.has_bar();
+            let had_bar = std::mem::replace(&mut run.state().has_bar, has_bar);
+            if let Some(notice) = self.notice.filter(|_| has_bar && !had_bar) {
+                notice(Note::Bar);
+            }
         }
         is_put
     }
@@ -296,6 +306,7 @@ impl Run {
             fit,
             laid: Laid::default(),
             relaid: false,
+            has_bar: false,
             volume: 100,
             muted: false,
             player: None,
@@ -371,6 +382,11 @@ impl Run {
     }
 
     /// Lays something else over its frames from now on, also over the one that stands still.
+    /// Whether the frame on the screen has the bar's body, all of it.
+    pub fn has_bar(&self) -> bool {
+        self.state().has_bar
+    }
+
     pub fn lay(&self, laid: Laid) {
         if self.state().laid != laid {
             self.with(|state| (state.laid, state.relaid) = (laid, true));
@@ -542,7 +558,7 @@ impl Run {
         notice: &(dyn Fn(Note) + Sync),
     ) -> Result<(), Failed> {
         let (mut last, mut seen) = (None, false);
-        let mut plate = Plate::default();
+        let mut plate = Plate { notice: Some(notice), ..Plate::default() };
         loop {
             let Some(leg) = self.leg(VIDEO, last, || plate.rest(self, &mut frames)) else {
                 return Ok(());
@@ -591,7 +607,7 @@ impl Run {
         &self,
         source: &Source,
         frames: &mut Frames,
-        plate: &mut Plate,
+        plate: &mut Plate<'_>,
         rate: f64,
         leg: &Leg,
         fit: Fit,
@@ -649,7 +665,7 @@ impl Run {
     }
 
     /// Shows a frame that has to get there: the first, and the one that stays.
-    fn insist(&self, frames: &mut Frames, plate: &mut Plate) {
+    fn insist(&self, frames: &mut Frames, plate: &mut Plate<'_>) {
         while !plate.put(self, frames) && !self.state().stopped {
             if frames.wait(Duration::from_millis(20)) == Wait::Over {
                 return;
