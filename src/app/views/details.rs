@@ -7,14 +7,14 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use qxtui::core::View;
 use qxtui::core::canvas::{Canvas, Part, PartState};
 use qxtui::render::{Style, TextStyle, width};
-use qxtui::{Rect, Size};
+use qxtui::{Color, Rect, Size};
 
 use super::super::format;
 use super::super::kind::Kind;
 use super::super::model::Listing;
-use super::super::paint::{calm_colors, ink, row_colors};
+use super::super::paint::{calm_colors, ink, row_colors, target_colors};
 use super::super::place_look;
-use super::{Files, Flow, Shape, Spacing, cut};
+use super::{Files, Flow, Shape, Spacing, Under, pale};
 use crate::desktop::places::PlaceKind;
 use crate::read::{Entry, Hit, Line, Sort};
 use crate::settings::Rows;
@@ -195,12 +195,9 @@ fn head(cx: &View<'_, Files>, canvas: &mut Canvas<'_>, columns: &Columns) {
 }
 
 /// One run of rows that lie together: the selection reads as one block.
-fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, lit: bool, state: PartState) {
-    let calm = lit && !state.focus;
-    let (_, bg) = if calm { calm_colors(canvas) } else { row_colors(canvas, lit) };
+fn band(canvas: &mut Canvas<'_>, top: i32, rows: i32, bg: Color, state: PartState) {
     let area = Rect::new(0, top, canvas.width() - 1, rows);
-    let marked = PartState { current: lit, ..state };
-    canvas.part(Part::Row(bg), area, marked);
+    canvas.part(Part::Row(bg), area, state);
     canvas.fill_rect(area, bg);
 }
 
@@ -217,30 +214,54 @@ fn known(cx: &View<'_, Files>, entry: &Entry<'_>) -> Option<PlaceKind> {
     cx.app.known.get(&shown.path_of(entry)).copied()
 }
 
-/// `lit`: the row lies on the selection's band. `cursor`: it is the one keys act on.
+/// How a row is shown.
+#[derive(Clone, Copy)]
+struct Shows {
+    /// It lies on the selection's band.
+    lit: bool,
+    /// It is the one keys act on.
+    cursor: bool,
+    hover: bool,
+    /// What is dragged would go into it.
+    into: bool,
+    pale: bool,
+    calm: bool,
+}
+
+impl Shows {
+    fn colors(self, canvas: &Canvas<'_>) -> (Color, Color) {
+        match self {
+            Shows { into: true, .. } => target_colors(canvas.theme()),
+            Shows { lit: true, calm: true, .. } => calm_colors(canvas),
+            _ => row_colors(canvas, self.lit),
+        }
+    }
+}
+
 fn row(
     canvas: &mut Canvas<'_>,
     y: i32,
     (entry, name): (&Entry<'_>, &str),
-    (lit, cursor, hover, cut, calm): (bool, bool, bool, bool, bool),
+    shows: Shows,
     c: &Columns,
     known: Option<PlaceKind>,
     found: Option<(&Hit, &Path)>,
 ) {
     let theme = canvas.theme();
-    let (fg, bg) = if calm && lit { calm_colors(canvas) } else { row_colors(canvas, lit) };
-    let ground = match lit || hover {
+    let Shows { lit, cursor, hover, into, pale, calm } = shows;
+    let (fg, bg) = shows.colors(canvas);
+    let ground = match lit || hover || into {
         true => bg,
         false => theme.panel_bg,
     };
-    let text = if cut { theme.dim } else { fg };
+    let text = if pale { theme.dim } else { fg };
     let strong = ink(text, ground);
-    let quiet = match lit && !cut {
+    let quiet = match lit && !pale {
         true => strong,
         false => ink(theme.dim, ground),
     };
     let kind = Kind::of(entry.kind, entry.name);
-    let tint = if cut { theme.dim } else { kind.colour(theme) };
+    let tint = if pale { theme.dim } else { kind.colour(theme) };
     let at = Rect::new(2, y, 2, 1);
     let (sign, letter) = match known.and_then(|known| place_look(known, theme)) {
         Some((sign, letter, _)) => (sign, letter),
@@ -275,6 +296,8 @@ fn row(
     if cursor && !calm {
         let mark = if lit { Style::BOLD } else { Style::BOLD | Style::UNDERLINE };
         canvas.style(5, y, wrote, mark);
+    } else if into {
+        canvas.style(5, y, wrote, Style::BOLD);
     }
     let Some(facts) = entry.facts else { return };
     let date = |nanos: i64| {
@@ -397,7 +420,7 @@ pub fn paint(
     canvas: &mut Canvas<'_>,
     flow: &Flow,
     shown: Range<usize>,
-    hover: Option<usize>,
+    under: Under,
 ) {
     let columns = columns(&cx.app.settings.columns, canvas.width());
     head(cx, canvas, &columns);
@@ -405,33 +428,43 @@ pub fn paint(
     let lit = |at: usize| listing.is_selected(at);
     let (step, calm) = (cx.app.seen().spacing.step, cx.app.seen().calm);
     let y = |at: usize| flow.rect(at, listing.offset).y;
+    let shows = |at: usize| Shows {
+        lit: lit(at),
+        cursor: listing.cursor_row() == Some(at),
+        hover: under.hover == Some(at),
+        into: under.into == Some(at),
+        pale: listing.entry(at).is_some_and(|entry| pale(cx.app, &entry)),
+        calm,
+    };
     let mut at = shown.start;
     while at < shown.end {
-        if lit(at) {
+        let (_, ground) = shows(at).colors(canvas);
+        // the folder a drop goes into stands out of the selection too
+        let picked = |at: usize| lit(at) && under.into != Some(at);
+        if picked(at) {
             // a heading in between ends the block
-            let joined = |&next: &usize| lit(next) && y(next) == y(at) + (next - at) as i32 * step;
+            let joined =
+                |&next: &usize| picked(next) && y(next) == y(at) + (next - at) as i32 * step;
             let rows = (at..shown.end).take_while(joined).count();
-            let state = PartState { focus: !calm, ..PartState::default() };
+            let state = PartState { current: true, focus: !calm, ..PartState::default() };
             // picked neighbours are one block, the air between them too
             let tall = (rows as i32 - 1) * step + lines(listing, at + rows - 1);
-            band(canvas, y(at), tall, true, state);
+            band(canvas, y(at), tall, ground, state);
             at += rows;
             continue;
         }
-        if hover == Some(at) {
+        if [under.into, under.hover].contains(&Some(at)) {
             let state = PartState { hover: true, focus: true, ..PartState::default() };
-            band(canvas, y(at), lines(listing, at), false, state);
+            band(canvas, y(at), lines(listing, at), ground, state);
         }
         at += 1;
     }
     for at in shown.clone() {
         let Some(entry) = listing.entry(at) else { continue };
         let found = listing.shown.as_ref().and_then(|s| Some((s.hit(&entry)?, s.path())));
-        let cursor = listing.cursor_row() == Some(at);
-        let state = (lit(at), cursor, hover == Some(at), cut(cx.app, &entry), calm);
         let known = known(cx, &entry);
         let name = cx.app.name_of(&entry);
-        row(canvas, y(at), (&entry, &name), state, &columns, known, found);
+        row(canvas, y(at), (&entry, &name), shows(at), &columns, known, found);
     }
 }
 
