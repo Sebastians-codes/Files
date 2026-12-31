@@ -78,7 +78,7 @@ pub(super) fn extension(name: &[u8]) -> &[u8] {
     }
 }
 
-const PART: usize = 1024;
+pub(super) const PART: usize = 1024;
 /// Names a part holds before the ones no longer in use are thrown out.
 const PART_NAMES: usize = 1 << 20;
 
@@ -120,10 +120,15 @@ impl Part {
     }
 }
 
+/// From this slot on they are entries of other folders.
+pub(super) const GRAFTED: u32 = 1 << 31;
+
 /// The entries by slot. A clone shares the parts, and a change copies only the part it is in.
 #[derive(Clone, Default)]
 pub(super) struct Entries {
     parts: Vec<Arc<Part>>,
+    /// Parts of other folders, only ever looked at.
+    grafts: Vec<Arc<Part>>,
     len: u32,
     free: Vec<u32>,
 }
@@ -134,8 +139,31 @@ impl Entries {
         self.len
     }
 
+    pub fn parts(&self) -> usize {
+        self.parts.len()
+    }
+
+    /// Makes room for `parts` of other folders.
+    pub fn grow(&mut self, parts: u32) {
+        self.grafts.resize(parts as usize, Arc::default());
+    }
+
+    /// Takes in the part `own` of `other`, as number `at`.
+    pub fn graft(&mut self, at: u32, other: &Entries, own: usize) {
+        self.grafts[at as usize] = other.parts[own].clone();
+    }
+
+    /// The part that holds `slot`, among those of its kind.
+    fn place(&self, slot: u32) -> (&[Arc<Part>], usize) {
+        match slot.checked_sub(GRAFTED) {
+            Some(slot) => (&self.grafts, slot as usize / PART),
+            None => (&self.parts, slot as usize / PART),
+        }
+    }
+
     fn row(&self, slot: u32) -> (&Part, &Row) {
-        let part = &*self.parts[slot as usize / PART];
+        let (parts, at) = self.place(slot);
+        let part = &*parts[at];
         (part, &part.rows[slot as usize % PART])
     }
 
@@ -194,11 +222,9 @@ impl Entries {
 
     /// The slot of `id`, if that entry is still there.
     pub fn slot(&self, id: Id) -> Option<u32> {
-        let there = id.slot < self.len && {
-            let row = self.row(id.slot).1;
-            row.live && row.life == id.life
-        };
-        there.then_some(id.slot)
+        let (parts, at) = self.place(id.slot);
+        let row = parts.get(at)?.rows.get(id.slot as usize % PART)?;
+        (row.live && row.life == id.life).then_some(id.slot)
     }
 
     pub fn get(&self, slot: u32) -> Entry<'_> {

@@ -1,5 +1,6 @@
 //! Where the entries of a view lie: in lines of `across`, each section on lines of its own
-//! under a heading. The scrolling counts lines, a heading being one.
+//! under a heading. The scrolling counts lines, a heading being one. Lines run across and follow
+//! each other downwards, or run downwards and follow each other sideways.
 
 use std::ops::Range;
 
@@ -48,8 +49,8 @@ impl Lines {
         high: (i32, i32),
     ) -> Lines {
         let mut starts: Vec<usize> = starts.into_iter().filter(|&start| start < len).collect();
-        let headed = !starts.is_empty();
-        if !headed {
+        let headed = !starts.is_empty() && high.0 > 0;
+        if starts.is_empty() {
             starts.push(0);
         }
         let (mut line, mut top) = (0, 0);
@@ -158,10 +159,10 @@ pub struct Shape {
     /// The part of `pitch` between entries, where a click is on none.
     pub gap: Size,
     pub across: usize,
-    /// Rows of a section's heading.
+    /// Rows of a section's heading; none where a heading takes no line of its own.
     pub heading: i32,
-    /// The entries stand in one row that scrolls sideways, with so many cells of it in view.
-    /// A line is then an entry, and `head` the row they all stand on.
+    /// The lines run downwards from `head` and follow each other sideways, with so many cells
+    /// of them in view.
     pub sideways: Option<i32>,
 }
 
@@ -193,14 +194,16 @@ impl Flow {
     /// The room of the entry `at`.
     pub fn rect(&self, at: usize, offset: i32) -> Rect {
         let line = self.lines.line_of(at);
-        let column = match self.lines.line(line) {
+        let along = match self.lines.line(line) {
             Line::Entries(entries) => (at - entries.start) as i32,
             Line::Head(_) => 0,
         };
         let Shape { head, left, pitch, gap, sideways, .. } = self.shape;
         let (x, y) = match sideways {
-            Some(_) => (left + self.lines.top(line) - self.scrolled(offset), head),
-            None => (left + column * pitch.w, self.y(line, offset)),
+            Some(_) => {
+                (left + self.lines.top(line) - self.scrolled(offset), head + along * pitch.h)
+            }
+            None => (left + along * pitch.w, self.y(line, offset)),
         };
         Rect::new(x, y, pitch.w - gap.w, pitch.h - gap.h)
     }
@@ -212,24 +215,22 @@ impl Flow {
         if x < 0 || y < 0 {
             return None;
         }
-        if sideways.is_some() {
-            let along = x + self.scrolled(offset);
-            let line = self.lines.line_at(along);
-            let past = along - self.lines.top(line);
-            let on = y < pitch.h - gap.h && line < self.lines.count() && past < pitch.w - gap.w;
-            return on.then_some(line);
-        }
-        let column = x / pitch.w;
-        if column >= across as i32 || x % pitch.w >= pitch.w - gap.w {
+        // along a line, and from one line to the next
+        let ((along, long, air), (to, high, between)) = match sideways {
+            Some(_) => ((y, pitch.h, gap.h), (x, pitch.w, gap.w)),
+            None => ((x, pitch.w, gap.w), (y, pitch.h, gap.h)),
+        };
+        let place = along / long;
+        if place >= across as i32 || along % long >= long - air {
             return None;
         }
-        let row = y + self.scrolled(offset);
-        let line = self.lines.line_at(row);
-        if line >= self.lines.count() || (row - self.lines.top(line)) >= pitch.h - gap.h {
+        let to = to + self.scrolled(offset);
+        let line = self.lines.line_at(to);
+        if line >= self.lines.count() || to - self.lines.top(line) >= high - between {
             return None;
         }
         let Line::Entries(entries) = self.lines.line(line) else { return None };
-        let at = entries.start + column as usize;
+        let at = entries.start + place as usize;
         (at < entries.end).then_some(at)
     }
 
@@ -359,6 +360,37 @@ mod tests {
         assert_eq!([1, 5, 6].map(|at| flat.beside(at, true)), [4, 6, 6]);
         assert_eq!([1, 5].map(|at| flat.beside(at, false)), [0, 2]);
         assert_eq!(Lines::new([], 0, 1).beside(0, true), 0);
+    }
+
+    #[test]
+    fn columns_fill_downwards_and_scroll_sideways() {
+        let (pitch, gap) = (Size::new(10, 1), Size::new(1, 0));
+        let sideways = Some(20);
+        let shape = Shape { head: 1, left: 0, pitch, gap, across: 3, heading: 0, sideways };
+        // the second section begins a column of its own, with no line for its heading
+        let flow = shape.lay([0, 5], 9);
+        let lines: Vec<Line> = (0..flow.lines.count()).map(|n| flow.lines.line(n)).collect();
+        assert_eq!(lines, [0..3, 3..5, 5..8, 8..9].map(Line::Entries));
+        assert_eq!(flow.rect(4, 0), Rect::new(10, 2, 9, 1));
+        assert_eq!(flow.rect(4, 1), Rect::new(0, 2, 9, 1));
+        for offset in 0..3 {
+            for at in flow.shown(offset, 100) {
+                let rect = flow.rect(at, offset);
+                assert_eq!(flow.at(rect.x, rect.y, offset), Some(at));
+                assert_eq!(flow.at(rect.right() - 1, rect.y, offset), Some(at));
+            }
+        }
+        // over the names, between two columns, under a short column, past the last
+        for (x, y) in [(0, 0), (9, 1), (10, 3), (0, 4), (45, 1)] {
+            assert_eq!(flow.at(x, y, 0), None, "{x} {y}");
+        }
+        assert_eq!((flow.shown(0, 100), flow.shown(1, 100)), (0..5, 3..8));
+        assert_eq!((flow.reveal(0, 8, 100), flow.reveal(2, 4, 100)), (2, 1));
+        let scroll = flow.scroll(0, 100);
+        assert_eq!((scroll.visible, scroll.total), (2, 4));
+        // to the sides: the same row of the next column, or the last there is
+        assert_eq!([0, 2, 4].map(|at| flow.lines.beside(at, true)), [3, 4, 6]);
+        assert_eq!([4, 6, 8].map(|at| flow.lines.beside(at, false)), [1, 4, 5]);
     }
 
     #[test]

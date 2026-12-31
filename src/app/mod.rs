@@ -40,12 +40,13 @@ mod start;
 mod status;
 mod taken;
 mod thumbs;
+mod tree;
 mod views;
 mod windows;
 
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Arc, OnceLock, mpsc};
@@ -67,7 +68,7 @@ use qxtui::{Point, Size};
 use crate::desktop::{self, bookmarks, drives, network, places::PlaceKind};
 use crate::ops;
 use crate::preview::{Preview, PreviewEvent, Thumb, Thumbs, Types, ViewerEvent};
-use crate::read::{Category, Entry, Folder, Look, Shown, Sort, State, Within};
+use crate::read::{Category, Entry, Folder, Look, Shown, Sort, State, Unfolded, Within};
 use crate::settings::{self, FolderView, Folders, Settings, Tabs, View as ViewKind};
 use crate::usage::{UsageEvent, UsageView};
 use before::Before;
@@ -116,6 +117,8 @@ struct Panes {
 
 struct Tab {
     folder: Folder,
+    /// What is unfolded in the folder's rows while they show as a tree.
+    tree: Unfolded,
     listing: Listing,
     /// How this folder is looked at.
     view: FolderView,
@@ -528,8 +531,10 @@ impl Files {
     fn tab_on(&self, ui: &Ui<Self>, path: PathBuf) -> Tab {
         let (view, look) = self.look_at(&path, Look::default());
         let shelf = self.new_shelf(&path);
+        let sender = ui.sender();
         Tab {
             shelf,
+            tree: Unfolded::new(move |shown| sender.post(Msg::Walked(shown))),
             laid: None,
             view,
             by_itself: None,
@@ -575,17 +580,19 @@ impl Files {
         if at == self.current {
             self.leave();
         }
-        let tab = &mut self.tabs[at];
-        (tab.view, tab.by_itself) = (view, None);
-        let mut listing = Listing::new(look.clone());
-        // going up leaves the cursor on the folder that was left
-        if let Ok(below) = tab.folder.path().strip_prefix(&path)
-            && let Some(first) = below.iter().next()
-        {
-            listing.seek(vec![first.to_owned()]);
-        }
         let shelf = self.new_shelf(&path);
         let tab = &mut self.tabs[at];
+        (tab.view, tab.by_itself) = (view, None);
+        tab.tree.end(&tab.folder);
+        let mut listing = Listing::new(look.clone());
+        // going up leaves the cursor on the folder that was left, or on the one it is in
+        if let Ok(below) = tab.folder.path().strip_prefix(&path) {
+            let way = match tab.view.view {
+                ViewKind::Tree => tab.tree.way(&path, below),
+                _ => below.iter().next().map(OsStr::to_owned),
+            };
+            listing.seek(way.into_iter().collect());
+        }
         (tab.folder, tab.listing, tab.shelf) = (Files::read(ui, path, &look), listing, shelf);
         // the bar goes with the results, but takes no more keys
         if tab.find.take().is_some() && ui.focused() == Some(self.bar.field.raw()) {
@@ -770,7 +777,7 @@ impl Files {
         match (&tab.find, &tab.shelf) {
             (Some(_), _) => self.show_results(),
             (None, Some(_)) => self.show_shelf(),
-            (None, None) => tab.folder.set_look(look),
+            (None, None) => tab.set_look(look),
         }
     }
 
@@ -786,7 +793,7 @@ impl Files {
         }
         let tab = &mut self.tabs[self.current];
         (tab.view.sort, tab.view.descending) = (look.sort, look.descending);
-        tab.folder.set_look(look);
+        tab.set_look(look);
         self.remember();
     }
 
@@ -848,7 +855,7 @@ impl Files {
                 tab.listing.look = found;
                 tab.listing.update(find.shown(&tab.listing.look));
             }
-            tab.folder.set_look(look);
+            tab.set_look(look);
         });
     }
 
@@ -866,10 +873,23 @@ impl Files {
         Spacing { step: if lines || rows == settings::Rows::Roomy { 2 } else { 1 }, rows }
     }
 
-    /// A line up or down, over a section's heading.
+    /// An entry up or down, over a section's heading.
     fn step_line(&mut self, down: bool, extend: bool) {
-        let across = self.tab().across.unsigned_abs();
-        let by = views::beside(self.listing(), across, down);
+        self.step(self.tab().view.view != ViewKind::Compact, down, extend);
+    }
+
+    /// An entry to the side.
+    fn step_aside(&mut self, right: bool, extend: bool) {
+        self.step(self.tab().view.view == ViewKind::Compact, right, extend);
+    }
+
+    /// To the next line of the view, or along the one the cursor is on.
+    fn step(&mut self, line: bool, on: bool, extend: bool) {
+        let by = match line {
+            true => views::beside(self.listing(), self.tab().across.unsigned_abs(), on),
+            false if on => 1,
+            false => -1,
+        };
         self.moving().step(by, extend);
     }
 
@@ -911,7 +931,7 @@ impl Files {
 
     /// F5: the folder is read once more, and a search is made again.
     fn read_again(&mut self, ui: &Ui<Self>) {
-        self.tabs[self.current].folder.refresh();
+        self.tabs[self.current].refresh();
         self.find_changed(ui, &[]);
     }
 
@@ -923,7 +943,7 @@ impl Files {
             let tab = &mut app.tabs[at];
             tab.folder_listing().look.hidden = hidden;
             let look = tab.folder_listing().look.clone();
-            tab.folder.set_look(look);
+            tab.set_look(look);
         });
         self.settings.hidden = self.hidden;
         self.save();
@@ -1052,9 +1072,11 @@ impl Files {
         let hint = self.key_hints(ui);
         let views = [
             (ViewKind::Details, "Details", Do::ListView),
+            (ViewKind::Compact, "Compact", Do::CompactView),
             (ViewKind::Grid, "Grid", Do::GridView),
             (ViewKind::Columns, "Columns", Do::ColumnsView),
             (ViewKind::Gallery, "Gallery", Do::GalleryView),
+            (ViewKind::Tree, "Tree", Do::TreeView),
         ];
         let items = views.map(|(view, said, what)| {
             let mut item = MenuItem::new(said, Msg::ShowAs(view));
@@ -1547,7 +1569,7 @@ impl App for Files {
                         if tab.shelf.is_some() {
                             app.load_shelf(ui, at);
                         } else {
-                            tab.folder_listing().update(shown);
+                            tab.update(shown);
                             app.suit(at);
                         }
                     }
@@ -1558,6 +1580,7 @@ impl App for Files {
                 let mut shown = Some(shown);
                 self.each_half(|app, at| {
                     app.tabs[at].walk.iter_mut().for_each(|held| held.take(&mut shown));
+                    app.unfolded(ui, at, &mut shown);
                 });
             }
             Msg::Enter => self.enter(ui),
@@ -1989,6 +2012,7 @@ fn build(ui: &mut Ui<Files>, env: Env, begin: impl Into<Begin>) -> Files {
         ui.toast(format!("Settings: {problem}"));
     }
     ui.accept_drops(true);
+    ui.offer_file_drags(true);
     let page = ui.root(Container::column());
     let mut tabs = TabStrip::new(Vec::<String>::new());
     (tabs.closable, tabs.addable, tabs.movable) = (true, true, true);
@@ -3864,6 +3888,103 @@ pub(super) mod tests {
         let pane = ui.rect(app.pane());
         let row = ui.screen().row_text(pane.bottom() - 1);
         assert!(row.contains("box") && row.contains("note"), "{}", screen(&ui));
+    }
+
+    /// A window that shows `n000` and on, so many of them, after a box and a note, by `settings`.
+    fn numbered(test: &str, settings: &str, many: usize) -> (Ui<Files>, Files, PathBuf) {
+        let (mut ui, mut app, home) = window_with(test, settings);
+        for at in 0..many {
+            std::fs::write(home.join(format!("n{at:03}")), "x").unwrap();
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == many + 2);
+        frames(&mut ui, &mut app);
+        (ui, app, home)
+    }
+
+    fn wheel(ui: &mut Ui<Files>, app: &mut Files, at: Point, kind: MouseKind) {
+        let (px, py, button, shift, ctrl, alt) = (-1, -1, 0, false, false, false);
+        let event = MouseEvent { x: at.x, y: at.y, button, kind, px, py, shift, ctrl, alt };
+        ui.dispatch_mouse(app, &event);
+        frames(ui, app);
+    }
+
+    #[test]
+    fn compact_fills_columns_downwards_and_the_arrows_go_between_them() {
+        let (mut ui, mut app, _) = numbered("app-compact", "view = compact\n", 300);
+        let pane = ui.rect(app.pane());
+        let first = ui.screen().row_text(pane.y);
+        // the first row holds the box and the names that many rows further on
+        let rows = pane.h as usize - 1;
+        let named = |at: usize| format!("n{:03}", at - 1);
+        assert!(first.contains("box") && first.contains(&named(rows)), "{first}");
+        assert!(first.contains(&named(2 * rows)), "{first}");
+
+        for (press, cursor) in [(Key::Down, 1), (Key::Right, rows + 1), (Key::Down, rows + 2)] {
+            key(&mut ui, &mut app, press);
+            assert_eq!(app.listing().cursor, cursor);
+        }
+        key(&mut ui, &mut app, Key::Left);
+        assert_eq!(app.listing().cursor, 2);
+        // the end is in view, and no column before it is cut
+        key(&mut ui, &mut app, Key::End);
+        frames(&mut ui, &mut app);
+        assert!(app.listing().offset > 0 && screen(&ui).contains("n299"), "{}", screen(&ui));
+        let end = app.listing().offset;
+
+        // the wheel goes by columns, either way it is turned
+        let middle = Point::new(pane.x + 9, pane.y + 3);
+        wheel(&mut ui, &mut app, middle, MouseKind::WheelUp);
+        assert_eq!(app.listing().offset, end - 1);
+        wheel(&mut ui, &mut app, middle, MouseKind::WheelLeft);
+        assert_eq!(app.listing().offset, end - 2);
+        wheel(&mut ui, &mut app, middle, MouseKind::WheelRight);
+        assert_eq!(app.listing().offset, end - 1);
+
+        // so does the bar below them, which is on no entry
+        click(&mut ui, &mut app, pane.x, pane.bottom() - 1);
+        frames(&mut ui, &mut app);
+        assert_eq!((app.listing().offset, app.listing().cursor), (0, 301));
+        click(&mut ui, &mut app, pane.right() - 1, pane.bottom() - 1);
+        frames(&mut ui, &mut app);
+        assert_eq!(app.listing().offset, end);
+
+        let offset = app.listing().offset as usize;
+        click(&mut ui, &mut app, pane.x + 6, pane.y + 4);
+        assert_eq!(app.listing().cursor, offset * rows + 4);
+        assert!(app.listing().is_selected(offset * rows + 4));
+    }
+
+    #[test]
+    fn compact_names_its_groups_over_their_columns() {
+        let settings = "view = compact\ngroup = letter\n";
+        let (mut ui, mut app, home) = numbered("app-compact-groups", settings, 3);
+        std::fs::write(home.join("apple"), "x").unwrap();
+        until(&mut ui, &mut app, |app| app.listing().len() == 6);
+        frames(&mut ui, &mut app);
+        let pane = ui.rect(app.pane());
+        let (heads, names) = (ui.screen().row_text(pane.y), ui.screen().row_text(pane.y + 1));
+        let at = |row: &str, text: &str| row.find(text).map(|at| row[..at].chars().count());
+        // each group begins a column: what it is called, and its first name below that
+        assert!(at(&heads, "N").is_some() && at(&names, "n000").is_some(), "{}", screen(&ui));
+        assert!(at(&heads, "N").unwrap().abs_diff(at(&names, "n000").unwrap()) < 5, "{heads}");
+        assert!(at(&heads, "A").unwrap() < at(&heads, "N").unwrap(), "{heads}");
+        // sideways from the last group is the one before it
+        key(&mut ui, &mut app, Key::End);
+        key(&mut ui, &mut app, Key::Left);
+        let on = app.listing().entry(app.listing().cursor).unwrap();
+        assert_eq!(on.name, "apple");
+    }
+
+    #[test]
+    fn what_is_dropped_on_a_folder_in_compact_goes_into_it() {
+        let (mut ui, mut app, home, from, input) = dropping("app-compact-drop");
+        app.set_view(ViewKind::Compact);
+        app.changed(&mut ui);
+        frames(&mut ui, &mut app);
+        drop_on(&mut ui, &mut app, &input, "box", &from.join("c"));
+        until(&mut ui, &mut app, |_| home.join("box/c").exists());
+        // the view is remembered as any is
+        assert_eq!(app.look_at(&home, Look::default()).0.view, ViewKind::Compact);
     }
 
     #[test]

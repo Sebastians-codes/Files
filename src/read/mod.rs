@@ -15,6 +15,8 @@
 //! [`Search`] finds files below a folder by name or content while somebody types, and [`Count`]
 //! says how much each folder below one holds.
 //!
+//! [`Unfolded`] shows folders below one in place, among its rows.
+//!
 //! With QxTui, `send` is `let sender = ui.sender(); move |s| sender.post(Msg::Shown(pane, s))`.
 
 mod count;
@@ -28,6 +30,7 @@ mod results;
 mod search;
 mod stat;
 mod tree;
+mod unfold;
 mod watch;
 
 pub use count::{At, Count, Counted, CountedFile, CountedFolder, FolderState, Progress, Size};
@@ -38,6 +41,7 @@ pub use lines::Line;
 pub use look::{Filter, Look, Sort};
 pub use results::Results;
 pub use search::{Found, Hit, LIMIT, Query, Search, Within};
+pub use unfold::Unfolded;
 pub(crate) use watch::{Watch, watch as watch_folder};
 
 /// A new empty folder for one test, beside the test program in the build folder.
