@@ -4,7 +4,7 @@ use std::ffi::{OsStr, OsString};
 use std::os::unix::ffi::OsStrExt;
 use std::path::{Path, PathBuf};
 
-use qxtui::core::{Id, Ui};
+use qxtui::core::{Id, Ui, WidgetId};
 use qxtui::widgets::{Modal, ModalEvent, Prompt, PromptEvent};
 
 use super::places::ShelfKind;
@@ -238,6 +238,7 @@ impl Files {
         let mut touched = job.touched;
         touched.extend(disk::touched_in(summary.record.steps()));
         self.recount(&touched);
+        self.weigh_drives(ui);
         let made = job.into.map(|folder| {
             let names = put_in(&folder, summary.record.steps());
             (folder, names)
@@ -424,14 +425,19 @@ impl Files {
     }
 
     /// Moves these to the trash, after asking if `ask` says so.
-    pub fn trash_these(&mut self, ui: &mut Ui<Self>, paths: Vec<PathBuf>, ask: bool) {
+    pub fn trash_these(
+        &mut self,
+        ui: &mut Ui<Self>,
+        paths: Vec<PathBuf>,
+        ask: bool,
+    ) -> Option<WidgetId> {
         if paths.is_empty() {
-            return;
+            return None;
         }
         if !ask {
             self.listing_mut().clear();
             self.start(ui, Op::Trash(paths));
-            return;
+            return None;
         }
         let what = match paths.as_slice() {
             [one] => format!("“{}”", shown(one)),
@@ -445,6 +451,7 @@ impl Files {
             ModalEvent::Chip(_) => Some(Msg::Close(modal)),
             _ => None,
         });
+        Some(modal.into())
     }
 
     /// Asks before what cannot be undone.
@@ -453,23 +460,31 @@ impl Files {
             return self.shelf_delete(ui);
         }
         let paths = self.listing().targets();
+        self.ask_delete(ui, paths, Vec::new());
+    }
+
+    /// The question before these are deleted for good, with what is `told` of them.
+    pub(super) fn ask_delete(
+        &mut self,
+        ui: &mut Ui<Self>,
+        paths: Vec<PathBuf>,
+        told: Vec<String>,
+    ) -> Option<WidgetId> {
         let what = match paths.as_slice() {
-            [] => return,
+            [] => return None,
             [one] => format!("“{}”", shown(one)),
             many => format!("{} items", many.len()),
         };
-        let modal = ui.open(
-            Modal::new(format!("Delete {what} for good?"))
-                .line("This cannot be undone.")
-                .chip("Keep")
-                .chip("Delete"),
-        );
+        let modal = Modal::new(format!("Delete {what} for good?"));
+        let modal = told.into_iter().fold(modal, Modal::line);
+        let modal = ui.open(modal.line("This cannot be undone.").chip("Keep").chip("Delete"));
         let mut paths = Some(paths);
         ui.on(modal, move |event| match event {
             ModalEvent::Chip(1) => paths.take().map(|paths| Msg::Delete(Some(modal), paths)),
             ModalEvent::Chip(_) => Some(Msg::Close(modal)),
             _ => None,
         });
+        Some(modal.into())
     }
 
     pub fn rename(&mut self, ui: &mut Ui<Self>) {

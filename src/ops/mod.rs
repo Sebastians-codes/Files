@@ -22,6 +22,7 @@ use std::time::SystemTime;
 
 pub use archive::{Member, list_archive, read_member};
 pub use control::{Answer, Control};
+pub use copy::mounted;
 pub use job::run;
 pub use journal::{Unfinished, unfinished};
 pub use rename::{Case, Problem, Renaming, Rule, plan_rename};
