@@ -241,7 +241,7 @@ impl Widget<Files> for PathBar {
         at: qxtui::Point,
     ) -> DropEffect {
         let part = match self.spot(at.x) {
-            Some((_, _, Act::Go(path))) if !drag.offer().is_some_and(Offer::is_pasted) => {
+            Some((_, _, Act::Go(path))) if drag.offer().is_none_or(Offer::is_placed) => {
                 Some(path.clone())
             }
             _ => None,

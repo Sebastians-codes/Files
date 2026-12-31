@@ -562,8 +562,8 @@ impl Files {
     }
 
     pub fn over_tab(&self, drag: &Drag, tab: usize) -> DropEffect {
-        // where a pasted path was let go nobody says: no tab is meant
-        if drag.offer().is_some_and(Offer::is_pasted) {
+        // where it was let go nobody says: no tab is meant
+        if drag.offer().is_some_and(|offer: &Offer| !offer.is_placed()) {
             return DropEffect::None;
         }
         let Some(into) = self.tabs.get(tab).map(|tab| tab.folder.path().to_owned()) else {

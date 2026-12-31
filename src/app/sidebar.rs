@@ -6,7 +6,7 @@ use qxtui::Color;
 use qxtui::Rect;
 use qxtui::core::MenuItem;
 use qxtui::core::canvas::{Canvas, Part, PartState, Sign};
-use qxtui::core::{Cx, Drag, DragData, DropEffect, Flags, Offer, View, Widget};
+use qxtui::core::{Cx, Drag, DragData, DropEffect, Flags, View, Widget};
 use qxtui::render::{Style, width};
 use qxtui::terminal::{MouseEvent, MouseKind, PointerShape};
 
@@ -323,8 +323,8 @@ impl Widget<Files> for Sidebar {
         drag: &mut Drag,
         at: qxtui::Point,
     ) -> DropEffect {
-        // where a pasted path was let go nobody says: it is taken, and no place is meant
-        if drag.offer().is_some_and(Offer::is_pasted) {
+        // where it was let go nobody says: it is taken, and no place is meant
+        if drag.offer().is_some_and(|offer| !offer.is_placed()) {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.drop_effect(drag, &into);
         }
@@ -384,7 +384,7 @@ impl Widget<Files> for Sidebar {
         at: qxtui::Point,
         _effect: DropEffect,
     ) {
-        if drag.offer().is_some_and(Offer::is_pasted) {
+        if drag.offer().is_some_and(|offer| !offer.is_placed()) {
             let into = cx.app.tab().folder.path().to_owned();
             return cx.app.take_drop(&mut cx.ui, drag, into);
         }

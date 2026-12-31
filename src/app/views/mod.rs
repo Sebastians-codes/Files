@@ -434,8 +434,8 @@ impl Widget<Files> for Pane {
         drag: &mut Drag,
         at: qxtui::Point,
     ) -> DropEffect {
-        // a pasted path goes to the folder in use, wherever the pointer was last seen
-        let placed = !drag.offer().is_some_and(Offer::is_pasted);
+        // a drop nobody can place goes to the folder in use
+        let placed = drag.offer().is_none_or(Offer::is_placed);
         if placed {
             cx.app.look_at_side(self.right);
         }
@@ -488,7 +488,7 @@ impl Widget<Files> for Pane {
         at: qxtui::Point,
         _effect: DropEffect,
     ) {
-        let placed = !drag.offer().is_some_and(Offer::is_pasted);
+        let placed = drag.offer().is_none_or(Offer::is_placed);
         if placed {
             cx.app.look_at_side(self.right);
         }

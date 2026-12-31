@@ -2649,6 +2649,9 @@ pub(super) mod tests {
     struct Local(HeadlessTerminal);
 
     impl Terminal for Local {
+        fn pointed_cell(&self, cell: (u16, u16)) -> Option<qxtui::Point> {
+            self.0.pointed_cell(cell)
+        }
         fn is_local(&self) -> bool {
             true
         }
@@ -3028,6 +3031,20 @@ pub(super) mod tests {
     }
 
     #[test]
+    fn a_pasted_path_goes_where_the_desktop_says_the_pointer_is() {
+        let (mut ui, mut app, home, from, input) = dropping("app-paste-placed");
+        let (x, y) = cell_of(&mut ui, &mut app, "box");
+        // the pointer was elsewhere when the terminal last told of it
+        input.input(b"\x1b[<35;100;30M");
+        ui.turn(&mut app);
+        input.point_at(Some(qxtui::Point::new(x as i32, y as i32)));
+        input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("c").display()).as_bytes());
+        ui.turn(&mut app);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/c").exists());
+        assert!(!home.join("c").exists() && from.join("c").exists());
+    }
+
+    #[test]
     fn nothing_is_dropped_into_a_place_that_is_no_folder() {
         let (mut ui, mut app, home, from, input) = dropping("app-drop-nowhere");
         let list = home.parent().unwrap().join("data/recently-used.xbel");
@@ -3083,6 +3100,15 @@ pub(super) mod tests {
         paste_on(&mut ui, &mut app, &input, "box", &from.join("c"));
         until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("c").exists());
         assert!(!home.join("box/c").exists());
+
+        // where the desktop says the pointer is on the tab, the tab is what is meant: a cell
+        // beside the one the terminal last told of, so that the pointer has been away
+        let (x, y) = cell_of(&mut ui, &mut app, "box");
+        input.point_at(Some(qxtui::Point::new(x as i32 + 1, y as i32)));
+        input.input(format!("\x1b[200~'{}'\x1b[201~", from.join("a b").display()).as_bytes());
+        ui.turn(&mut app);
+        until(&mut ui, &mut app, |app| app.jobs.is_empty() && home.join("box/a b").exists());
+        assert!(!home.join("a b").exists());
     }
 
     #[test]
