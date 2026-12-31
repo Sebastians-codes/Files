@@ -185,11 +185,11 @@ fn read_recent(dirs: &crate::desktop::Dirs) -> Loaded {
 
 impl Files {
     fn trash_folder(&self) -> PathBuf {
-        self.env.ops.data.join("Trash/files")
+        self.env.trash_folder()
     }
 
     pub(super) fn recent_file(&self) -> PathBuf {
-        self.env.desktop.data_home.join("recently-used.xbel")
+        self.env.recent_file()
     }
 
     /// Which shelf a tab at `path` shows.
