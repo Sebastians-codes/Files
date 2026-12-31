@@ -559,7 +559,7 @@ impl Job<'_> {
 
 /// Whether something is mounted on `path`. A bind mount from the same drive has the same device
 /// number, so only the kernel's own lookup tells.
-pub(super) fn mounted(path: &Path) -> bool {
+pub fn mounted(path: &Path) -> bool {
     let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else { return true };
     let flags = OFlags::PATH | OFlags::CLOEXEC;
     let Ok(parent) = rustix::fs::open(parent, flags, Mode::empty()) else { return false };

@@ -7,11 +7,12 @@ use std::sync::Arc;
 use std::time::SystemTime;
 
 use qxtui::Point;
-use qxtui::core::{ContextMenu, Id, MenuItem, Ui};
+use qxtui::core::{ContextMenu, Id, MenuItem, Ui, WidgetId};
 use qxtui::terminal::{Key, KeyEvent};
 
-use super::{Files, Msg, Spot};
-use crate::ops::{Op, Step};
+use super::jobs::shown;
+use super::{Files, Msg, Spot, format};
+use crate::ops::{self, Op, Step};
 use crate::read::{Count, Within};
 use crate::settings::View as ViewKind;
 use crate::usage::{Saved, Scan, Source, UsageEvent, UsageView};
@@ -341,15 +342,30 @@ impl Files {
     }
 
     fn disk_menu(&mut self, ui: &mut Ui<Self>, path: PathBuf, at: Point) {
+        let piece = path.clone();
         let mut trash = MenuItem::new("Move to trash", Msg::DiskTrash(path.clone()));
         trash.hint = Some("Del".to_owned());
+        let mut delete = MenuItem::new("Delete for good", Msg::DiskDelete(path.clone()));
+        delete.hint = Some("Shift+Del".to_owned());
         let items = vec![
             MenuItem::new("Open", Msg::DiskOpen(path.clone())),
             MenuItem::new("Show in the list", Msg::ShowInList(path)),
             MenuItem::separator(),
             trash,
+            delete,
         ];
-        ui.open(ContextMenu::new(items, at));
+        let menu = ui.open(ContextMenu::new(items, at));
+        self.disk_hold(ui, &piece, menu.into());
+    }
+
+    /// Keeps the piece of `path` marked in the picture and the list while `over` is open.
+    fn disk_hold(&mut self, ui: &mut Ui<Self>, path: &Path, over: WidgetId) {
+        let Some(usage) = &self.tab().usage else { return };
+        let Some(way) = usage.shown.way(path) else { return };
+        let keys = way.into_iter().map(|(key, _)| key).collect();
+        if let Some(view) = ui.get_mut(usage.view) {
+            view.hold(keys, over);
+        }
     }
 
     /// Opens what a piece of the rings stands for: a folder in the list, a file as ever.
@@ -393,14 +409,25 @@ impl Files {
         } else {
             match key.key {
                 Key::Backspace | Key::Left => self.up(ui),
-                Key::Delete if !key.shift => self.disk_trash_chosen(ui),
+                Key::Delete => {
+                    let Some(path) = self.disk_chosen(ui) else { return true };
+                    if key.shift {
+                        self.disk_delete(ui, path);
+                    } else {
+                        self.disk_trash(ui, path);
+                    }
+                }
                 Key::F5 => self.count_again(),
                 Key::Char => match ch {
                     // searching is of the list
                     's' => self.open_find(ui, Within::Names),
                     'S' => self.open_find(ui, Within::Contents),
                     'h' | '-' => self.up(ui),
-                    'D' => self.disk_trash_chosen(ui),
+                    'D' => {
+                        if let Some(path) = self.disk_chosen(ui) {
+                            self.disk_trash(ui, path);
+                        }
+                    }
                     'u' => self.undo(ui, false),
                     'R' => self.count_again(),
                     ',' => self.open_settings(ui),
@@ -420,13 +447,10 @@ impl Files {
         true
     }
 
-    fn disk_trash_chosen(&mut self, ui: &mut Ui<Self>) {
-        let Some(usage) = &self.tab().usage else { return };
-        let keys = ui.get_mut(usage.view).and_then(|view| view.on());
-        let path = keys.and_then(|keys| self.tab().usage.as_ref()?.shown.path(&keys));
-        if let Some(path) = path {
-            self.disk_trash(ui, path);
-        }
+    fn disk_chosen(&self, ui: &mut Ui<Self>) -> Option<PathBuf> {
+        let usage = self.tab().usage.as_ref()?;
+        let keys = ui.get_mut(usage.view)?.on()?;
+        usage.shown.path(&keys)
     }
 
     /// Moves it to the trash. Where the picture is of another day, the question is asked
@@ -437,7 +461,66 @@ impl Files {
             return;
         }
         let ask = self.settings.ask_trash || self.shows_old().is_some();
-        self.trash_these(ui, vec![path], ask);
+        if let Some(question) = self.trash_these(ui, vec![path.clone()], ask) {
+            self.disk_hold(ui, &path, question);
+        }
+    }
+
+    /// Deletes it for good, after a question that no setting turns off.
+    pub(super) fn disk_delete(&mut self, ui: &mut Ui<Self>, path: PathBuf) {
+        if path.symlink_metadata().is_err() {
+            ui.toast(format!("{} is no longer there", path.display()));
+        } else if self.holds_the_view(&path) {
+            ui.toast("What is being counted is not deleted from its own picture");
+        } else if ops::mounted(&path) {
+            ui.toast(format!("“{}” is a mounted drive and is not deleted", shown(&path)));
+        } else {
+            let told = self.told_of(&path);
+            if let Some(question) = self.ask_delete(ui, vec![path.clone()], told) {
+                self.disk_hold(ui, &path, question);
+            }
+        }
+    }
+
+    /// Whether the counted root or the folder in the middle is `path` or lies in it.
+    fn holds_the_view(&self, path: &Path) -> bool {
+        let id = self.tab().usage.as_ref().map(|usage| usage.count);
+        let counted = self.counts.kept.iter().find(|c| Some(c.id) == id);
+        let root = counted.map(|c| c.count.root());
+        [root, Some(self.tab().folder.path())].into_iter().flatten().any(|f| f.starts_with(path))
+    }
+
+    /// What the count says `path` holds, for a question.
+    fn told_of(&self, path: &Path) -> Vec<String> {
+        let Some(usage) = &self.tab().usage else { return Vec::new() };
+        let way = usage.shown.way(path);
+        let keys: Option<Vec<u64>> = way.map(|way| way.into_iter().map(|(key, _)| key).collect());
+        let Some(piece) = keys.and_then(|keys| (usage.shown.source())(&keys)) else {
+            return Vec::new();
+        };
+        let size = format::size(piece.size);
+        let counting = self.counts.kept.iter().find(|c| c.id == usage.count);
+        let unfinished = counting.is_some_and(|c| !c.count.look().progress().is_done());
+        let mut held = match (piece.folder, piece.files) {
+            (false, _) => size,
+            (true, 1) => format!("{size} in 1 file"),
+            (true, files) => format!("{size} in {files} files"),
+        };
+        let mut told = Vec::new();
+        match self.shows_old() {
+            Some(at) => {
+                let date = format::date(at, SystemTime::now());
+                told.push(format!("Holds {held}, as counted {date}: it may have changed."));
+            }
+            None => {
+                if unfinished {
+                    held = format!("at least {held}; the count is not done");
+                }
+                told.push(format!("Holds {held}."));
+            }
+        }
+        told.extend(piece.note.map(str::to_owned));
+        told
     }
 
     /// Counts the folder in the middle and all below it once more.
