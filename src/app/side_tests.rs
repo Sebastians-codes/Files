@@ -180,3 +180,38 @@ fn a_menu_a_dialog_or_a_drag_holds_them_and_a_toast_does_not() {
     side(&mut ui, &mut app, &input, BACK, row);
     assert_eq!(folder(&app), home);
 }
+
+#[test]
+fn a_file_held_while_the_folder_is_left_moves_nothing() {
+    for by_key in [false, true] {
+        let (mut ui, mut app, home, input) = inside_box(&format!("side-grab-{by_key}"));
+        std::fs::create_dir(home.join("zz")).unwrap();
+        app.open(&mut ui, home.clone());
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        frames(&mut ui, &mut app);
+        let onto = at(&mut ui, &mut app, "zz");
+        app.open(&mut ui, home.join("box"));
+        until(&mut ui, &mut app, |app| app.listing().len() == 1);
+        frames(&mut ui, &mut app);
+        let row = at(&mut ui, &mut app, "inner");
+        let report = |ui: &mut Ui<Files>, app: &mut Files, button: u8, to: (i32, i32), end| {
+            input.input(format!("\x1b[<{button};{};{}{end}", to.0 + 1, to.1 + 1).as_bytes());
+            ui.turn(app);
+            frames(ui, app);
+        };
+        report(&mut ui, &mut app, 0, row, 'M');
+        if by_key {
+            ui.dispatch_key(&mut app, &KeyEvent { alt: true, ..KeyEvent::of(Key::Left) });
+        } else {
+            side(&mut ui, &mut app, &input, BACK, row);
+        }
+        until(&mut ui, &mut app, |app| app.listing().len() == 3);
+        frames(&mut ui, &mut app);
+        report(&mut ui, &mut app, 32, onto, 'M');
+        assert!(ui.drag().is_none(), "by key: {by_key}");
+        report(&mut ui, &mut app, 0, onto, 'm');
+        assert_eq!(folder(&app), home, "by key: {by_key}");
+        assert!(app.jobs.is_empty());
+        assert!(home.join("box/inner").exists() && home.join("note").exists());
+    }
+}

@@ -131,7 +131,12 @@ pub struct Press {
     /// The entry it is on where that is in a column beside the folder in use, and whether it
     /// is a folder.
     beside: Option<(PathBuf, bool)>,
+    /// What showed when the button went down.
+    on: Showing,
 }
+
+/// The tab, its folder and whether a search's results stand in its place.
+type Showing = (usize, PathBuf, bool);
 
 impl Press {
     /// The press changes nothing until it turns out to be a click.
@@ -141,6 +146,13 @@ impl Press {
 }
 
 impl Files {
+    /// A held press names rows of what showed then: once that is left, by a key or a side
+    /// button, nothing comes of it.
+    fn showing(&self) -> Showing {
+        let tab = self.tab();
+        (self.current, tab.folder.path().to_owned(), tab.find.is_some())
+    }
+
     /// The mount table. The kernel answers it at once, where a question to a disk could
     /// hang.
     fn mounts(&self) -> Vec<u8> {
@@ -205,13 +217,15 @@ impl Files {
         let plain = !event.ctrl && !event.shift;
         let one = self.settings.clicks == crate::settings::Clicks::One;
         let held_back = picked.then_some(how);
-        Some(Press { at, from: (event.x, event.y), held_back, opens: plain && one, beside: None })
+        let (from, opens, on) = ((event.x, event.y), plain && one, self.showing());
+        Some(Press { at, from, held_back, opens, beside: None, on })
     }
 
     /// A press on an entry of another column.
     pub fn may_carry_beside(&self, event: &MouseEvent, path: PathBuf, folder: bool) -> Press {
         let from = (event.x, event.y);
-        Press { at: 0, from, held_back: None, opens: false, beside: Some((path, folder)) }
+        let (beside, on) = (Some((path, folder)), self.showing());
+        Press { at: 0, from, held_back: None, opens: false, beside, on }
     }
 
     /// Takes into use the folder `path` lies in, with the cursor on it.
@@ -251,6 +265,10 @@ impl Files {
     ) -> bool {
         if (event.x, event.y) == press.from {
             return false;
+        }
+        // the press is used up
+        if press.on != self.showing() {
+            return true;
         }
         let paths = match &press.beside {
             Some((path, _)) => vec![path.clone()],
@@ -306,6 +324,9 @@ impl Files {
 
     /// The press ended where it began, so it was a click.
     pub fn clicked(&mut self, ui: &mut Ui<Self>, press: Press, at: Option<usize>) {
+        if press.on != self.showing() {
+            return;
+        }
         if let Some((path, _)) = &press.beside {
             self.go_beside(ui, path);
             return self.changed(ui);
