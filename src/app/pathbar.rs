@@ -244,6 +244,7 @@ impl Widget<Files> for PathBar {
             let spot = carry::Spot { into, opens: Some(self.side), marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
+        cx.app.coming(&mut cx.ui, drag, effect);
         if std::mem::replace(&mut self.hover, lit) != lit {
             cx.ui.repaint();
         }
@@ -252,6 +253,7 @@ impl Widget<Files> for PathBar {
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
         self.hover = None;
+        cx.app.gone(&mut cx.ui);
         cx.ui.repaint();
     }
 

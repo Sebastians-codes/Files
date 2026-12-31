@@ -436,6 +436,7 @@ impl Widget<Files> for Pane {
             *cx.app.spot.borrow_mut() = Some(carry::Spot { into, opens, marks: false });
         }
         cx.app.aside.set(false);
+        cx.app.coming(&mut cx.ui, drag, effect);
         self.comes_over(cx, over, whole);
         if std::mem::replace(&mut self.over_beside, beside) != beside {
             cx.ui.repaint();
@@ -444,6 +445,7 @@ impl Widget<Files> for Pane {
     }
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
+        cx.app.gone(&mut cx.ui);
         self.comes_over(cx, None, false);
         if self.over_beside.take().is_some() {
             cx.ui.repaint();

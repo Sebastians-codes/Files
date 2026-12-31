@@ -15,6 +15,13 @@ use crate::ops::{Op, in_drive_trash};
 use crate::read::State;
 use crate::settings::Drag as Rule;
 
+/// What a files window marks its drags with, before the disks their files lie on: another
+/// files window knows them by it, and moves them as it would its own.
+const MARK: &str = "files.";
+
+/// How often the bottom line looks whether a drag from another window is still here.
+const LOOK: Duration = Duration::from_millis(100);
+
 /// How long a drag rests on a folder before it is opened.
 const REST: Duration = Duration::from_millis(700);
 
@@ -32,6 +39,25 @@ pub struct Carried {
 }
 
 impl Carried {
+    /// The mark of the drag, see [`MARK`].
+    fn mark(&self) -> String {
+        let disk = |path: &PathBuf| {
+            disk_of(&self.mounts, path.parent().unwrap_or(path)).map(disk_name).unwrap_or_default()
+        };
+        let mut disks: Vec<String> = self.paths.iter().map(disk).collect();
+        disks.sort_unstable();
+        disks.dedup();
+        format!("{MARK}{}", disks.join("_"))
+    }
+
+    /// The mark a window on this machine gives a drag of `paths`.
+    #[cfg(test)]
+    pub fn mark_of(paths: &[PathBuf]) -> String {
+        let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+        let paths = paths.to_vec();
+        Self { paths, folders: false, all_folders: false, mounts, unpacked: None }.mark()
+    }
+
     /// The files another program can be given. An archive's entries are none until they
     /// are unpacked, so they stay in this window.
     fn leaving(&self) -> Option<Vec<PathBuf>> {
@@ -70,6 +96,11 @@ impl Carried {
     }
 }
 
+/// A device as a drag's mark can write it.
+fn disk_name(device: &[u8]) -> String {
+    String::from_utf8_lossy(device).replace(':', "-")
+}
+
 /// The device of what is mounted over `path`, by a `mountinfo` table.
 fn disk_of<'a>(mountinfo: &'a [u8], path: &Path) -> Option<&'a [u8]> {
     let mut held: Option<(usize, &[u8])> = None;
@@ -94,6 +125,14 @@ pub enum How {
     Copy,
     /// Where it was let go, a menu asks which of the two.
     Ask,
+}
+
+fn verb(how: How) -> &'static str {
+    match how {
+        How::Move => "Move",
+        How::Copy => "Copy",
+        How::Ask => "Move or copy",
+    }
 }
 
 /// Where a drop would go, as the widget under the pointer last said.
@@ -221,6 +260,7 @@ impl Files {
         };
         let (count, taken) = (carried.paths.len(), carried.paths.iter().cloned().collect());
         let files = carried.leaving();
+        let mark = carried.mark();
         let look = DragLook { coming: true, ..DragLook::default() };
         let said = label.clone();
         let data =
@@ -230,6 +270,7 @@ impl Files {
             // before the look: with it the drag is ready to leave the window
             if let Some(files) = files {
                 ui.drag_files(files);
+                ui.drag_mark(&mark);
             }
             self.dress_drag(ui, press.at, &said, taken);
             self.status(ui);
@@ -279,6 +320,91 @@ impl Files {
                 Rule::Copy => How::Copy,
             },
         })
+    }
+
+    /// What a drop of another window's files into `into` does: another program's are
+    /// copied, a files window's as its own would be.
+    pub(super) fn offered_how(&self, offer: &Offer, drag: &Drag, into: &Path) -> How {
+        let Some(disks) = offer.mark().and_then(|mark| mark.strip_prefix(MARK)) else {
+            return How::Copy;
+        };
+        match () {
+            () if super::inside::within(into) => How::Copy,
+            () if self.is_trash(into) => How::Move,
+            () if drag.ctrl() => How::Copy,
+            () if drag.shift() => How::Move,
+            () => match self.settings.drag {
+                Rule::Disk => {
+                    let mounts = std::fs::read("/proc/self/mountinfo").unwrap_or_default();
+                    let there = disk_of(&mounts, into).map(disk_name);
+                    match disks.split('_').all(|disk| there.as_deref() == Some(disk)) {
+                        true => How::Move,
+                        false => How::Copy,
+                    }
+                }
+                Rule::Ask => How::Ask,
+                Rule::Move => How::Move,
+                Rule::Copy => How::Copy,
+            },
+        }
+    }
+
+    /// The bottom line of another window's `drag` over a widget that answers `effect`: what
+    /// letting go would do, for as long as it is over a place that takes it.
+    pub fn coming(&mut self, ui: &mut Ui<Self>, drag: &Drag, effect: DropEffect) {
+        match self.would_say(drag).filter(|_| effect != DropEffect::None) {
+            Some(said) => self.say_coming(ui, said),
+            None => self.gone(ui),
+        }
+    }
+
+    /// The wait to look again is over.
+    pub fn coming_due(&mut self, ui: &mut Ui<Self>) {
+        let drag = ui.drag().filter(|drag| drag.target().is_some());
+        match drag.and_then(|drag| self.would_say(drag)) {
+            Some(said) => {
+                self.looking = None;
+                self.say_coming(ui, said);
+            }
+            None => self.gone(ui),
+        }
+    }
+
+    fn would_say(&self, drag: &Drag) -> Option<String> {
+        let offer = drag.offer().filter(|offer| offer.has_files() && !offer.is_pasted())?;
+        let spot = self.spot.borrow();
+        let into = &spot.as_ref()?.into;
+        if super::inside::within(into) {
+            return Some(super::inside::ONLY_LOOKED_INTO.to_owned());
+        }
+        let how = self.offered_how(offer, drag, into);
+        Some(format!("{} files to {}", verb(how), self.called(into)))
+    }
+
+    fn say_coming(&mut self, ui: &mut Ui<Self>, said: String) {
+        self.says = Some(said);
+        if self.looking.is_none() {
+            self.looking = Some(ui.after(LOOK, || Msg::Coming));
+        }
+        self.status(ui);
+    }
+
+    /// Another window's drag is over nothing here any more.
+    pub fn gone(&mut self, ui: &mut Ui<Self>) {
+        if let Some(timer) = self.looking.take() {
+            ui.cancel(timer);
+            self.says = self.taken_said();
+            self.status(ui);
+        }
+    }
+
+    /// The folder `into` as the bottom line names it.
+    fn called(&self, into: &Path) -> String {
+        match into.file_name() {
+            _ if self.is_trash(into) => "the Trash".to_owned(),
+            Some(name) => name.to_string_lossy().into_owned(),
+            None => "/".to_owned(),
+        }
     }
 
     pub(super) fn carried_effect(&self, carried: &Carried, drag: &Drag, into: &Path) -> DropEffect {
@@ -370,16 +496,8 @@ impl Files {
                         if carried.folders { "items" } else { "files" }
                     ),
                 };
-                let verb = match self.how(carried, drag, &spot.into) {
-                    Some(How::Copy) => "Copy",
-                    Some(How::Ask) => "Move or copy",
-                    _ => "Move",
-                };
-                let to = match spot.into.file_name() {
-                    _ if self.is_trash(&spot.into) => "the Trash".to_owned(),
-                    Some(name) => name.to_string_lossy().into_owned(),
-                    None => "/".to_owned(),
-                };
+                let verb = verb(self.how(carried, drag, &spot.into).unwrap_or(How::Move));
+                let to = self.called(&spot.into);
                 if spot.marks {
                     return format!("Add {what} to the sidebar");
                 }
@@ -439,7 +557,8 @@ impl Files {
             return Some(Msg::Put(carried.sources(&into), into, how, drag.at()));
         }
         let offer = drag.offer()?;
-        Some(Msg::Dropped(offer.paths(), into, offer.is_pasted()))
+        let how = self.offered_how(offer, drag, &into);
+        Some(Msg::Dropped(offer.paths(), into, how, drag.at(), offer.is_pasted()))
     }
 
     /// The wait on a folder is over.

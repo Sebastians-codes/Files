@@ -360,6 +360,7 @@ impl Widget<Files> for Sidebar {
             let spot = carry::Spot { into: into.clone(), opens: None, marks: false };
             *cx.app.spot.borrow_mut() = Some(spot);
         }
+        cx.app.coming(&mut cx.ui, drag, effect);
         let over = over.map(|over| over.0);
         // only a drag that is taken is sure to be heard leaving
         let offering = unmarked && effect != DropEffect::None;
@@ -372,6 +373,7 @@ impl Widget<Files> for Sidebar {
 
     fn drag_leave(&mut self, cx: &mut Cx<'_, Files, ()>, _drag: &Drag) {
         (self.over, self.line, self.offering) = (None, None, false);
+        cx.app.gone(&mut cx.ui);
         cx.ui.repaint();
     }
 
