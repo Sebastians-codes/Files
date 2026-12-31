@@ -1,5 +1,7 @@
 //! Where the pieces of a tree lie around the middle.
 
+use std::collections::BinaryHeap;
+
 /// The rings drawn around the middle.
 pub const LEVELS: u32 = 4;
 
@@ -49,6 +51,63 @@ impl Piece {
     pub fn get(&self, path: &[u32]) -> Option<&Piece> {
         path.iter().try_fold(self, |piece, &at| piece.below.get(at as usize))
     }
+}
+
+/// What a source is asked to cut out of the folder in the middle.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cut {
+    /// As deep as the rings go, and no smaller than they can show.
+    Rings,
+    /// The graph's: every file and folder down to `depth` levels, 0 for all there are. Past
+    /// `most` pieces no more folders are opened, which is enough to tell that there are too
+    /// many to be cut here.
+    Web { depth: u32, most: usize },
+}
+
+/// Grows `root` downwards, the largest folders first, for the graph, to `depth` levels (0: all)
+/// or a little over `most` pieces: the middle
+/// lists all of its own up to `middle`. `of` answers what lies in a folder, the largest
+/// `cap` of them by themselves, each folder with what it is asked for by, and the rest as one.
+pub(super) fn deepen<T: Copy + Ord>(
+    root: Piece,
+    first: T,
+    middle: usize,
+    (depth, most): (u32, usize),
+    mut of: impl FnMut(T, usize) -> (Vec<(Piece, Option<T>)>, Piece),
+) -> Piece {
+    // flat while it grows: each piece with where its pieces are
+    let mut pieces = vec![(root, Vec::new(), 0)];
+    let mut open = BinaryHeap::from([(pieces[0].0.size, first, 0)]);
+    while let Some((_, what, at)) = open.pop() {
+        if pieces.len() > most {
+            break;
+        }
+        let level = pieces[at].2 + 1;
+        let (mut below, mut rest) = of(what, if at == 0 { middle } else { usize::MAX });
+        below.sort_by(|a, b| b.0.size.cmp(&a.0.size).then_with(|| a.0.name.cmp(&b.0.name)));
+        if rest.smaller > 0 {
+            rest.name = format!("{} smaller", rest.smaller);
+            rest.key = u64::MAX;
+            below.push((rest, None));
+        }
+        for (piece, inside) in below {
+            let child = pieces.len();
+            if let Some(inside) = inside
+                && (depth == 0 || level < depth)
+            {
+                open.push((piece.size, inside, child));
+            }
+            pieces.push((piece, Vec::new(), level));
+            pieces[at].1.push(child);
+        }
+    }
+    // pieces lie after their folder, so from the back each is whole when it is taken
+    for at in (0..pieces.len()).rev() {
+        let below = std::mem::take(&mut pieces[at].1);
+        let below = below.into_iter().map(|n| std::mem::take(&mut pieces[n].0)).collect();
+        pieces[at].0.below = below;
+    }
+    pieces.swap_remove(0).0
 }
 
 /// The step no piece has: where the smaller ones lie together.

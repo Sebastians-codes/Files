@@ -27,7 +27,7 @@ struct Probe {
     option: &'static str,
     /// Settings without which it has nothing to do.
     beside: &'static str,
-    /// Values to try, where the option doesn't name them itself.
+    /// Values to try, where the option doesn't name them itself or not all of them show here.
     values: &'static [&'static str],
     /// What comes of it: something else for each value.
     look: fn(Room) -> String,
@@ -65,6 +65,9 @@ const PROBES: &[Probe] = &[
         ..probe("split-width", "view = details\nsplit = on\n", Room::folder)
     },
     probe("cursor-details", LIST, Room::folder),
+    // where no pictures are drawn, blocks stand for the rings
+    Probe { values: &["blocks", "graph"], ..probe("disk-look", "", Room::disk_use) },
+    Probe { values: &["1", "2"], ..probe("disk-levels", "disk-look = graph\n", Room::disk_use) },
     probe("thumbnails", LIST, Room::pictures),
     Probe { values: &["0", "1"], ..probe("thumbnail-limit", LIST, Room::pictures) },
     probe("folder-pictures", LIST, Room::pictures),
@@ -284,6 +287,21 @@ impl Room {
         format!("{pane:?}\n{rows}{}", self.ui.screen().row_text(self.ui.size().h - 1))
     }
 
+    /// The picture of what takes the room in it.
+    fn disk_use(mut self) -> String {
+        self.app.update(&mut self.ui, Msg::ShowUsage(self.home.clone()));
+        until(&mut self.ui, &mut self.app, |app| app.viewing.is_some());
+        // the graph's dots glide to their places
+        let limit = Instant::now() + Duration::from_secs(5);
+        let mut last = String::new();
+        while last != self.screen() {
+            assert!(Instant::now() < limit, "it never rests\n{last}");
+            last = self.screen();
+            super::super::tests::settle(&mut self.ui, &mut self.app);
+        }
+        last
+    }
+
     /// The files whose pictures the grid asks for, and which folders are to show theirs.
     fn pictures(mut self) -> String {
         let mut wanted = views::Wanted::default();
@@ -321,6 +339,7 @@ fn check(probe: &Probe) {
     let Probe { option, beside, values, look } = probe;
     let values: Vec<&str> = match (OPTIONS[position(option)].values)() {
         Values::Switch => vec!["on", "off"],
+        Values::Choice(_) if !values.is_empty() => values.to_vec(),
         Values::Choice(all) => all.into_iter().map(|(word, _)| word).collect(),
         Values::Number | Values::Text => values.to_vec(),
     };

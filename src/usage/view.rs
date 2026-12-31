@@ -3,8 +3,11 @@
 
 use std::collections::HashMap;
 use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc as Shared, Mutex, PoisonError};
+use std::time::Duration;
 use std::time::Instant;
 
+use qxtui::anim::Transition;
 use qxtui::core::canvas::Canvas;
 use qxtui::core::{App, Cx, Flags, Picture, View, Widget, WidgetId};
 use qxtui::render::{Anchor, TextStyle, width};
@@ -14,11 +17,19 @@ use qxtui::text::syntax::TokenKind;
 use qxtui::widgets::Strip;
 use qxtui::{Color, Point, Rect, Size};
 
-use super::arcs::{Arc, GATHERED, MORE, Piece, lay, under};
+use crate::read::{Category, Kind as Entry};
+
+use super::arcs::{Arc, Cut, GATHERED, MORE, Piece, lay, under};
 use super::glide::{Change, GROW, LIGHT, Painter, Way};
+use super::graph::{Graph, Inks, Shape};
 use super::middle::{self, around, fitted};
 use super::paint::{Dial, Slice};
 use super::treemap::squarify;
+
+mod rest;
+
+pub use rest::Rested;
+use rest::{By, Rest};
 
 /// What was done in the view, with pieces named by the keys on the way from the root.
 #[derive(Clone, Debug, PartialEq)]
@@ -29,14 +40,82 @@ pub enum UsageEvent {
     Opened(Vec<u64>),
     /// A right click on a piece, at this cell of the screen.
     Menu(Vec<u64>, Point),
+    /// A right click on the graph beside its dots, where only the levels are to be chosen.
+    Levels(Point),
+    /// Another look, or another number of levels: to be remembered.
+    Chosen,
+    /// A dot of the graph has been rested on for a moment, or no longer is.
+    Rested(Option<Box<Rested>>),
 }
 
 /// Where the view's pieces come from: the folder that the keys lead to from the root, with
 /// what is below it as deep as the rings go. None where it is no longer there.
-pub type Source = Box<dyn Fn(&[u64]) -> Option<Piece>>;
+pub type Source = Shared<dyn Fn(&[u64], Cut) -> Option<Piece> + Send + Sync>;
+
+/// With more dots than this the graph is cut and placed beside the window, which goes on.
+const BIG: usize = 30_000;
+/// The levels below the middle the graph shows at first.
+pub const DEPTH: u32 = 2;
+/// The most levels a key steps to before all of them.
+const DEEPEST: u32 = 9;
+/// The key of the look at whether that is done.
+const WAIT: u32 = 100;
+/// While the files are counted, how long a graph of a great many stays before the next.
+const AGAIN: Duration = Duration::from_secs(4);
+
+/// A graph being made: of which folder, and where it will be.
+struct Job {
+    way: Vec<u64>,
+    depth: u32,
+    done: Shared<Mutex<Option<(Piece, Graph)>>>,
+}
+
+/// How the folder in the middle is pictured.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Look {
+    #[default]
+    Rings,
+    Blocks,
+    Graph,
+}
+
+impl Look {
+    /// The looks there are a choice of: rings need pictures.
+    fn word(self) -> &'static str {
+        match self {
+            Self::Rings => "rings",
+            Self::Blocks => "blocks",
+            Self::Graph => "graph",
+        }
+    }
+
+    fn from_word(word: &str) -> Option<Self> {
+        [Self::Rings, Self::Blocks, Self::Graph].into_iter().find(|look| look.word() == word)
+    }
+
+    fn offered(pictures: bool) -> &'static [Look] {
+        if pictures {
+            &[Self::Rings, Self::Blocks, Self::Graph]
+        } else {
+            &[Self::Blocks, Self::Graph]
+        }
+    }
+}
 
 pub struct UsageView {
     source: Source,
+    /// The folder whose pieces are all in the middle, made beside the window, and to how
+    /// many levels.
+    full: Option<(Vec<u64>, u32)>,
+    /// The levels below the middle the graph shows, 0 for all there are.
+    depth: u32,
+    /// The graph of the folder in the middle has too many dots to be cut here.
+    big: bool,
+    job: Option<Job>,
+    /// There is news since the job's source was asked, and when that was.
+    stale: bool,
+    asked: Option<Instant>,
+    waiting: bool,
     /// The way from the root to the folder in the middle: each step's key and name.
     way: Vec<(u64, String)>,
     root: String,
@@ -57,8 +136,9 @@ pub struct UsageView {
     /// That menu or question: the mark goes once it has closed.
     held_for: Option<WidgetId>,
     places: Places,
-    /// Tiles also where rings could be drawn.
-    blocks: bool,
+    look: Look,
+    graph: Graph,
+    rest: Rest,
     /// Where the pointer is while on the choice between the two.
     over_switch: Option<(i32, i32)>,
     /// Whether pictures can be drawn, and so there is a choice.
@@ -128,17 +208,25 @@ struct Colours {
 
 impl UsageView {
     pub fn new(source: Source) -> Self {
-        let middle = source(&[]).unwrap_or_default();
+        let middle = source(&[], Cut::Rings).unwrap_or_default();
         let arcs = lay(&middle);
         let root = middle.name.clone();
         let (way, version, left, chosen, pointed, held) = Default::default();
         let held_for = None;
         let follow = false;
-        let (places, blocks, pictures, rings, wanted) = Default::default();
+        let (places, look, pictures, rings, wanted) = Default::default();
+        let graph = Graph::default();
         let (rows, unfolded, slots, told) = Default::default();
         let large = Default::default();
         Self {
             source,
+            full: None,
+            depth: DEPTH,
+            big: false,
+            job: None,
+            stale: false,
+            asked: None,
+            waiting: false,
             way,
             root,
             middle,
@@ -151,7 +239,9 @@ impl UsageView {
             held,
             held_for,
             places,
-            blocks,
+            look,
+            graph,
+            rest: Rest::default(),
             over_switch: None,
             pictures,
             rings,
@@ -186,10 +276,16 @@ impl UsageView {
         largest.truncate(HUES);
         // one that stays among the largest keeps its hue, even as they pass each other
         self.slots.retain(|key, _| largest.iter().any(|p| p.key == *key));
+        // its name says which hue is its own, whichever the count finds first
+        largest.sort_by(|a, b| a.name.cmp(&b.name));
         for piece in largest {
-            let free = (0..HUES).find(|n| !self.slots.values().any(|taken| taken == n));
-            if let Some(free) = free {
-                self.slots.entry(piece.key).or_insert(free);
+            if self.slots.contains_key(&piece.key) {
+                continue;
+            }
+            let own = own_hue(&piece.name);
+            let mut free = (0..HUES).map(|n| (own + n) % HUES);
+            if let Some(free) = free.find(|n| !self.slots.values().any(|taken| taken == n)) {
+                self.slots.insert(piece.key, free);
             }
         }
     }
@@ -212,7 +308,7 @@ impl UsageView {
         }
         let mut tree = tree;
         number(&mut tree);
-        Self::new(Box::new(move |keys| {
+        Self::new(std::sync::Arc::new(move |keys: &[u64], _: Cut| {
             let path: Vec<u32> = keys.iter().map(|&k| k as u32).collect();
             tree.get(&path).cloned()
         }))
@@ -227,9 +323,13 @@ impl UsageView {
         }
         self.told = Some(Instant::now());
         self.left = left;
+        self.stale = true;
+        if self.look == Look::Graph && self.big && self.is_full(&self.way()) {
+            return;
+        }
         loop {
             let keys = self.keys(&[]);
-            match (self.source)(&keys) {
+            match self.fetch(&keys) {
                 Some(mut middle) => {
                     // while they are counted, the pieces keep their places
                     if left > 0 {
@@ -267,6 +367,7 @@ impl UsageView {
     }
 
     fn show(&mut self, middle: Piece, chosen: Option<Vec<u32>>) {
+        self.full = None;
         self.arcs = lay(&middle);
         self.middle = middle;
         self.version += 1;
@@ -304,7 +405,9 @@ impl UsageView {
     ) {
         let keys: Vec<u64> = way.iter().map(|(key, _)| *key).collect();
         self.source = source;
-        let Some(middle) = (self.source)(&keys) else { return };
+        // what was started on the old one would come back with the old keys
+        self.job = None;
+        let Some(middle) = self.fetch(&keys) else { return };
         let across = |path: &Vec<u32>| {
             if path[..] == [MORE] {
                 return Some(path.clone());
@@ -367,7 +470,7 @@ impl UsageView {
                 return;
             }
         }
-        if let Some(middle) = (self.source)(&keys) {
+        if let Some(middle) = self.fetch(&keys) {
             self.way = way;
             self.start_over();
             self.show(middle, None);
@@ -396,7 +499,7 @@ impl UsageView {
             return Some(UsageEvent::Opened(self.keys(path)));
         }
         let keys = self.keys(path);
-        let middle = (self.source)(&keys)?;
+        let middle = self.fetch(&keys)?;
         let mut piece = &self.middle;
         for &n in path {
             piece = &piece.below[n as usize];
@@ -414,7 +517,7 @@ impl UsageView {
     fn leave(&mut self) -> Option<UsageEvent> {
         let from = self.way.pop()?.0;
         let keys = self.keys(&[]);
-        let Some(middle) = (self.source)(&keys) else {
+        let Some(middle) = self.fetch(&keys) else {
             self.refresh(self.left);
             return Some(UsageEvent::Entered(self.keys(&[])));
         };
@@ -490,9 +593,205 @@ impl UsageView {
             .collect()
     }
 
-    fn switch(&mut self) {
+    /// The folder `keys` lead to, cut as the look wants it.
+    fn fetch(&mut self, keys: &[u64]) -> Option<Piece> {
+        let rings = (self.source)(keys, Cut::Rings)?;
+        self.big = false;
+        if self.look != Look::Graph {
+            return Some(rings);
+        }
+        // all of a great many is for the job to fetch
+        if self.depth == 0 && rings.files > BIG as u64 {
+            self.big = true;
+            return Some(rings);
+        }
+        let web = (self.source)(keys, Cut::Web { depth: self.depth, most: BIG })?;
+        self.big = more_than(&web, BIG);
+        Some(if self.big { rings } else { web })
+    }
+
+    /// Whether the graph's dots are those of the folder in the middle.
+    fn placed(&self) -> bool {
+        !self.big || self.is_full(&self.way())
+    }
+
+    /// Whether the job's graph of the folder `way` leads to is the one that shows.
+    fn is_full(&self, way: &[u64]) -> bool {
+        self.full.as_ref().is_some_and(|(full, depth)| full == way && *depth == self.depth)
+    }
+
+    /// Takes the job's graph when it is done, and starts one where there is need. True while
+    /// there is something to wait for.
+    fn work(&mut self) -> bool {
+        if let Some(job) = self.job.take() {
+            let done = job.done.lock().unwrap_or_else(PoisonError::into_inner).take();
+            match done {
+                Some((middle, graph)) if job.way == self.way() && job.depth == self.depth => {
+                    self.install(middle, graph);
+                }
+                Some(_) => {}
+                None if Shared::strong_count(&job.done) > 1 => {
+                    self.job = Some(job);
+                    return true;
+                }
+                // the folder has gone
+                None => return false,
+            }
+        }
+        if !self.big {
+            return false;
+        }
+        let way = self.way();
+        let placed = self.is_full(&way);
+        let due = self.left == 0 || self.asked.is_none_or(|at| at.elapsed() > AGAIN);
+        if placed && !(self.stale && due) {
+            return self.stale;
+        }
+        // the chart's size is known once it was painted
+        let Some(mut graph) = self.graph.afresh() else { return true };
+        let done = Shared::new(Mutex::new(None));
+        let (source, slot, keys) = (Shared::clone(&self.source), Shared::clone(&done), way.clone());
+        let chart = self.places.chart;
+        let cells = (chart.w.max(0) * chart.h.max(0)) as usize;
+        let depth = self.depth;
+        std::thread::spawn(move || {
+            let Some(middle) = source(&keys, Cut::Web { depth, most: usize::MAX }) else { return };
+            graph.set_depth(depth);
+            graph.sync(&middle, &keys, 0, cells);
+            graph.settle();
+            *slot.lock().unwrap_or_else(PoisonError::into_inner) = Some((middle, graph));
+        });
+        self.job = Some(Job { way, depth, done });
+        (self.stale, self.asked) = (false, Some(Instant::now()));
+        true
+    }
+
+    /// Puts a job's graph and its pieces in place of what shows, what is chosen staying so.
+    fn install(&mut self, middle: Piece, mut graph: Graph) {
+        let way = self.way();
+        let chosen = self
+            .chosen
+            .as_ref()
+            .map(|path| if path[..] == [MORE] { None } else { Some(self.keys(path)) });
+        graph.take_look(&self.graph);
+        let chosen = match chosen {
+            Some(Some(keys)) => Some(find(&middle, &keys[way.len()..])),
+            Some(None) => Some(vec![MORE]),
+            None => None,
+        };
+        let follow = self.follow;
+        self.show(middle, chosen.filter(|path| !path.is_empty()));
+        self.follow = follow;
+        graph.of(self.version);
+        (self.graph, self.full) = (graph, Some((way, self.depth)));
+    }
+
+    /// The look that shows: rings give way to tiles where there are no pictures.
+    fn shown_look(&self) -> Look {
+        match self.look {
+            Look::Rings if !self.pictures => Look::Blocks,
+            look => look,
+        }
+    }
+
+    fn set_look(&mut self, look: Look) {
+        let was = self.look;
+        self.look = look;
         self.rings = None;
-        self.blocks = !self.blocks;
+        if (was == Look::Graph) == (look == Look::Graph) {
+            return;
+        }
+        let chosen = self.chosen.as_ref().map(|path| self.keys(path));
+        if let Some(middle) = self.fetch(&self.keys(&[])) {
+            let chosen = chosen.map(|keys| find(&middle, &keys[self.way.len()..]));
+            self.show(middle, chosen.filter(|path| !path.is_empty()));
+            self.follow = false;
+        }
+    }
+
+    /// The look's word and the levels of the graph, as they are remembered.
+    pub fn choice(&self) -> (&'static str, u32) {
+        (self.look.word(), self.depth)
+    }
+
+    /// Takes what was chosen before.
+    pub fn set_choice(&mut self, look: &str, depth: u32) {
+        self.set_depth(depth);
+        if let Some(look) = Look::from_word(look) {
+            self.set_look(look);
+        }
+    }
+
+    /// Shows `depth` levels below the middle in the graph, 0 for all there are.
+    pub fn set_depth(&mut self, depth: u32) {
+        if depth == self.depth {
+            return;
+        }
+        self.depth = depth;
+        if self.look != Look::Graph {
+            return;
+        }
+        let chosen = self.chosen.as_ref().map(|path| self.keys(path));
+        if let Some(middle) = self.fetch(&self.keys(&[])) {
+            let chosen = chosen.map(|keys| find(&middle, &keys[self.way.len()..]));
+            self.show(middle, chosen.filter(|path| !path.is_empty()));
+            self.follow = false;
+        }
+    }
+
+    /// The next of the looks there are.
+    fn switch(&mut self) {
+        let offered = Look::offered(self.pictures);
+        let at = offered.iter().position(|&l| l == self.shown_look()).unwrap_or(0);
+        self.set_look(offered[(at + 1) % offered.len()]);
+    }
+
+    /// Cuts the graph's dots anew where need be.
+    fn sync_graph(&mut self) {
+        if !self.placed() {
+            self.graph.clear();
+            return;
+        }
+        let way = self.way();
+        let chart = self.places.chart;
+        let cells = (chart.w.max(0) * chart.h.max(0)) as usize;
+        self.graph.set_depth(self.depth);
+        self.graph.sync(&self.middle, &way, self.version, cells);
+    }
+
+    /// Asks the graph for more of what a gathered dot stands for.
+    fn open_more(&mut self, opened: bool) {
+        if opened {
+            self.sync_graph();
+        }
+    }
+
+    /// The graph's colours: a piece takes the hue of the one of the middle's it lies in.
+    fn inks(&self, theme: &qxtui::core::theme::Theme) -> Inks {
+        let (hues, dull) = (palette(theme), theme.dim.to_rgb());
+        let ground = ground(theme.panel_bg);
+        let title = theme.title.to_rgb();
+        let of = self.graph.dots.iter().map(|dot| {
+            let top = dot.path.first().and_then(|&n| self.middle.below.get(n as usize));
+            let slot = top.and_then(|p| self.slots.get(&p.key)).copied();
+            let colour = match slot {
+                _ if dot.path.is_empty() => title,
+                _ if dot.shape == Shape::Rest => theme.text.to_rgb().mix(ground, 0.4),
+                Some(slot) => hue(&hues, slot, dull),
+                None => dull,
+            };
+            colour.mix(ground, 0.1 * dot.path.len().saturating_sub(1).min(3) as f32)
+        });
+        Inks {
+            panel: theme.panel_bg,
+            ground,
+            text: theme.text,
+            dim: theme.dim,
+            title: theme.title,
+            accent: theme.accent,
+            faint: theme.faint,
+            of: of.collect(),
+        }
     }
 
     /// Keeps the piece `keys` lead to from the root marked, as if the pointer stayed on it,
@@ -566,6 +865,10 @@ impl UsageView {
             names.push(below.name.clone());
             piece = below;
         }
+        // the whole disk's name is a stroke already
+        if let [first, _, ..] = names.as_mut_slice() {
+            first.truncate(first.trim_end_matches('/').len());
+        }
         names.join("/")
     }
 
@@ -620,6 +923,12 @@ impl UsageView {
             let name = format!("{} smaller", a.smaller);
             return Some(About { name, size: a.size, files: a.files, folders: 0, note: None });
         }
+        if self.look == Look::Graph && lit.last() == Some(&GATHERED) {
+            let dot = &self.graph.dots[self.graph.dot_of(lit)? as usize];
+            let name = format!("{} smaller", count_text(dot.smaller.into()));
+            let (size, files) = (dot.size, dot.files);
+            return Some(About { name, size, files, folders: 0, note: None });
+        }
         if lit == [MORE] {
             let (count, size, files) = self.folded();
             let name = format!("{count} more");
@@ -648,6 +957,10 @@ impl UsageView {
         if !chart.contains(at.x, at.y) {
             return None;
         }
+        // the graph's dots are found by their units
+        if self.look == Look::Graph {
+            return None;
+        }
         if let Some(rings) = &self.rings {
             let dial = rings.dial();
             let (x, y) = pixel.unwrap_or_else(|| {
@@ -673,12 +986,24 @@ impl UsageView {
     /// The picture whose name is under the pointer.
     fn on_switch<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> Option<usize> {
         let rect = cx.ui.rect();
-        let switch = switch_at(Size::new(rect.w, rect.h));
+        let switch = switch_at(Size::new(rect.w, rect.h), self.pictures);
         let (x, y) = (event.x - rect.x, event.y - rect.y);
-        if !self.pictures || y != switch.y {
+        if y != switch.y {
             return None;
         }
-        Strip::at(&PICTURES, x - switch.x)
+        Strip::at(names(self.pictures), x - switch.x)
+    }
+
+    /// The levels taken by a pointer on their choice, 0 for all.
+    fn on_levels<A: App>(&self, cx: &Cx<'_, A, UsageEvent>, event: &MouseEvent) -> Option<u32> {
+        let rect = cx.ui.rect();
+        if self.look != Look::Graph || event.y - rect.y != 1 {
+            return None;
+        }
+        let options = levels(self.depth);
+        let x = rect.w - Strip::width(&options) - 1;
+        let at = Strip::at(&options, event.x - rect.x - x)?;
+        Some(options[at].parse().unwrap_or(0))
     }
 
     fn pointer<'a, A: App>(
@@ -696,7 +1021,7 @@ impl UsageView {
         self.hit(Point::new(event.x - rect.x, event.y - rect.y), pixel)
     }
 
-    fn places(&self, size: Size, cell: Size, pictures: bool) -> Places {
+    fn places(&self, size: Size, cell: Size, pictures: bool, web: bool) -> Places {
         let body = Rect::new(2, 2, size.w - 4, size.h - 4);
         // an odd number of rows puts the rings' centre half way down a row, so that the
         // middle's lines, the large one two rows high, are whole rows
@@ -707,6 +1032,8 @@ impl UsageView {
         } else {
             body.w * 55 / 100
         };
+        // the graph has no shape of its own to keep
+        let (high, wide) = if web { (body.h, body.w * 62 / 100) } else { (high, wide) };
         let chart = if body.w >= 60 {
             Rect::new(body.x, body.y, wide, high)
         } else {
@@ -721,6 +1048,90 @@ impl UsageView {
             first = first.min(chosen).max((chosen + 1).saturating_sub(rows));
         }
         Places { chart, list, first, cell }
+    }
+}
+
+impl UsageView {
+    /// What the mouse does over the graph. False for what the rest of the view takes: the
+    /// list, the switch and a right click, once it knows what is pointed at.
+    fn graph_mouse<A: App>(&mut self, cx: &mut Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
+        let chart = self.places.chart;
+        let rect = cx.ui.rect();
+        let inside = chart.contains(event.x - rect.x, event.y - rect.y);
+        if !inside && !self.graph.is_pressed() {
+            return false;
+        }
+        let units = cx.ui.units_at(event);
+        let at = [units[0] - chart.x as f32 * 2.0, units[1] - chart.y as f32 * self.graph.row()];
+        let under = self.graph.at(at).map(|n| self.graph.dots[n as usize].path.clone());
+        match event.kind {
+            MouseKind::Motion if self.graph.drag(cx, at) => {}
+            MouseKind::Motion => {
+                self.rest.by = By::Pointer;
+                cx.ui.repaint();
+                if under != self.pointed || self.over_switch.take().is_some() {
+                    self.pointed = under;
+                    cx.ui.repaint();
+                }
+            }
+            MouseKind::WheelUp | MouseKind::WheelDown => {
+                let opened = self.graph.zoom(cx, event.kind == MouseKind::WheelUp, at);
+                self.open_more(opened);
+                cx.ui.repaint();
+            }
+            MouseKind::Press if event.button == 0 => self.graph.press(at),
+            MouseKind::Press if event.button == 2 => {
+                let one = |p: &Vec<u32>| self.middle.get(p).is_some_and(|x| x.smaller == 0);
+                let Some(path) = under.filter(|p| !p.is_empty() && one(p)) else {
+                    cx.ui.emit(UsageEvent::Levels(Point::new(event.x, event.y)));
+                    return true;
+                };
+                let keys = self.keys(&path);
+                cx.ui.emit(UsageEvent::Menu(keys, Point::new(event.x, event.y)));
+            }
+            MouseKind::Release => {
+                if let Some(dot) = self.graph.release().filter(|_| !event.is_lost_release()) {
+                    self.clicked_dot(cx, dot);
+                }
+                cx.ui.repaint();
+            }
+            _ => return false,
+        }
+        true
+    }
+
+    /// A click on a dot: into a folder or out of the middle one, a file is chosen, a gathered
+    /// one gives more of itself or else what holds it is gone into.
+    fn clicked_dot<A: App>(&mut self, cx: &mut Cx<'_, A, UsageEvent>, dot: u32) {
+        let of = &self.graph.dots[dot as usize];
+        let (mut path, shape) = (of.path.clone(), of.shape);
+        let done = match shape {
+            Shape::Folder if path.is_empty() => self.leave(),
+            Shape::Folder => self.enter(&path),
+            Shape::File => {
+                self.chosen = Some(path);
+                None
+            }
+            Shape::Rest => {
+                let opened = self.graph.open(dot);
+                self.open_more(opened);
+                path.pop();
+                match () {
+                    () if opened => None,
+                    () if !path.is_empty() => self.enter(&path),
+                    () => {
+                        if self.rows.last() == Some(&MORE) {
+                            self.unfold();
+                        }
+                        None
+                    }
+                }
+            }
+        };
+        if let Some(done) = done {
+            self.pointed = None;
+            cx.ui.emit(done);
+        }
     }
 }
 
@@ -791,13 +1202,58 @@ fn inner(piece: &Piece, tile: Rect) -> Vec<(usize, Rect)> {
     if inside.w >= 10 && inside.h >= 3 { tiles(piece, inside) } else { Vec::new() }
 }
 
-/// The choice of picture in the title row.
-const PICTURES: [&str; 2] = ["rings", "blocks"];
 /// The columns of a count such as "1 234", the least the middle's five lines are shown with.
 const COUNT: i32 = 5;
 
-fn switch_at(size: Size) -> Rect {
-    let wide = Strip::width(&PICTURES);
+/// One level more or fewer; past the deepest lies all of them.
+fn stepped(depth: u32, more: bool) -> u32 {
+    match (depth, more) {
+        (0, true) => 0,
+        (0, false) => 4,
+        (d, true) if d >= DEEPEST => 0,
+        (d, true) => d + 1,
+        (d, false) => (d - 1).max(1),
+    }
+}
+
+/// How a number of levels is written in their choice.
+fn level_name(depth: u32) -> String {
+    match depth {
+        0 => "all".to_owned(),
+        depth => depth.to_string(),
+    }
+}
+
+/// The numbers of levels to choose from, one past the one taken, and all.
+fn levels(depth: u32) -> Vec<String> {
+    let numbers = (depth + 1).clamp(4, DEEPEST);
+    let mut levels: Vec<String> = (1..=numbers).map(level_name).collect();
+    if depth > numbers {
+        levels.push(level_name(depth));
+    }
+    levels.push(level_name(0));
+    levels
+}
+
+/// Whether `piece` and what lies in it are more than `most`.
+fn more_than(piece: &Piece, most: usize) -> bool {
+    fn count(piece: &Piece, left: &mut usize) -> bool {
+        match left.checked_sub(piece.below.len()) {
+            Some(rest) => *left = rest,
+            None => return true,
+        }
+        piece.below.iter().any(|below| count(below, left))
+    }
+    count(piece, &mut { most })
+}
+
+/// The choice of picture in the title row.
+fn names(pictures: bool) -> &'static [&'static str] {
+    if pictures { &["rings", "blocks", "graph"] } else { &["blocks", "graph"] }
+}
+
+fn switch_at(size: Size, pictures: bool) -> Rect {
+    let wide = Strip::width(names(pictures));
     Rect::new(size.w - wide - 1, 0, wide, 1)
 }
 
@@ -840,6 +1296,12 @@ fn columns(text: &str) -> i32 {
     text.chars().map(width::of).sum()
 }
 
+/// The hue a name asks for: the same in every run.
+fn own_hue(name: &str) -> usize {
+    let mix = |hash: u64, byte| (hash ^ u64::from(byte)).wrapping_mul(0x0000_0100_0000_01b3);
+    (name.bytes().fold(0xcbf2_9ce4_8422_2325, mix) % HUES as u64) as usize
+}
+
 /// The colour of the middle's piece `n`: each of the largest its own, the rest all `other`.
 fn hue(hues: &[Color], n: usize, other: Color) -> Color {
     hues.get(n).copied().unwrap_or(other)
@@ -876,7 +1338,7 @@ pub(super) fn size_text(bytes: u64) -> String {
     format!("{size:.digits$} {}", ["B", "kB", "MB", "GB", "TB", "PB"][unit])
 }
 
-fn count_text(n: u64) -> String {
+pub(super) fn count_text(n: u64) -> String {
     let digits = n.to_string();
     let mut out = String::new();
     for (i, c) in digits.chars().enumerate() {
@@ -902,7 +1364,12 @@ impl<A: App> Widget<A> for UsageView {
     type Event = UsageEvent;
 
     fn flags(&self) -> Flags {
-        Flags { focusable: true, takes_right_button: true, ..Flags::default() }
+        Flags {
+            focusable: true,
+            takes_right_button: true,
+            captures_mouse: true,
+            ..Flags::default()
+        }
     }
 
     fn watch(&self, cx: &View<'_, A>) -> u64 {
@@ -920,10 +1387,22 @@ impl<A: App> Widget<A> for UsageView {
         }
         let rect = cx.ui.rect();
         self.pictures = full && cell.w > 0 && cell.h > 0;
-        let rings = self.pictures && !self.blocks;
-        self.places = self.places(Size::new(rect.w, rect.h), cell, rings);
+        let rings = self.shown_look() == Look::Rings;
+        let web = self.look == Look::Graph;
+        self.places = self.places(Size::new(rect.w, rect.h), cell, rings, web);
         self.follow = false;
         let chart = self.places.chart;
+        if web {
+            self.sync_graph();
+            if self.work() && !std::mem::replace(&mut self.waiting, true) {
+                let along =
+                    Transition { duration: Duration::from_millis(100), ..Transition::default() };
+                cx.ui.animate(WAIT, 0.0, 1.0, along);
+            }
+            let pointed = self.under().and_then(|path| self.graph.dot_of(&path));
+            self.graph.prepare(&mut cx.ui, pointed);
+        }
+        self.watch_rest(cx);
         if !rings || chart.w <= 0 || chart.h <= 0 {
             self.rings = None;
             return;
@@ -968,6 +1447,12 @@ impl<A: App> Widget<A> for UsageView {
     }
 
     fn paint(&mut self, _cx: &View<'_, A>, canvas: &mut Canvas<'_>) {
+        // braille takes another cut of the graph, which only a paint knows of
+        if self.look == Look::Graph {
+            self.graph.set_coarse(!canvas.has_shapes());
+            self.graph.measure(canvas, self.places.chart);
+            self.sync_graph();
+        }
         let theme = canvas.theme();
         let (text, dim, title, panel) = (theme.text, theme.dim, theme.title, theme.panel_bg);
         let dull = dim.to_rgb();
@@ -991,28 +1476,57 @@ impl<A: App> Widget<A> for UsageView {
         if self.left > 0 {
             sum = format!("counting, {} folders to go  ·  {sum}", count_text(self.left.into()));
         }
-        let mut right = 2;
-        if self.pictures {
-            let switch = switch_at(size);
+        let offered = Look::offered(self.pictures);
+        let switch = switch_at(size, self.pictures);
+        let strip = Strip {
+            options: names(self.pictures),
+            current: offered.iter().position(|&l| l == self.shown_look()).unwrap_or(0),
+            pointer: self.over_switch,
+            pressed: false,
+            focused: false,
+            disabled: false,
+            under: panel,
+        };
+        strip.paint(canvas, (switch.x, 0), |_, _| {});
+        if self.look == Look::Graph {
+            let options = levels(self.depth);
+            let wide = Strip::width(&options);
+            let x = size.w - wide - 1;
             let strip = Strip {
-                options: &PICTURES,
-                current: usize::from(self.blocks),
+                current: options.iter().position(|o| *o == level_name(self.depth)).unwrap_or(0),
+                options: &options,
                 pointer: self.over_switch,
                 pressed: false,
                 focused: false,
                 disabled: false,
                 under: panel,
             };
-            strip.paint(canvas, (switch.x, 0), |_, _| {});
-            right = size.w - switch.x + 2;
+            strip.paint(canvas, (x, 1), |_, _| {});
+            canvas.text_right(1, "levels", plain(dim), size.w - x + 1);
         }
+        let right = size.w - switch.x + 2;
         canvas.text_right(0, &sum, plain(dim), right);
 
         let under = self.under();
         let pointed_top = under.as_ref().and_then(|p| p.first()).copied();
         let lit = self.lit();
         let about = self.about(&lit);
+        let web = self.look == Look::Graph;
+        if web {
+            let inks = self.inks(canvas.theme());
+            let lit = self.graph.dot_of(&lit);
+            self.graph.paint(canvas, chart, &inks, lit);
+            if !self.placed() {
+                let word = match self.depth {
+                    0 => format!("placing {}…", files_text(self.middle.files)),
+                    _ => "placing…".to_owned(),
+                };
+                let x = chart.x + (chart.w - word.chars().count() as i32) / 2;
+                canvas.text(x, chart.y + chart.h / 2, &word, plain(dim));
+            }
+        }
         match &self.rings {
+            _ if web => {}
             Some(rings) if chart.w > 0 => {
                 let dial = rings.dial();
                 let cell = self.places.cell;
@@ -1125,13 +1639,14 @@ impl<A: App> Widget<A> for UsageView {
         }
 
         // name, bar, size, share
-        let tail = 9 + 7;
         // the largest has the whole bar; the shares are written beside it
         let largest = middle.below.iter().map(|p| p.size).max().unwrap_or(1).max(1) as f64;
         let shown = || self.rows.iter().skip(first).take(list.h.max(0) as usize);
         let piece = |n: u32| middle.below.get(n as usize);
-        // a name that would be cut takes the bar's room
+        // a name that would be cut takes the bar's room, and then the share's
         let longest = shown().filter_map(|&n| piece(n)).map(|p| columns(&p.name) + 1).max();
+        let shares = longest.unwrap_or(0) <= list.w - 3 - 16;
+        let tail = if shares { 9 + 7 } else { 9 };
         let bar_wide = (list.w - 3 - tail - longest.unwrap_or(0)).min(14);
         let bar_wide = if bar_wide < 4 { 0 } else { bar_wide };
         let name_wide = list.w - 2 - tail - bar_wide - 1;
@@ -1170,12 +1685,10 @@ impl<A: App> Widget<A> for UsageView {
             }
             x += bar_wide;
             canvas.text(x, y, &format!("{:>8}", size_text(size)), on(text, false));
-            canvas.text(
-                x + 9,
-                y,
-                &format!("{:>7}", share_text(size as f64 / total)),
-                on(dim, false),
-            );
+            if shares {
+                let share = format!("{:>7}", share_text(size as f64 / total));
+                canvas.text(x + 9, y, &share, on(dim, false));
+            }
         }
 
         if middle.below.is_empty() {
@@ -1188,9 +1701,18 @@ impl<A: App> Widget<A> for UsageView {
         }
         let mut used = 0;
         if let Some(a) = &about {
+            let mut name = a.name.clone();
+            if web && let Some(piece) = self.middle.get(&lit).filter(|p| p.smaller == 0) {
+                if piece.folder {
+                    name.push('/');
+                } else {
+                    let kind = Category::of(Entry::File, piece.name.as_ref()).word();
+                    name = format!("{name}  ·  {kind}");
+                }
+            }
             let mut line = format!(
                 "{}  ·  {}  ·  {}  ·  {}",
-                a.name,
+                name,
                 size_text(a.size),
                 share_text(a.size as f64 / total),
                 files_text(a.files),
@@ -1217,9 +1739,9 @@ impl<A: App> Widget<A> for UsageView {
             canvas.text_fit(list.x, under + 3, list.w, &self.path_text(&lit), plain(dim));
         }
         let keys = if self.pictures {
-            "Enter in · Backspace out · t rings or blocks"
+            "Enter in · Backspace out · t rings, blocks or graph"
         } else {
-            "Enter in · Backspace out"
+            "Enter in · Backspace out · t blocks or graph"
         };
         // the keys give way to what is said about a piece
         if used + columns(keys) <= size.w - 4 {
@@ -1228,6 +1750,8 @@ impl<A: App> Widget<A> for UsageView {
     }
 
     fn key(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: &KeyEvent) -> bool {
+        // whatever it is for, what the card was of is left
+        self.let_go(cx);
         // those are the app's
         if key.ctrl || key.alt {
             return false;
@@ -1262,9 +1786,23 @@ impl<A: App> Widget<A> for UsageView {
             // at the top the app has somewhere to go out to
             Key::Left | Key::Backspace if self.way.is_empty() => return false,
             Key::Left | Key::Backspace => self.leave(),
-            Key::Char if key.ch == 't' && self.pictures => {
+            Key::Char if key.ch == 't' => {
                 self.switch();
-                None
+                Some(UsageEvent::Chosen)
+            }
+            Key::Char if self.look == Look::Graph && matches!(key.ch, '[' | ']') => {
+                let depth = stepped(self.depth, key.ch == ']');
+                self.set_depth(depth);
+                Some(UsageEvent::Chosen)
+            }
+            Key::Char if self.look == Look::Graph && matches!(key.ch, '+' | '=' | '-') => {
+                let opened = self.graph.zoom_middle(cx, key.ch != '-');
+                self.open_more(opened);
+                return true;
+            }
+            Key::Char if self.look == Look::Graph && key.ch == '0' => {
+                self.graph.see_all(cx);
+                return true;
             }
             _ => return false,
         };
@@ -1272,15 +1810,23 @@ impl<A: App> Widget<A> for UsageView {
             cx.ui.emit(event);
         }
         (self.pointed, self.follow) = (None, true);
+        self.rest.by = By::Keys;
         true
     }
 
     fn mouse(&mut self, cx: &mut Cx<'_, A, UsageEvent>, event: &MouseEvent) -> bool {
+        if event.kind != MouseKind::Motion {
+            self.let_go(cx);
+        }
+        if self.look == Look::Graph && self.graph_mouse(cx, event) {
+            return true;
+        }
         let pointed = self.pointer(cx, event);
         match event.kind {
             MouseKind::Motion => {
                 let rect = cx.ui.rect();
-                let over = self.on_switch(cx, event).map(|_| (event.x - rect.x, event.y - rect.y));
+                let on = self.on_switch(cx, event).is_some() || self.on_levels(cx, event).is_some();
+                let over = on.then(|| (event.x - rect.x, event.y - rect.y));
                 if over != self.over_switch {
                     self.over_switch = over;
                     cx.ui.repaint();
@@ -1302,8 +1848,18 @@ impl<A: App> Widget<A> for UsageView {
                 cx.ui.repaint();
             }
             MouseKind::Press if event.button == 0 && self.on_switch(cx, event).is_some() => {
-                if self.on_switch(cx, event) != Some(usize::from(self.blocks)) {
-                    self.switch();
+                let offered = Look::offered(self.pictures);
+                let taken = self.on_switch(cx, event).and_then(|n| offered.get(n));
+                if let Some(&look) = taken.filter(|&&look| look != self.shown_look()) {
+                    self.set_look(look);
+                    cx.ui.emit(UsageEvent::Chosen);
+                    cx.ui.repaint();
+                }
+            }
+            MouseKind::Press if event.button == 0 && self.on_levels(cx, event).is_some() => {
+                if let Some(depth) = self.on_levels(cx, event).filter(|&d| d != self.depth) {
+                    self.set_depth(depth);
+                    cx.ui.emit(UsageEvent::Chosen);
                     cx.ui.repaint();
                 }
             }
@@ -1336,10 +1892,18 @@ impl<A: App> Widget<A> for UsageView {
             }
             MouseKind::Press if event.button == 2 => {
                 let piece = |p: &Vec<u32>| self.middle.get(p).is_some_and(|x| x.smaller == 0);
-                let Some(path) = pointed.filter(|p| !p.is_empty() && piece(p)) else {
+                let Some(path) = pointed.as_ref().filter(|p| !p.is_empty() && piece(p)) else {
+                    let rect = cx.ui.rect();
+                    let chart = self.places.chart;
+                    if self.look == Look::Graph
+                        && chart.contains(event.x - rect.x, event.y - rect.y)
+                    {
+                        cx.ui.emit(UsageEvent::Levels(Point::new(event.x, event.y)));
+                        return true;
+                    }
                     return false;
                 };
-                let keys = self.keys(&path);
+                let keys = self.keys(path);
                 cx.ui.emit(UsageEvent::Menu(keys, Point::new(event.x, event.y)));
             }
             _ => return false,
@@ -1347,7 +1911,28 @@ impl<A: App> Widget<A> for UsageView {
         true
     }
 
+    fn tick(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, _cycle: i64) {
+        if key == rest::DUE {
+            self.rest_due(cx);
+        }
+    }
+
+    fn animate(&mut self, cx: &mut Cx<'_, A, UsageEvent>, key: u32, value: f32) {
+        if key == WAIT {
+            if value >= 1.0 {
+                self.waiting = false;
+                cx.ui.repaint();
+            }
+            return;
+        }
+        self.graph.animate(key, value);
+    }
+
     fn pointer_left(&mut self, cx: &mut Cx<'_, A, UsageEvent>, _to: qxtui::core::WidgetId) {
+        if self.rest.by == By::Pointer {
+            self.rest.by = By::Nothing;
+            self.drop_rest(cx);
+        }
         if self.pointed.take().is_some() | self.over_switch.take().is_some() {
             cx.ui.repaint();
         }
@@ -1361,6 +1946,7 @@ mod tests {
     use super::*;
     use crate::testing::{Keeper, number, pictured};
     use qxtui::terminal::HeadlessTerminal;
+    use std::sync::atomic::Ordering;
 
     struct Nothing;
 
@@ -1492,7 +2078,7 @@ mod tests {
         let mut tree = tree;
         number(&mut tree, &mut 1);
         let held = tree.clone();
-        let source = Box::new(move |keys: &[u64]| {
+        let source = std::sync::Arc::new(move |keys: &[u64], _: Cut| {
             let mut piece = &held;
             for &key in keys {
                 piece = piece.below.iter().find(|p| p.key == key)?;
@@ -1529,20 +2115,53 @@ mod tests {
     }
 
     #[test]
+    fn a_graph_begun_on_the_old_source_is_not_taken_after_another_took_over() {
+        let tree = Piece::folder("r", vec![Piece::file("a", 5), Piece::file("b", 3)]);
+        let mut view = UsageView::of(tree.clone());
+        // done, but not yet taken
+        let done = Shared::new(Mutex::new(Some((tree.clone(), Graph::default()))));
+        view.job = Some(Job { way: Vec::new(), depth: view.depth, done });
+        view.take_over(keyed(tree).0, Vec::new(), 0, |_, _| true);
+        view.work();
+        assert_eq!(view.keys(&[0]), [1]);
+    }
+
+    #[test]
     fn a_folder_that_is_gone_gives_way_to_the_one_above_it() {
-        let there = std::rc::Rc::new(std::cell::Cell::new(true));
+        let there = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
         let source = there.clone();
-        let mut view = UsageView::new(Box::new(move |keys| {
+        let mut view = UsageView::new(std::sync::Arc::new(move |keys: &[u64], _: Cut| {
             let inner = Piece::folder("in", vec![Piece::file("a", 1)]);
             match keys.len() {
                 0 => Some(Piece::folder("r", vec![inner])),
-                _ => source.get().then_some(inner),
+                _ => source.load(Ordering::Relaxed).then_some(inner),
             }
         }));
         view.enter(&[0]);
-        there.set(false);
+        there.store(false, Ordering::Relaxed);
         view.refresh(0);
         assert_eq!((view.middle.name.as_str(), view.way.len()), ("r", 0));
+    }
+
+    #[test]
+    fn the_levels_go_up_to_all_and_back_and_the_one_taken_is_offered() {
+        let up = std::iter::successors(Some(1), |&d| Some(stepped(d, true)).filter(|&d| d != 0));
+        assert_eq!(up.collect::<Vec<_>>(), (1..=DEEPEST).collect::<Vec<_>>());
+        assert_eq!((stepped(DEEPEST, true), stepped(0, true)), (0, 0));
+        // back from everything lands on a number, and never below one level
+        assert_eq!((stepped(0, false), stepped(2, false), stepped(1, false)), (4, 1, 1));
+        assert_eq!(levels(2), ["1", "2", "3", "4", "all"]);
+        assert_eq!(levels(4), ["1", "2", "3", "4", "5", "all"]);
+        assert_eq!(levels(6), ["1", "2", "3", "4", "5", "6", "7", "all"]);
+        assert_eq!(levels(12).last_chunk(), Some(&["9".into(), "12".into(), "all".into()]));
+    }
+
+    #[test]
+    fn a_picture_is_more_than_so_many_dots_however_they_lie() {
+        let files = |n: u64| (0..n).map(|n| Piece::file("f", n)).collect();
+        let tree = Piece::folder("r", vec![Piece::folder("a", files(3)), Piece::file("b", 1)]);
+        assert!(!more_than(&tree, 5));
+        assert!(more_than(&tree, 4));
     }
 
     #[test]
@@ -1591,7 +2210,7 @@ mod tests {
 
     /// Ten pieces with a row and `tiny` smaller ones behind the fold.
     fn long(tiny: u32) -> UsageView {
-        UsageView::new(Box::new(move |_| {
+        UsageView::new(std::sync::Arc::new(move |_: &[u64], _: Cut| {
             let file = |key: u32, size| {
                 let piece = Piece::file(format!("f{key:03}"), size);
                 Piece { key: u64::from(key), ..piece }
@@ -1632,18 +2251,41 @@ mod tests {
     }
 
     #[test]
+    fn a_folder_has_its_hue_by_its_name_whatever_the_count_finds_first() {
+        let named = |name: &str, size| Piece { name: name.into(), size, ..Piece::default() };
+        let tree = |names: [&str; 4]| {
+            let below: Vec<Piece> =
+                names.iter().zip([40, 30, 20, 10]).map(|(n, size)| named(n, size)).collect();
+            UsageView::of(Piece { below, ..named("root", 100) })
+        };
+        let hues = |view: &UsageView| {
+            let below = view.middle.below.iter();
+            let mut hues: Vec<(String, usize)> =
+                below.map(|p| (p.name.clone(), view.slots[&p.key])).collect();
+            hues.sort();
+            hues
+        };
+        let one = hues(&tree(["Videos", "Music", "Pictures", "Downloads"]));
+        assert_eq!(one, hues(&tree(["Downloads", "Pictures", "Music", "Videos"])));
+        let mut slots: Vec<usize> = one.iter().map(|(_, slot)| *slot).collect();
+        slots.sort_unstable();
+        slots.dedup();
+        assert_eq!(slots.len(), 4, "no two share one");
+    }
+
+    #[test]
     fn pieces_keep_their_places_until_the_count_is_done() {
-        let second = std::rc::Rc::new(std::cell::Cell::new(10));
+        let second = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(10));
         let size = second.clone();
-        let mut view = UsageView::new(Box::new(move |_| {
+        let mut view = UsageView::new(std::sync::Arc::new(move |_: &[u64], _: Cut| {
             let file = |name: &str, key, size| Piece { key, ..Piece::file(name, size) };
-            let below = vec![file("a", 1, 20), file("b", 2, size.get())];
+            let below = vec![file("a", 1, 20), file("b", 2, size.load(Ordering::Relaxed))];
             Some(Piece::folder("r", below))
         }));
         let names =
             |view: &UsageView| view.middle.below.iter().map(|p| p.name.clone()).collect::<Vec<_>>();
         let hues = view.slots.clone();
-        second.set(90);
+        second.store(90, Ordering::Relaxed);
         view.refresh(1);
         assert_eq!((names(&view), &view.slots), (vec!["a".into(), "b".into()], &hues));
         view.refresh(0);

@@ -1,6 +1,7 @@
 //! The disk use view: on a made-up tree, or on the folder given, counted while it is shown.
 
 use std::io;
+use std::sync::Arc;
 
 use files::read::Count;
 use files::usage::{Piece, Scan, UsageView};
@@ -148,7 +149,7 @@ fn main() -> io::Result<()> {
                 sender.post(p.left);
             });
             let scan = Scan::new(count, false);
-            UsageView::new(Box::new(move |keys| scan.piece(keys)))
+            UsageView::new(Arc::new(move |keys, cut| scan.piece(keys, cut)))
         }
         None => UsageView::of(home()),
     };

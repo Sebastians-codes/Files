@@ -138,6 +138,11 @@ choice!(Drag {
     Move = "move" "Move",
     Copy = "copy" "Copy",
 });
+choice!(DiskLook {
+    Rings = "rings" "Rings",
+    Blocks = "blocks" "Blocks",
+    Graph = "graph" "Graph",
+});
 choice!(Keys {
     Files = "files" "files' own",
     Vi = "vi" "Like vi",
@@ -210,6 +215,10 @@ pub struct Settings {
     pub follow_links: bool,
     pub keys: Keys,
     pub folder_views: bool,
+    /// The picture of disk use last taken.
+    pub disk_look: DiskLook,
+    /// The levels below the folder that its graph shows. 0: all.
+    pub disk_levels: u32,
     /// Keys of one's own, by the command's name: `key.rename = f2`.
     pub bound: BTreeMap<String, String>,
 }
@@ -254,6 +263,8 @@ impl Default for Settings {
             follow_links: false,
             keys: Keys::default(),
             folder_views: true,
+            disk_look: DiskLook::default(),
+            disk_levels: crate::usage::DEPTH,
             bound: BTreeMap::new(),
         }
     }
@@ -356,6 +367,15 @@ pub const OPTIONS: &[Setting] = &[
         values: || Values::Number,
         get: |s| s.split_width.to_string(),
         set: |s, word| put(&mut s.split_width, word.parse().ok()),
+    },
+    setting!(choice "Views", "disk-look", "Disk use", disk_look: DiskLook),
+    Setting {
+        name: "disk-levels",
+        group: "Views",
+        title: "Disk use graph: levels shown (0: all)",
+        values: || Values::Number,
+        get: |s| s.disk_levels.to_string(),
+        set: |s, word| put(&mut s.disk_levels, word.parse().ok()),
     },
     setting!(switch "Views", "cursor-details", "Details of the file under the cursor", cursor_details),
     setting!(switch "Views", "thumbnails", "Thumbnails", thumbnails),

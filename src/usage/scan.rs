@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, PoisonError};
 
 use crate::read::{At, Count, Counted, FolderState};
 
-use super::arcs::{LEVELS, Piece};
+use super::arcs::{Cut, LEVELS, Piece, deepen};
 use super::saved::{self, NOTES, Node, Saved};
 
 /// The most rows the middle lists by themselves; a folder of more gathers the rest, so that
@@ -53,8 +53,8 @@ impl Scan {
         Self { count, known: Arc::default(), by_length }
     }
 
-    /// The folder `keys` lead to from the root, as deep as the rings go.
-    pub fn piece(&self, keys: &[u64]) -> Option<Piece> {
+    /// The folder `keys` lead to from the root, cut as `cut` wants it.
+    pub fn piece(&self, keys: &[u64], cut: Cut) -> Option<Piece> {
         let mut known = self.known.lock().unwrap_or_else(PoisonError::into_inner);
         let at = match keys.last() {
             None => Counted::ROOT,
@@ -68,7 +68,26 @@ impl Scan {
         }
         let total = if self.by_length { folder.size.bytes } else { folder.size.disk };
         // what is narrower than a ring piece can be is only summed, but for the list's rows
-        let mut piece = self.build(&look, at, LEVELS, total / 180, &mut known);
+        let mut piece = match cut {
+            Cut::Rings => self.build(&look, at, LEVELS, total / 180, &mut known),
+            Cut::Web { depth, most } => {
+                let root = self.build(&look, at, 0, 0, &mut known);
+                deepen(root, at, usize::MAX, (depth, most), |at, cap| {
+                    let (shown, rest) = self.held(&look, at, cap, None);
+                    let below = shown.into_iter().map(|(size, _, child)| match child {
+                        Child::Folder(below) => {
+                            let mut piece = self.build(&look, below, 0, 0, &mut known);
+                            piece.key = known.folder(below);
+                            (piece, Some(below))
+                        }
+                        Child::File(name, elsewhere) => {
+                            (file(&mut known, at, name, elsewhere, size), None)
+                        }
+                    });
+                    (below.collect(), rest)
+                })
+            }
+        };
         piece.key = keys.last().copied().unwrap_or(0);
         Some(piece)
     }
@@ -142,6 +161,49 @@ impl Scan {
         Some(self.count.look().path(*at).join(name))
     }
 
+    /// What lies in `at`: the largest `cap` of more than `least` bytes, and the rest as one.
+    fn held<'a>(
+        &self,
+        look: &'a Counted<'_>,
+        at: At,
+        cap: usize,
+        least: Option<u64>,
+    ) -> (Vec<(u64, u64, Child<'a>)>, Piece) {
+        let mut rest = Piece::default();
+        let mut gather = |size: u64, files: u64| {
+            rest.smaller += 1;
+            rest.size += size;
+            rest.files += files;
+        };
+        let small = |size: u64| least.is_some_and(|least| size <= least);
+        let mut shown = Vec::new();
+        for below in look.folders_in(at) {
+            let size = if self.by_length { below.size.bytes } else { below.size.disk };
+            if small(size) {
+                gather(size, below.size.files);
+                continue;
+            }
+            shown.push((size, below.size.files, Child::Folder(below.at)));
+        }
+        for file in look.files_in(at) {
+            let size = if self.by_length { file.bytes } else { file.disk };
+            // another of its names counted it
+            let size = if file.counted_elsewhere { 0 } else { size };
+            if small(size) {
+                gather(size, 1);
+                continue;
+            }
+            shown.push((size, 1, Child::File(file.name, file.counted_elsewhere)));
+        }
+        if shown.len() > cap {
+            shown.select_nth_unstable_by(cap, |a, b| b.0.cmp(&a.0));
+            for (size, files, _) in shown.drain(cap..) {
+                gather(size, files);
+            }
+        }
+        (shown, rest)
+    }
+
     fn build(
         &self,
         look: &Counted<'_>,
@@ -166,38 +228,8 @@ impl Scan {
             return piece;
         }
         // the folder in the middle lists its largest; further out only what a ring can show
-        let all = depth == LEVELS;
-        let mut rest = Piece::default();
-        let mut gather = |size: u64, files: u64| {
-            rest.smaller += 1;
-            rest.size += size;
-            rest.files += files;
-        };
-        let mut shown = Vec::new();
-        for below in look.folders_in(at) {
-            let size = if self.by_length { below.size.bytes } else { below.size.disk };
-            if !all && size <= least {
-                gather(size, below.size.files);
-                continue;
-            }
-            shown.push((size, below.size.files, Child::Folder(below.at)));
-        }
-        for file in look.files_in(at) {
-            let size = if self.by_length { file.bytes } else { file.disk };
-            // another of its names counted it
-            let size = if file.counted_elsewhere { 0 } else { size };
-            if !all && size <= least {
-                gather(size, 1);
-                continue;
-            }
-            shown.push((size, 1, Child::File(file.name, file.counted_elsewhere)));
-        }
-        if shown.len() > ROWS {
-            shown.select_nth_unstable_by(ROWS, |a, b| b.0.cmp(&a.0));
-            for (size, files, _) in shown.drain(ROWS..) {
-                gather(size, files);
-            }
-        }
+        let above = if depth == LEVELS { None } else { Some(least) };
+        let (shown, mut rest) = self.held(look, at, ROWS, above);
         for (size, _, child) in shown {
             piece.below.push(match child {
                 Child::Folder(below) => {
@@ -205,12 +237,7 @@ impl Scan {
                     child.key = known.folder(below);
                     child
                 }
-                Child::File(name, elsewhere) => {
-                    let mut child = Piece::file(name.to_string_lossy(), size);
-                    child.key = known.file(at, name.to_os_string());
-                    child.note = elsewhere.then_some("counted under another name");
-                    child
-                }
+                Child::File(name, elsewhere) => file(known, at, name, elsewhere, size),
             });
         }
         piece.below.sort_by(|a, b| b.size.cmp(&a.size).then_with(|| a.name.cmp(&b.name)));
@@ -221,6 +248,14 @@ impl Scan {
         }
         piece
     }
+}
+
+/// The piece of the file `name` in the folder `at`.
+fn file(known: &mut Known, at: At, name: &OsStr, elsewhere: bool, size: u64) -> Piece {
+    let mut piece = Piece::file(name.to_string_lossy(), size);
+    piece.key = known.file(at, name.to_os_string());
+    piece.note = elsewhere.then_some("counted under another name");
+    piece
 }
 
 /// Which of [`NOTES`] is said of a folder.
@@ -274,7 +309,7 @@ mod tests {
         fs::write(root.join("a/small"), b"x").unwrap();
         fs::hard_link(root.join("a/b/large"), root.join("again")).unwrap();
         let scan = counted(&root);
-        let top = scan.piece(&[]).unwrap();
+        let top = scan.piece(&[], Cut::Rings).unwrap();
         let taken: u64 = ["", "a", "a/b", "a/b/large", "a/small"]
             .map(|p| fs::metadata(root.join(p)).unwrap().blocks() * 512)
             .iter()
@@ -282,7 +317,7 @@ mod tests {
         assert_eq!(top.size, taken, "the file with two names once");
         assert_eq!(top.files, 3);
         let a = top.below.iter().find(|p| p.name == "a").unwrap();
-        let in_a = scan.piece(&[a.key]).unwrap();
+        let in_a = scan.piece(&[a.key], Cut::Rings).unwrap();
         assert_eq!((in_a.name.as_str(), in_a.size), ("a", a.size));
         assert_eq!(scan.path(&[a.key]).unwrap(), root.join("a"));
         let small = in_a.below.iter().find(|p| p.name == "small").unwrap();
@@ -300,12 +335,12 @@ mod tests {
             fs::write(root.join(format!("many/{n:04}")), b"x").unwrap();
         }
         let scan = counted(&root);
-        let top = scan.piece(&[]).unwrap();
+        let top = scan.piece(&[], Cut::Rings).unwrap();
         let step =
             |p: &Piece, name: &str| p.below.iter().find(|p| p.name == name).cloned().unwrap();
         let d = ["a", "b", "c", "d"].iter().fold(top.clone(), |p, name| step(&p, name));
         assert!(d.folder && d.below.is_empty(), "the outermost ring");
-        let many = scan.piece(&[step(&top, "many").key]).unwrap();
+        let many = scan.piece(&[step(&top, "many").key], Cut::Rings).unwrap();
         assert_eq!(many.below.len(), ROWS + 1);
         let rest = many.below.last().unwrap();
         assert_eq!((rest.smaller, rest.files, many.files), (5, 5, ROWS as u64 + 5));

@@ -344,6 +344,23 @@ impl Peeks {
     }
 }
 
+/// The pictures of the folder at `path`, for one who wants them once.
+pub(super) fn photos(
+    path: &Path,
+    wish: Wish,
+    thumbs: &Thumbs,
+    types: &Types,
+    cancel: &Cancel,
+) -> Vec<Image> {
+    let of = Of { path: path.to_owned(), time: 0, wish, change: 0 };
+    let made = |file: &Path, mime: &str, edge| match thumbs.get(file, mime, edge, cancel) {
+        Err(Failed::Cancelled) => Err(Unmade),
+        made => Ok(made.ok()),
+    };
+    let told: Told = Arc::new(|_| {});
+    look(&of, cancel, made, types, &told).map_or_else(|_| Vec::new(), |found| found.photos)
+}
+
 /// What the folder shows. No access, or a picture that can't be read, is nothing to show.
 /// `thumb` gets the small picture of a file, or ends it.
 fn look(
