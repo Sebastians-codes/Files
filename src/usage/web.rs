@@ -17,6 +17,10 @@ pub struct Node {
     pub radius: f32,
     /// How far from its middle the files around it keep, for its name.
     pub clear: f32,
+    /// The way it lies from the first, and half the angle that is its own, where it is told.
+    pub way: Option<(f32, f32)>,
+    /// A way from it that nothing is set nor led on, and half how wide that is.
+    pub shut: Option<(f32, f32)>,
 }
 
 /// The circle around a dot and all that lies in it, its middle straight on from the dot.
@@ -38,28 +42,46 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Vec<[f32; 2]> {
     let mut from = vec![[0.0f32; 2]; nodes.len()];
     for n in (0..nodes.len()).rev() {
         let own = nodes[n].radius;
+        // the first's told ones go their own way even with nothing in them
         if below[n].is_empty() {
             rounds[n] = Round { on: 0.0, radius: own };
             continue;
         }
         let (mut folders, leaves): (Vec<usize>, Vec<usize>) =
-            below[n].iter().partition(|&&c| !below[c].is_empty());
+            below[n].iter().partition(|&&c| !below[c].is_empty() || nodes[c].way.is_some());
         folders.sort_by(|&a, &b| rounds[b].radius.total_cmp(&rounds[a].radius));
         let ways = slices(&folders, &rounds, n == 0, aspect);
+        let ways: Vec<(f32, f32)> =
+            folders.iter().zip(ways).map(|(&f, way)| nodes[f].way.unwrap_or(way)).collect();
         // the lines that leave this circle of files, which they keep clear of
         let mut lines: Vec<f32> = ways.iter().map(|&(angle, _)| angle).collect();
         if n != 0 {
             lines.push(PI);
         }
         let keep = (own + gap * 1.5).max(nodes[n].clear);
-        let inner = circle(nodes, &leaves, keep, gap, &lines, &mut from);
+        let shut = nodes[n].shut;
+        let inner = circle(nodes, &leaves, keep, gap, (&lines, shut), &mut from);
         let mut all: Vec<([f32; 2], f32)> =
             leaves.iter().map(|&c| (from[c], nodes[c].radius)).collect();
         all.push(([0.0; 2], own));
+        // the told ways are not moved, so each goes out only as far as the others make it
+        let mut placed: Vec<([f32; 2], f32)> = Vec::new();
         for (&folder, &(angle, half)) in folders.iter().zip(&ways) {
             let Round { on, radius } = rounds[folder];
-            let far = (inner + radius + gap).max((radius + gap / 2.0) / half.sin());
             let (sin, cos) = angle.sin_cos();
+            let far = if nodes[folder].way.is_none() {
+                (inner + radius + gap).max((radius + gap / 2.0) / half.sin())
+            } else {
+                let mut far = inner + radius + gap;
+                while placed
+                    .iter()
+                    .any(|&other| meets(([far * cos, far * sin], radius), other, gap))
+                {
+                    far += (radius / 4.0).max(gap);
+                }
+                placed.push(([far * cos, far * sin], radius));
+                far
+            };
             from[folder] = [(far - on) * cos, (far - on) * sin];
             all.push(([far * cos, far * sin], radius));
         }
@@ -76,6 +98,20 @@ pub fn pack(nodes: &[Node], gap: f32, aspect: f32) -> Vec<[f32; 2]> {
     }
     stretch(&mut at, aspect);
     at
+}
+
+/// Whether two circles around branches come too near each other, or one of them the line from
+/// the middle of all to the other.
+fn meets(one: ([f32; 2], f32), other: ([f32; 2], f32), gap: f32) -> bool {
+    let apart = |a: [f32; 2], b: [f32; 2]| (a[0] - b[0]).hypot(a[1] - b[1]);
+    let off_line = |end: [f32; 2], at: [f32; 2]| {
+        let long = (end[0] * end[0] + end[1] * end[1]).max(f32::MIN_POSITIVE);
+        let t = ((at[0] * end[0] + at[1] * end[1]) / long).clamp(0.0, 1.0);
+        apart(at, [end[0] * t, end[1] * t])
+    };
+    apart(one.0, other.0) < one.1 + other.1 + gap
+        || off_line(one.0, other.0) < other.1 + gap / 2.0
+        || off_line(other.0, one.0) < one.1 + gap / 2.0
 }
 
 /// Spreads the places along the side the whole is short of. Nothing comes nearer for that, a dot
@@ -126,7 +162,7 @@ fn circle(
     leaves: &[usize],
     keep: f32,
     gap: f32,
-    lines: &[f32],
+    (lines, held): (&[f32], Option<(f32, f32)>),
     from: &mut [[f32; 2]],
 ) -> f32 {
     if leaves.is_empty() {
@@ -137,19 +173,25 @@ fn circle(
     loop {
         let wide = |r: f32| 2.0 * ((r + gap / 2.0) / far).min(1.0).asin();
         let all: f32 = leaves.iter().map(|&l| wide(nodes[l].radius)).sum();
-        // the ways left free between the lines, as stretches from the first line on
-        let start = lines.first().copied().unwrap_or(-FRAC_PI_2);
-        let mut shut: Vec<f32> = lines.iter().map(|l| (l - start).rem_euclid(TAU)).collect();
-        shut.sort_by(f32::total_cmp);
-        let half = wide(0.0) / 2.0 + gap / 2.0 / far;
-        let mut free: Vec<(f32, f32)> = shut
-            .iter()
-            .zip(shut.iter().skip(1).copied().chain([TAU]))
-            .map(|(&a, b)| (a + half, b - half))
-            .filter(|(a, b)| b > a)
+        // the ways left free between the lines, as stretches from the first shut one on
+        let line = wide(0.0) / 2.0 + gap / 2.0 / far;
+        let shut = lines.iter().map(|&l| (l, line)).chain(held);
+        let start = shut.clone().next().map_or(-FRAC_PI_2, |(at, half)| at - half);
+        let mut shut: Vec<(f32, f32)> = shut
+            .map(|(at, half)| {
+                let from = (at - half - start).rem_euclid(TAU);
+                (from, from + 2.0 * half)
+            })
             .collect();
-        if shut.is_empty() {
-            free.push((0.0, TAU));
+        shut.sort_by(|a, b| a.0.total_cmp(&b.0));
+        // what reaches round past the start shuts the start as well
+        let mut up_to = shut.iter().map(|s| s.1 - TAU).fold(0.0f32, f32::max);
+        let mut free = Vec::new();
+        for (from, to) in shut.into_iter().chain([(TAU, TAU)]) {
+            if from > up_to {
+                free.push((up_to, from));
+            }
+            up_to = up_to.max(to);
         }
         let room: f32 = free.iter().map(|(a, b)| b - a).sum();
         if all <= room {
@@ -191,7 +233,7 @@ mod tests {
     use super::*;
 
     fn node(parent: u16, radius: f32) -> Node {
-        Node { parent, radius, clear: 0.0 }
+        Node { parent, radius, clear: 0.0, way: None, shut: None }
     }
 
     #[test]
@@ -207,8 +249,15 @@ mod tests {
         for folder in deep..deep + 5 {
             nodes.extend((0..9).map(|_| node(folder, 0.7)));
         }
-        for aspect in [0.5, 1.0, 2.0] {
-            let at = pack(&nodes, 1.0, aspect);
+        // with the ways of the first's folders told as well
+        let mut told = nodes.clone();
+        for (n, node) in (0..6).zip(&mut told[1..]) {
+            node.way = Some((n as f32 * TAU / 6.0, TAU / 12.0));
+        }
+        for (nodes, aspect) in
+            [&nodes, &told].into_iter().flat_map(|n| [0.5, 1.0, 2.0].map(|a| (n, a)))
+        {
+            let at = pack(nodes, 1.0, aspect);
             assert_eq!(at[0], [0.0; 2]);
             for (a, one) in nodes.iter().enumerate() {
                 for (b, other) in nodes.iter().enumerate().skip(a + 1) {

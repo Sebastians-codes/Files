@@ -3,6 +3,7 @@
 //! three dots. A line leads from each folder to what it holds.
 
 use std::collections::{BinaryHeap, HashMap};
+use std::f32::consts::{FRAC_PI_2, PI, TAU};
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::time::Duration;
 
@@ -62,6 +63,8 @@ const COARSE: Grain = Grain {
 };
 /// How many of the largest are named in braille, where zooming in shows little more.
 const NAMED: usize = 8;
+/// The most folders of the middle drawn by themselves, in either grain, so that both look alike.
+const TOP: usize = 10;
 /// All of it is never shown nearer than this, however little there is.
 const NEAREST_WHOLE: f32 = 2.5;
 const MOST_ZOOM: f32 = 12.0;
@@ -137,7 +140,7 @@ fn cut(
         let more = opened.get(&id).copied().unwrap_or(0).min(8);
         let cap = if at == 0 { grain.of_middle } else { grain.of_folder } << (2 * more);
         most += (cap - cap.min(grain.of_folder)) * usize::from(more > 0);
-        let mut own: Vec<(u32, &Piece)> =
+        let own: Vec<(u32, &Piece)> =
             (0..).zip(&piece.below).filter(|(_, p)| p.smaller == 0).collect();
         let mut rest = Piece::default();
         for gathered in piece.below.iter().filter(|p| p.smaller > 0) {
@@ -145,16 +148,25 @@ fn cut(
             rest.files += gathered.files;
             rest.smaller += gathered.smaller;
         }
-        // one left over alone is drawn as itself, not as "1 smaller"
-        if own.len() > cap + usize::from(rest.smaller == 0) {
-            own.select_nth_unstable_by(cap, |a, b| b.1.size.cmp(&a.1.size));
-            for (_, p) in own.drain(cap..) {
-                rest.size += p.size;
-                rest.files += p.files;
-                rest.smaller += 1;
+        // the middle's folders are counted by themselves, whatever the grain shows of files
+        let (mut folders, mut files) = match at {
+            0 => own.into_iter().partition(|(_, p)| p.folder),
+            _ => (Vec::new(), own),
+        };
+        for (kind, cap) in [(&mut folders, TOP << (2 * more)), (&mut files, cap)] {
+            // one left over alone is drawn as itself, not as "1 smaller"
+            if kind.len() > cap + usize::from(rest.smaller == 0) {
+                kind.select_nth_unstable_by(cap, |a, b| b.1.size.cmp(&a.1.size));
+                for (_, p) in kind.drain(cap..) {
+                    rest.size += p.size;
+                    rest.files += p.files;
+                    rest.smaller += 1;
+                }
             }
-            own.sort_by_key(|&(n, _)| n);
         }
+        let mut own = folders;
+        own.append(&mut files);
+        own.sort_by_key(|&(n, _)| n);
         for (n, below) in own {
             let Ok(number) = u16::try_from(dots.len()) else { return dots };
             let mut path = path.clone();
@@ -174,6 +186,26 @@ fn cut(
         }
     }
     dots
+}
+
+/// The way out of the middle that each of its folders has, and half the angle that is its own.
+/// It goes by their names and sizes alone, so no other dot moves them.
+fn ways(dots: &[Dot]) -> Vec<Option<(f32, f32)>> {
+    let top = |d: &Dot| d.path.len() == 1 && d.shape == Shape::Folder;
+    let mut folders: Vec<usize> = (0..dots.len()).filter(|&n| top(&dots[n])).collect();
+    folders.sort_by(|&a, &b| dots[a].name.cmp(&dots[b].name));
+    let large = folders.iter().map(|&n| dots[n].size).max().unwrap_or(0).max(1);
+    // nearly even, a large one a little wider
+    let weight = |n: usize| 1.0 + (dots[n].size as f32 / large as f32).sqrt();
+    let sum: f32 = folders.iter().map(|&n| weight(n)).sum();
+    let mut ways = vec![None; dots.len()];
+    let mut angle = PI;
+    for n in folders {
+        let wide = TAU * weight(n) / sum;
+        ways[n] = Some((angle + wide / 2.0, (wide / 2.0).min(FRAC_PI_2)));
+        angle += wide;
+    }
+    ways
 }
 
 /// A folder waiting to be cut open, ordered by whether it was asked for and by its size.
@@ -281,6 +313,8 @@ pub(super) struct Graph {
     /// The chart's size in units, and how high a row is.
     room: [f32; 2],
     row: f32,
+    /// How wide a column is, in units.
+    column: f32,
     /// The camera moved by the user; until then all of it is to be seen.
     moved: bool,
     /// The count of the middle the dots were cut from.
@@ -357,44 +391,57 @@ impl Graph {
     }
 
     /// The places the dots belong at in a chart of this size, and the camera that shows them
-    /// all. What the smallest take up on the screen depends on how near that is, and the other
-    /// way round, so it is found by trying again.
+    /// all. Dots are sized for the screen, but the room names take does not shrink with them,
+    /// so how small the dots must be for all to fit is found by trying.
     fn places(&self) -> (Vec<[f32; 2]>, Vec<f32>, Camera) {
         let grain = self.grain();
         let [w, h] = self.room.map(|side| (side - 6.0).max(1.0));
-        let mut zoom = 1.0f32;
+        let mut scale = 1.0f32;
         let mut found = (Vec::new(), Vec::new(), [0.0; 2], 1.0);
-        for _ in 0..7 {
+        let ways = ways(&self.dots);
+        let pad = |shape| if shape == Shape::Folder { grain.gap * 0.8 } else { 0.0 };
+        for _ in 0..10 {
             let nodes: Vec<Node> = self
                 .dots
                 .iter()
                 .zip(&self.bodies)
-                .map(|(dot, body)| {
-                    let least = grain.least[dot.shape as usize] / zoom;
-                    let radius = (body.share * grain.radius / zoom).max(least);
-                    // a name under a folder takes a row, half of its columns to each side
+                .zip(&ways)
+                .map(|((dot, body), &way)| {
+                    let least = grain.least[dot.shape as usize] * scale.max(0.6);
+                    let radius = (body.share * grain.radius * scale).max(least);
+                    // a name under a folder takes a row, half of its columns to each side, and
+                    // no line may cross there
                     let named = dot.path.len() <= 1 && dot.shape == Shape::Folder;
-                    let clear = if named {
-                        let columns = width::of_text(&dot.name) as f32;
-                        (columns + 1.0).hypot(radius * zoom + 1.6 * self.row) / zoom
-                    } else {
-                        0.0
-                    };
-                    Node { parent: dot.parent, radius, clear }
+                    let (mut clear, mut shut) = (0.0, None);
+                    if named {
+                        let half = (width::of_text(&dot.name) + 1) as f32 / 2.0 * self.column;
+                        clear = half.hypot(radius + 1.6 * self.row);
+                        // the line to its folder comes from behind, whatever way it lies
+                        let way = way.map_or(0.0, |(angle, _)| angle);
+                        shut = Some((
+                            FRAC_PI_2 - way,
+                            (half + self.row / 2.0).atan2(radius + self.row / 2.0),
+                        ));
+                    }
+                    let radius = radius + pad(dot.shape);
+                    Node { parent: dot.parent, radius, clear, way, shut }
                 })
                 .collect();
-            let at = pack(&nodes, grain.gap / zoom, w / h);
+            let at = pack(&nodes, grain.gap * scale, w / h);
+            let drawn: Vec<f32> =
+                self.dots.iter().zip(&nodes).map(|(d, n)| n.radius - pad(d.shape)).collect();
             let reach = |axis: usize, sign: f32| {
-                let all = at.iter().zip(&nodes).map(|(at, n)| sign * at[axis] + n.radius);
+                let all = at.iter().zip(&drawn).map(|(at, r)| sign * at[axis] + r);
                 all.fold(0.1, f32::max)
             };
             let [left, right, top, bottom] =
                 [reach(0, -1.0), reach(0, 1.0), reach(1, -1.0), reach(1, 1.0)];
-            let fits = (w / (left + right)).min(h / (top + bottom)).min(NEAREST_WHOLE);
+            let fits = (w / (left + right)).min(h / (top + bottom));
             // never nearer than fits, so that nothing of it is cut off
-            let radii = nodes.iter().map(|n| n.radius).collect();
-            found = (at, radii, [(right - left) / 2.0, (bottom - top) / 2.0], fits);
-            zoom = (zoom * fits).sqrt();
+            let radii = drawn;
+            let middle = [(right - left) / 2.0, (bottom - top) / 2.0];
+            found = (at, radii, middle, fits.min(1.0));
+            scale = (scale * fits.sqrt()).clamp(0.3, NEAREST_WHOLE);
         }
         let (at, radii, middle, zoom) = found;
         (at, radii, Camera::with(middle, self.room.map(|side| side / 2.0), zoom))
@@ -576,7 +623,7 @@ impl Graph {
         }
         let units = canvas.units();
         let room = units.of(area.w, area.h);
-        self.row = units.row;
+        (self.row, self.column) = (units.row, units.of(1, 0)[0]);
         if room != self.room {
             if let Some(camera) = &mut self.camera {
                 camera.x += (room[0] - self.room[0]) / 2.0;
@@ -645,7 +692,8 @@ impl Graph {
         for n in 0..count {
             let ([x, y], radius) = place(n);
             let first = units.cell([x - radius, y - radius]);
-            let last = units.cell([x + radius, y + radius]);
+            // the top of a cell has no ink, so a dot may reach a little into it
+            let last = units.cell([x + radius, (y + radius - 0.6).max(y)]);
             for row in first.y..=last.y {
                 taken.fill(first.x, row, last.x - first.x + 1, DOT);
             }
@@ -682,16 +730,18 @@ impl Graph {
             } else if self.near.is_some_and(|near| self.dots[usize::from(n)].parent == near) {
                 shown = shown.max(self.fade);
             }
+            // at rest a name can be read or is left out
+            if shown < 0.5 {
+                continue;
+            }
+            shown = shown.max(0.85);
             if !must && !self.stays(n) {
                 shown *= 1.0 - 0.6 * self.fade;
             }
-            if shown < 0.1 {
-                continue;
-            }
             let name = &self.dots[usize::from(n)].name;
             let columns = width::of_text(name);
-            let start = (x / 2.0 - columns as f32 / 2.0).round() as i32;
-            // the top of a cell has no ink, so a dot may reach a little into it
+            let middle = units.cell([x, y]).x;
+            let start = middle - columns / 2;
             let under = units.cell([x, y + radius - 0.6]).y + 1;
             let over = units.cell([x, y - radius]).y - 1;
             // on the side the line to its folder leaves free
@@ -701,7 +751,6 @@ impl Graph {
             let level = units.cell([x, y]).y;
             let right = units.cell([x + radius, y]).x + 1;
             let left = units.cell([x - radius, y]).x - columns;
-            let middle = units.cell([x, y]).x;
             let tries = [
                 (start, row),
                 (start, other),
@@ -711,6 +760,15 @@ impl Graph {
                 (middle - columns + 1, row),
                 (middle, other),
                 (middle - columns + 1, other),
+                // beside a line that comes in or leaves straight, or cornerwise
+                (middle + 1, row),
+                (middle - columns, row),
+                (middle + 1, other),
+                (middle - columns, other),
+                (right - 1, row),
+                (left + 1, row),
+                (right - 1, other),
+                (left + 1, other),
             ];
             let mut free = |over| {
                 let mut tries = tries.into_iter();
@@ -1040,5 +1098,39 @@ mod tests {
         let entered = cut(&inner, &[7], &HashMap::new(), (&FINE, FINE.most));
         let ids = |dots: &[Dot]| dots.iter().map(|d| d.id).collect::<Vec<_>>();
         assert_eq!(ids(&outer)[1..], ids(&entered));
+    }
+
+    #[test]
+    fn the_top_folders_lie_the_same_way_in_either_grain() {
+        let names = ["b", "c", "d", "e", "f", "g"];
+        let mut middle = folder("home", 0);
+        for (n, name) in (1..).zip(names) {
+            let mut top = folder(name, 4 * n);
+            // one of them a tree of its own, which draws many more dots in the fine grain
+            if n == 3 {
+                top.below.extend((0..6).map(|i| folder(&format!("deep{i}"), 30)));
+            }
+            top.size = u64::from(n) * 1000;
+            middle.size += top.size;
+            middle.below.push(top);
+        }
+        let ways = [false, true].map(|coarse| {
+            let mut graph = Graph::default();
+            graph.set_coarse(coarse);
+            graph.room = [800.0, 500.0];
+            (graph.row, graph.column) = (16.0, 8.0);
+            graph.sync(&middle, &[], 1, 4000);
+            let (at, _, _) = graph.places();
+            let angle = |name: &str| {
+                let n = graph.dots.iter().position(|d| d.name == format!("{name}/")).unwrap();
+                (at[n][1] - at[0][1]).atan2(at[n][0] - at[0][0])
+            };
+            (graph.dots.len(), names.map(angle))
+        });
+        assert!(ways[0].0 > ways[1].0 + 10, "the fine grain draws more: {ways:?}");
+        for (name, (fine, coarse)) in names.iter().zip(ways[0].1.iter().zip(ways[1].1)) {
+            let off = (fine - coarse).rem_euclid(TAU);
+            assert!(off.min(TAU - off) < 0.25, "{name}: {fine} {coarse}");
+        }
     }
 }
