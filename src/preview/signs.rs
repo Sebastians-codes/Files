@@ -29,6 +29,8 @@ pub enum Sign {
     /// What is there to be heard, and what is there to be read.
     Note,
     Page,
+    /// The list of chapters.
+    List,
 }
 
 type Kept = Vec<(Sign, u16, &'static Mask)>;
@@ -77,6 +79,10 @@ fn away(sign: Sign, at: At, pixel: f32) -> f32 {
         }
         Sign::Back => ten(at, pen).min(round([at[0], at[1] - 0.1], pen)),
         Sign::On => ten(at, pen).min(round([-at[0], at[1] - 0.1], pen)),
+        Sign::List => {
+            let row = |y: f32| boxed([at[0], at[1] - y], [0.68, pen], pen);
+            row(-0.48).min(row(0.0)).min(row(0.48))
+        }
         Sign::Turn => round([-at[0], at[1] - 0.1], pen),
         Sign::Before | Sign::After => {
             let x = if sign == Sign::Before { at[0] } else { -at[0] };

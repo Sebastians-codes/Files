@@ -279,3 +279,61 @@ fn a_picture_that_takes_long_does_not_hold_the_window() {
     rig.ui.frame(&mut Window, &mut Vec::new());
     assert!(rig.viewer().whole);
 }
+
+#[test]
+fn the_small_pictures_go_along_while_nobody_sees_them() {
+    let mut rig = Rig::new("viewer-along", "a.png", "image/png", "color=red:s=200x120:d=0.04");
+    rig.wait_for("the picture", |rig| rig.stage().is_some_and(|stage| stage.loupe.is_some()));
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('f'));
+    rig.wait_for("all of the window", |rig| rig.viewer().whole);
+    let (seen, _) = rig.viewer().strip.stands();
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of(Key::Right));
+    // the picture is there before the cells that show it, and one the terminal takes at once
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    let (new, at) = rig.viewer().strip.stands();
+    assert_eq!((rig.viewer().at, at), (1, Some(1.0)));
+    assert!(seen.is_some() && new != seen);
+}
+
+/// Whether what is written on the bar is on the screen, and whether its body is.
+fn bar(rig: &Rig) -> (bool, bool) {
+    let stage = rig.stage().unwrap();
+    let is_written = (0..rig.ui.size().h).any(|y| rig.ui.screen().row_text(y).contains('%'));
+    (is_written, stage.loupe.as_ref().is_some_and(|loupe| loupe.has_bar()))
+}
+
+#[test]
+fn what_is_written_on_a_bar_never_comes_before_its_body() {
+    let mut rig = Rig::new("viewer-bar", "a.png", "image/png", "color=red:s=2000x1200:d=0.04");
+    rig.ui.set_clock(Clock::Virtual(Duration::ZERO));
+    rig.wait_for("the bar", |rig| rig.stage().is_some() && bar(rig) == (true, true));
+    let fade = |rig: &mut Rig| {
+        let begun = Instant::now();
+        while bar(rig) != (false, false) || rig.viewer().light > 0.0 {
+            assert!(begun.elapsed() < Duration::from_secs(20), "it stays");
+            rig.ui.clock_mut().advance(Duration::from_millis(100));
+            rig.ui.frame(&mut Window, &mut Vec::new());
+            thread::sleep(Duration::from_millis(1));
+        }
+    };
+    for key in ['r', 'f'] {
+        fade(&mut rig);
+        rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char(key));
+        rig.wait_for("the bar again", |rig| {
+            let (is_written, has_body) = bar(rig);
+            assert!(has_body || !is_written && rig.viewer().light == 0.0, "{key}");
+            is_written && rig.viewer().light == 1.0
+        });
+    }
+    assert!(rig.viewer().whole);
+
+    // a frame that never comes doesn't keep them away
+    fade(&mut rig);
+    rig.stage().unwrap().loupes().for_each(|loupe| loupe.stop());
+    rig.ui.dispatch_key(&mut Window, &KeyEvent::of_char('r'));
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    assert!(!bar(&rig).0);
+    rig.ui.clock_mut().advance(HOLDS);
+    rig.ui.frame(&mut Window, &mut Vec::new());
+    assert!(bar(&rig).0);
+}

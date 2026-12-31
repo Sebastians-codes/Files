@@ -191,6 +191,18 @@ impl Plan {
     }
 }
 
+/// A rounded ground in cells, for what has no picture to be painted into. Its end columns stay
+/// open where the terminal draws it round; elsewhere they are filled with the rest.
+pub fn pill(canvas: &mut Canvas<'_>, area: Rect, fill: Color, ground: Color, masks: Option<Size>) {
+    if masks.is_none() {
+        canvas.fill_rect(area, fill);
+        return;
+    }
+    let base = Shape { kind: ShapeKind::Box, area, radius: u8::MAX, fill, ..Shape::default() };
+    canvas.shape(Shape { stands: Some(ground), ..base });
+    canvas.fill_rect(Rect { x: area.x + 1, w: (area.w - 2).max(0), ..area }, fill);
+}
+
 /// Paints on a canvas what is written on a bar.
 pub struct Brush<'a, 'c> {
     pub canvas: &'a mut Canvas<'c>,
