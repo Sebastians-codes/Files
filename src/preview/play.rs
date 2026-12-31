@@ -381,12 +381,12 @@ impl Run {
         });
     }
 
-    /// Lays something else over its frames from now on, also over the one that stands still.
     /// Whether the frame on the screen has the bar's body, all of it.
     pub fn has_bar(&self) -> bool {
         self.state().has_bar
     }
 
+    /// Lays something else over its frames from now on, also over the one that stands still.
     pub fn lay(&self, laid: Laid) {
         if self.state().laid != laid {
             self.with(|state| (state.laid, state.relaid) = (laid, true));
