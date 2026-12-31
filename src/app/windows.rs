@@ -34,11 +34,8 @@ impl Files {
         for folder in folders {
             let sender = ui.sender();
             let failed = move |why: String| sender.post(Msg::Say(format!("No new window: {why}")));
-            let done = std::env::current_exe()
-                .and_then(|exe| {
-                    launch::folder_window(dirs, &exe, folder)
-                        .ok_or_else(|| std::io::Error::other("no terminal found"))
-                })
+            let done = launch::folder_window(dirs, &self.env.program, folder)
+                .ok_or_else(|| std::io::Error::other("no terminal found"))
                 .and_then(|cmd| run::watched(dirs, &cmd, failed));
             if let Err(why) = done {
                 // the others would fail the same way

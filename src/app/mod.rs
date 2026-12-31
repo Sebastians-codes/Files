@@ -364,6 +364,9 @@ pub struct Env {
     pub settings: PathBuf,
     /// Where the session keeps what runs, network folders among it: `$XDG_RUNTIME_DIR`.
     pub runtime: PathBuf,
+    /// This program, for another window of it. Read at the start: once an update has replaced
+    /// the file, Linux names the running one "(deleted)".
+    pub program: PathBuf,
 }
 
 impl Env {
@@ -2297,7 +2300,8 @@ pub fn run(start: Start) -> io::Result<()> {
         .map_or_else(|| desktop.home.join(".cache"), PathBuf::from);
     let settings = desktop.config_home.join("files");
     let runtime = std::env::var_os("XDG_RUNTIME_DIR").map_or_else(PathBuf::new, PathBuf::from);
-    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings, runtime };
+    let program = std::env::current_exe()?;
+    let env = Env { desktop, ops: ops::Dirs::from_env(), cache, settings, runtime, program };
     let begin = match start.folder {
         Some(folder) => Begin::Asked(folder),
         None => start::begin(&env, std::env::current_dir().ok()),
@@ -2360,6 +2364,7 @@ pub(super) mod tests {
             cache: at.join("cache"),
             settings: at.join("config/files"),
             runtime: at.join("run"),
+            program: at.join("files"),
         }
     }
 

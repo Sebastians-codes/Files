@@ -78,6 +78,19 @@ fn a_folder_opens_in_a_window_from_its_menu_and_the_shown_one_by_its_key() {
 }
 
 #[test]
+fn a_window_is_of_the_program_that_was_started() {
+    let (mut ui, mut app, home) = window("windows-kept");
+    let bin = terminal(&mut app, &home, "hyq", "");
+    app.env.program = home.join("as started");
+    app.update(&mut ui, Msg::NewWindow(vec![home.clone()]));
+    asked(&mut ui, &mut app, &bin, 1);
+    let said = std::fs::read_dir(&bin).unwrap().flatten().map(|file| file.path());
+    let words: String = said.filter_map(|path| std::fs::read_to_string(path).ok()).collect();
+    let run = format!("{}\n--at\n", text(&app.env.program));
+    assert!(words.contains(&run), "{words}");
+}
+
+#[test]
 fn the_sidebar_and_the_path_offer_it_too() {
     let (mut ui, mut app, home) = window("windows-places");
     until(&mut ui, &mut app, |app| app.listing().len() == 2);
