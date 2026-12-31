@@ -726,7 +726,7 @@ impl UsageView {
             return Some(About { name, size: a.size, files: a.files, folders: 0, note: None });
         }
         if self.look == Look::Graph && lit.last() == Some(&GATHERED) {
-            let dot = &self.graph.dots[usize::from(self.graph.dot_of(lit)?)];
+            let dot = &self.graph.dots[self.graph.dot_of(lit)? as usize];
             let name = format!("{} smaller", count_text(dot.smaller.into()));
             let (size, files) = (dot.size, dot.files);
             return Some(About { name, size, files, folders: 0, note: None });
@@ -853,7 +853,7 @@ impl UsageView {
         }
         let units = cx.ui.units_at(event);
         let at = [units[0] - chart.x as f32 * 2.0, units[1] - chart.y as f32 * self.graph.row()];
-        let under = self.graph.at(at).map(|n| self.graph.dots[usize::from(n)].path.clone());
+        let under = self.graph.at(at).map(|n| self.graph.dots[n as usize].path.clone());
         match event.kind {
             MouseKind::Motion if self.graph.drag(cx, at) => {}
             MouseKind::Motion => {
@@ -887,8 +887,8 @@ impl UsageView {
 
     /// A click on a dot: into a folder or out of the middle one, a file is chosen, a gathered
     /// one gives more of itself or else what holds it is gone into.
-    fn clicked_dot<A: App>(&mut self, cx: &mut Cx<'_, A, UsageEvent>, dot: u16) {
-        let of = &self.graph.dots[usize::from(dot)];
+    fn clicked_dot<A: App>(&mut self, cx: &mut Cx<'_, A, UsageEvent>, dot: u32) {
+        let of = &self.graph.dots[dot as usize];
         let (mut path, shape) = (of.path.clone(), of.shape);
         let done = match shape {
             Shape::Folder if path.is_empty() => self.leave(),
