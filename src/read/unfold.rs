@@ -532,6 +532,7 @@ mod tests {
                 if let Some(shown) = &self.shown
                     && shown.settled
                     && matches!(shown.state, State::Ready)
+                    && shown.look == self.look
                     && self.said() == said
                 {
                     return shown.clone();

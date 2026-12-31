@@ -52,6 +52,12 @@ fn here(app: &Files) -> PathBuf {
     app.here().expect("the cursor is on a row").0
 }
 
+/// Waits until the cursor is there: a job may report after the row it made has come.
+#[track_caller]
+fn goes(ui: &mut Ui<Files>, app: &mut Files, path: PathBuf) {
+    until(ui, app, |app| app.jobs.is_empty() && app.here().is_some_and(|here| here.0 == path));
+}
+
 /// With `box` and `box/deep` unfolded by key, and the cursor on `box`.
 fn unfolded(test: &str) -> (Ui<Files>, Files, PathBuf) {
     let (mut ui, mut app, home) = tree(test);
@@ -183,7 +189,7 @@ fn a_drag_goes_into_the_unfolded_folder_it_is_over_and_out_of_it() {
     assert_eq!(into, Some(0));
     mouse(&mut ui, &mut app, MouseKind::Release, ant, false);
     rows(&mut ui, &mut app, "box/ .deep/ ..bee .ant .note other");
-    assert_eq!(here(&app), home.join("box/note"), "found where it went");
+    goes(&mut ui, &mut app, home.join("box/note"));
 
     let other = at(&mut ui, &mut app, "other");
     carry(&mut ui, &mut app, "bee", other, false);
@@ -217,7 +223,7 @@ fn new_pasted_and_renamed_things_are_where_the_cursor_is() {
     assert_eq!(here(&app), home.join("box/ant"));
     app.paste(&mut ui);
     rows(&mut ui, &mut app, "box/ .deep/ ..bee .ant .other note other");
-    assert_eq!(here(&app), home.join("box/other"));
+    goes(&mut ui, &mut app, home.join("box/other"));
 
     app.make(&mut ui, true);
     ui.frame(&mut app, &mut Vec::new());
@@ -227,12 +233,12 @@ fn new_pasted_and_renamed_things_are_where_the_cursor_is() {
     }
     key(&mut ui, &mut app, Key::Enter);
     rows(&mut ui, &mut app, "box/ .cup .deep/ ..bee .ant .other note other");
-    assert_eq!(here(&app), home.join("box/cup"));
+    goes(&mut ui, &mut app, home.join("box/cup"));
 
     // an unfolded folder with another name is still unfolded, and still has the cursor
     app.renamed(&mut ui, home.join("box/deep"), "ends".to_owned());
     rows(&mut ui, &mut app, "box/ .cup .ends/ ..bee .ant .other note other");
-    assert_eq!(here(&app), home.join("box/ends"));
+    goes(&mut ui, &mut app, home.join("box/ends"));
 
     app.listing_mut().deselect();
     app.make(&mut ui, true);
@@ -268,11 +274,8 @@ fn the_view_is_kept_and_the_others_show_the_folder_alone() {
     app.set_view(ViewKind::Tree);
     app.changed(&mut ui);
 
-    let kept = home.parent().unwrap().join("config/files");
-    until(&mut ui, &mut app, |_| {
-        let files = fs::read_dir(&kept).into_iter().flatten().flatten();
-        files.filter_map(|file| fs::read_to_string(file.path()).ok()).any(|s| s.contains("tree"))
-    });
+    // with it goes the thread that writes, once it is through
+    drop(app);
     let mut again = Ui::new(100, 30);
     let next = super::super::build(&mut again, env_at(home.parent().unwrap()), home);
     assert_eq!(next.tab().view.view, ViewKind::Tree);
