@@ -571,6 +571,9 @@ impl Book {
         if key.ctrl || key.alt {
             return self.rows.key(key, arrows);
         }
+        if key.key == Key::Escape && self.selection.take().is_some() {
+            return true;
+        }
         if key.key == Key::Backspace
             && let Some(place) = self.back.pop()
         {
