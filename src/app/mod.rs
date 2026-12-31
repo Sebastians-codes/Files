@@ -36,6 +36,8 @@ mod props;
 mod rename_many;
 mod rows;
 mod settings_page;
+#[cfg(test)]
+mod side_tests;
 mod sidebar;
 mod start;
 mod status;
@@ -58,11 +60,14 @@ use qxtui::anim::{Easing, Transition};
 use qxtui::core::canvas::Sign;
 use qxtui::core::keymap::{Chord, Keymap};
 use qxtui::core::theme::Theme;
-use qxtui::core::{App, ContextMenu, Drag, DropEffect, Id, MenuItem, Picture, Sender, Styled, Ui};
+use qxtui::core::{
+    App, ContextMenu, Drag, DropEffect, Id, MenuItem, Picture, Sender, Styled, Ui, WidgetId,
+};
 use qxtui::terminal::pictures::{Format, Still};
 use qxtui::terminal::{Key, KeyEvent, KeyKind, MouseEvent, MouseKind, PosixTerminal};
 use qxtui::widgets::{
-    Container, Modal, Prompt, PromptEvent, SettingsView, Split, SplitEvent, TabStrip, TabsEvent,
+    Container, Modal, Picker, Prompt, PromptEvent, SettingsView, Split, SplitEvent, TabStrip,
+    TabsEvent,
 };
 use qxtui::{Point, Size};
 
@@ -655,6 +660,36 @@ impl Files {
             tab.back.push(now);
             self.show(ui, spot);
         }
+    }
+
+    fn side_button(&mut self, ui: &mut Ui<Self>, event: &MouseEvent) {
+        if ui.drag().is_some() || self.boxes() {
+            return;
+        }
+        // menus and lists take no focus, so they have to be looked for
+        let list = (0..ui.overlay_count()).filter_map(|n| ui.overlay_at(n)).any(|id| {
+            ui.get(id.cast::<ContextMenu<Files>>()).is_some()
+                || ui.get(id.cast::<Picker>()).is_some()
+        });
+        if list {
+            return;
+        }
+        if let Some(over) = asked_over(ui) {
+            // back from the viewer is to the folder it was opened over
+            let viewed = self.open.as_ref().map(|open| WidgetId::from(open.viewer));
+            if event.button == 8 && viewed == Some(over) {
+                ui.close(over);
+            }
+            return;
+        }
+        // in a split window it is the half under the pointer that moves
+        self.pressed_at(ui, event.x, event.y);
+        self.pending = None;
+        match event.button {
+            8 => self.back(ui),
+            _ => self.forward(ui),
+        }
+        self.changed(ui);
     }
 
     /// One step backwards in the folder for each press of Escape: the filter, the search, the
@@ -1810,6 +1845,14 @@ impl App for Files {
     }
 
     fn mouse_preview(&mut self, ui: &mut Ui<Self>, event: &MouseEvent) -> bool {
+        // the side buttons go back and forward wherever the pointer is, and no widget hears
+        // of them, so that none takes one for a click
+        if matches!(event.button, 8 | 9) {
+            if event.kind == MouseKind::Press {
+                self.side_button(ui, event);
+            }
+            return true;
+        }
         if event.kind != MouseKind::Press {
             return false;
         }
@@ -1853,6 +1896,18 @@ impl App for Files {
             self.changed(ui);
         }
     }
+}
+
+/// The dialog or viewer that has the keys. A toast is an overlay too, and takes none.
+fn asked_over(ui: &Ui<Files>) -> Option<WidgetId> {
+    let mut at = ui.focused();
+    while let Some(id) = at {
+        if (0..ui.overlay_count()).any(|n| ui.overlay_at(n) == Some(id)) {
+            return at;
+        }
+        at = ui.parent(id);
+    }
+    None
 }
 
 /// What the sidebar can show without looking at the disk.

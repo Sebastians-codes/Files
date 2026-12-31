@@ -95,7 +95,7 @@ pub struct Way {
 
 /// The viewer that is open.
 pub struct Open {
-    viewer: Id<Viewer>,
+    pub(super) viewer: Id<Viewer>,
     ids: Vec<read::Id>,
     /// The file that goes to the desktop's program if it can't be read after all.
     hands_on: Option<PathBuf>,

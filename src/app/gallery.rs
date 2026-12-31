@@ -148,8 +148,6 @@ impl Files {
                 }
                 self.row_menu(ui, Point::new(event.x, event.y));
             }
-            8 => self.back(ui),
-            9 => self.forward(ui),
             _ => return false,
         }
         self.changed(ui);
